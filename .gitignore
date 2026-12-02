@@ -15,6 +15,7 @@ data/
 !web/public/data/
 # ...but not the files the engine tests read (small, written by released versions)
 !engine/tests/data/
+!engine/python/tests/data/
 *.idx
 *.fvecs
 *.ivecs

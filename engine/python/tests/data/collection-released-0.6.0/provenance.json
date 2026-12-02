@@ -1,0 +1,21 @@
+{
+  "producer": "released PyPI epzero 0.6.0, unmodified installed Python and native extension",
+  "python_ir_sha256": "c6018b266ce4c837d51d982db2c2d3c516fa997664321f43005e3930b3400945",
+  "native_sha256": "c49f1cb79b303c6c43b49d79a6a2190a58d53fffc0845c65c609deff023ca4f9",
+  "v1_manifest": "added by this fixture generator around identical release-written components; not a released manifest format",
+  "expected_live_ids": [
+    "a",
+    "c",
+    "d"
+  ],
+  "expected_next_label": 5,
+  "files": {
+    "legacy/ids.json": "ab000b8f4627f5e9f997858e37c1db4b3f39f82cf1541339696cc867c0b7ae86",
+    "legacy/text.epzero": "24dccc2ddcfa2eb744b1ed6c10d71dcaa1b08007f0f80222a2e04bee96e6ceda",
+    "legacy/vectors.epzero": "4b646e1dd05fce42a51091d06712d7f4173206d3909099f4e1113d8606fb6ea6",
+    "v1/collection.json": "49e283ad80fd9f5f7a96780ba44bed1a40839ac44da989fd152fd97052a8e35d",
+    "v1/generation-0123456789abcdef0123456789abcdef/ids.json": "ab000b8f4627f5e9f997858e37c1db4b3f39f82cf1541339696cc867c0b7ae86",
+    "v1/generation-0123456789abcdef0123456789abcdef/text.epzero": "24dccc2ddcfa2eb744b1ed6c10d71dcaa1b08007f0f80222a2e04bee96e6ceda",
+    "v1/generation-0123456789abcdef0123456789abcdef/vectors.epzero": "4b646e1dd05fce42a51091d06712d7f4173206d3909099f4e1113d8606fb6ea6"
+  }
+}

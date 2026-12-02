@@ -1,0 +1,107 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+from epzero import collection_cli as cli, ir
+
+
+def write(path, rows):
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+
+
+def test_lifecycle_and_failed_update_leave_readable_collection(tmp_path, capsys):
+    source, folder = tmp_path / "docs.jsonl", tmp_path / "collection"
+    write(source, [dict(id="a", vector=[1, 0], text="alpha"), dict(id="b", vector=[0, 1], text="beta")])
+    assert cli.main(["build", str(folder), str(source), "--metric", "l2"]) == 0
+    capsys.readouterr()
+    assert cli.main(["query", str(folder), "--vector", "[1, 0]", "--k", "1"]) == 0
+    assert json.loads(capsys.readouterr().out)[0][0] == "a"
+    write(source, [dict(id="a", vector=[2, 0], text="updated")])
+    assert cli.main(["upsert", str(folder), str(source)]) == 0
+    capsys.readouterr()
+    assert cli.main(["query", str(folder), "--mode", "keyword", "--text", "updated", "--k", "1"]) == 0
+    assert json.loads(capsys.readouterr().out)[0][0] == "a"
+    manifest = (folder / "collection.json").read_bytes()
+    write(source, [dict(id="a", vector=[2, 0, 1], text="bad dimension")])
+    assert cli.main(["upsert", str(folder), str(source)]) == 2
+    assert (folder / "collection.json").read_bytes() == manifest
+    assert cli.main(["build", str(folder), str(source)]) == 2
+    assert cli.main(["remove", str(folder), "b"]) == 0
+    assert len(ir.Collection.load(folder)) == 1
+    capsys.readouterr()
+    assert cli.main(["inspect", str(folder)]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["documents"] == 1 and status["retired_label_slots"] == 2
+    assert cli.main(["prune", str(folder), "--keep", "1"]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["dry_run"] and len(preview["generations"]) == 2
+    assert cli.main(["prune", str(folder), "--keep", "1", "--apply"]) == 0
+    assert len(ir.Collection.snapshot_inventory(folder)) == 1
+    capsys.readouterr()
+    assert cli.main(["compact", str(folder)]) == 0
+    assert json.loads(capsys.readouterr().out)["compaction"]["removed_tombstones"] == 2
+    assert cli.main(["inspect", str(folder)]) == 0
+    compacted = json.loads(capsys.readouterr().out)
+    assert compacted["native_tombstones"] == 0 and compacted["retired_label_slots"] == 2
+    assert compacted["live_label_entries"] == 1
+    assert compacted["native_bytes"] > 0 and compacted["native_capacity"] >= 1
+
+
+def test_invalid_input_is_rejected_before_creating_folder(tmp_path):
+    source, folder = tmp_path / "docs.jsonl", tmp_path / "collection"
+    for rows in ([dict(id="a", vector=[float("nan")])],
+                 [dict(id="a", vector=[True, 0])],
+                 [dict(id="a", vector=[1]), dict(id="a", vector=[2])],
+                 [dict(id="a", vector=[1], text="one"), dict(id="b", vector=[2])]):
+        write(source, rows)
+        assert cli.main(["build", str(folder), str(source)]) == 2
+        assert not folder.exists()
+
+
+def test_repeated_concurrent_cli_writers_preserve_both_histories(tmp_path):
+    source, folder = tmp_path / "initial.jsonl", tmp_path / "collection"
+    write(source, [dict(id="initial", vector=[0, 0], text="initial")])
+    assert cli.main(["build", str(folder), str(source), "--metric", "l2"]) == 0
+    script = '''
+import json, sys
+from pathlib import Path
+import epzero
+epzero.__path__.insert(0, sys.argv[1])
+from epzero.collection_cli import main
+folder, worker = sys.argv[2:]
+source = Path(folder).parent / (worker + ".jsonl")
+print("ready", flush=True)
+sys.stdin.readline()
+for step in range(8):
+    source.write_text("\\n".join(json.dumps(dict(id=label, vector=[step, 1], text=worker + str(step)))
+        for label in (worker, worker + "-" + str(step))), encoding="utf-8")
+    assert main(["upsert", folder, str(source)]) == 0
+    if step % 3 == 0:
+        assert main(["prune", folder, "--keep", "2", "--apply"]) == 0
+'''
+    children = [subprocess.Popen([sys.executable, "-c", script, str(Path(ir.__file__).parent), str(folder), worker],
+                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for worker in ("first", "second")]
+    try:
+        for child in children:
+            assert child.stdout.readline().strip() == "ready"
+        for child in children:
+            child.stdin.write("go\n")
+            child.stdin.flush()
+        for child in children:
+            stdout, stderr = child.communicate(timeout=30)
+            assert child.returncode == 0, stdout + stderr
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.communicate()
+    result = ir.Collection.load(folder)
+    assert len(result) == 19  # initial + two replaced IDs + sixteen distinct inserts
+    for worker in ("first", "second"):
+        assert worker in result
+        assert all(f"{worker}-{step}" in result for step in range(8))
+        assert result.retrieve(["q"], texts=[worker + "7"], mode="keyword", k=2)["q"]
+    ir.Collection.prune_snapshots(folder, keep=1, dry_run=False)
+    assert len(ir.Collection.snapshot_inventory(folder)) == 1
+    assert len(ir.Collection.load(folder)) == 19

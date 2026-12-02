@@ -40,9 +40,79 @@ jobs:
           name: sdist
           path: dist/*.tar.gz
 
+  sdist-test:
+    name: build and test the source distribution
+    needs: sdist
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
+      - name: Verify source archive and release identity
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, sys
+          sys.path.insert(0, 'scripts')
+          from verify_sdist import verify
+          artifacts = list(pathlib.Path('dist').glob('*.tar.gz'))
+          assert len(artifacts) == 1, 'expected one source distribution'
+          result = verify(artifacts[0], 'sdist-source', tag=os.environ['RELEASE_TAG'] or None)
+          assert (pathlib.Path(result['source']) / 'LICENSE').read_bytes() == pathlib.Path('LICENSE').read_bytes(), 'packaged license differs from repository'
+          pathlib.Path('sdist-check.json').write_text(json.dumps(result, indent=2))
+          PY
+      - name: Install source distribution and all test integrations
+        run: |
+          python - <<'PY'
+          import pathlib, subprocess, sys
+          source = next(pathlib.Path('dist').glob('*.tar.gz')).resolve()
+          subprocess.run([sys.executable, '-m', 'pip', 'install', str(source) + '[test]',
+                          'pytrec-eval-terrier==0.5.11'], check=True)
+          PY
+          python -m pip check
+          python -m pip freeze > sdist-requirements.txt
+      - name: Test source archive validation
+        run: python -m pytest -q scripts/tests/test_verify_sdist.py
+      - name: Test the installed package using only packaged tests
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          HAYSTACK_TELEMETRY_ENABLED: "false"
+          LANGSMITH_TRACING: "false"
+          HF_HUB_OFFLINE: "1"
+        run: |
+          python - <<'PY'
+          import json, pathlib, subprocess, sys
+          # These imports must succeed: the package tests intentionally skip absent optional
+          # integrations for ordinary users, but a release must exercise all declared adapters.
+          from langchain_tests.integration_tests import VectorStoreIntegrationTests
+          from haystack.testing.document_store import DocumentStoreBaseTests
+          from llama_index.core import VectorStoreIndex
+          import pytrec_eval
+          source = pathlib.Path(json.loads(pathlib.Path('sdist-check.json').read_text())['source'])
+          subprocess.run([sys.executable, '-m', 'pytest', '-q', '--junitxml=sdist-tests.xml',
+                          str(source / 'python/tests')], check=True)
+          PY
+          epzero-collection --help
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sdist-validation
+          path: |
+            sdist-check.json
+            sdist-tests.xml
+            sdist-requirements.txt
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [wheels, sdist]
+    needs: [wheels, sdist, sdist-test]
     runs-on: ubuntu-24.04
     environment:
       name: pypi
@@ -54,4 +124,9 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+          pattern: "wheels-*"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1

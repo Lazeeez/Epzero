@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.7.0.dev0 (unreleased)
+
+Collection persistence and local document workflows are the focus of this development candidate.
+The native vector/text file formats remain compatible with 0.6.0; newly saved Collection metadata
+uses version 2 and requires upgraded readers.
+
+- Collection replacements stage new labels before retiring old documents. Live document metadata
+  no longer allocates an entry for every historical label; retired labels are never reused.
+- Collection saves publish complete vector/text/ID generations through an atomic manifest.
+  Cooperating CLI writers coordinate the entire load/update/save operation with a folder lock.
+  Explicit snapshot inventory and preview-first pruning control retained disk space.
+- Collection compaction rebuilds live graph and keyword structures. `shrink_capacity=True` (CLI
+  `--shrink-capacity`) also releases historical graph capacity; default compaction retains it.
+  Text rebuilding discards obsolete vocabulary and postings while preserving keyword scores.
+- `epzero-collection` provides build, upsert, remove, query, inspect, compact and prune commands.
+  Optional local-model `embed` and `encode-query` commands prepare text vectors in batches.
+  Embedding output refuses overwrite and is published only after complete input succeeds.
+- Source and wheel distributions include the repository's MIT license text. Release CI verifies
+  source-archive completeness and rebuilds/tests the archive with the optional adapter suites.
+
+Legacy and version-1 Collection snapshots remain readable. Upgrading their saved metadata is
+one-way for older clients: retain a coordinated backup before saving with this candidate.
+These guarantees concern cooperating processes and local filesystem snapshots, not a document
+WAL, shared multi-writer service, power-loss certification or network-filesystem durability.
+The changes do not establish a generally superior ANN repair algorithm or a service latency SLA.
+
 ## 0.6.0
 
 Indexes that keep growing without leaving their newest vectors behind; 4-bit codes; walks on principal

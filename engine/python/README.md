@@ -216,7 +216,105 @@ print(ir.evaluate(run, qrels))                                 # nDCG@10, R@100,
 
 `evaluate` matches trec_eval (tested against it, ties included) and also takes `per_query=True` and
 measures like `P@5` or `nDCG@20`. Documents can be added, replaced and removed by id, and a collection
-saves to a folder.
+saves to a folder. `Collection.add` validates vectors and text before changing existing documents,
+and stages replacements before removing their old records. A failed native insertion is cleaned up
+but can leave graph tombstones; this is not a durable document transaction.
+
+`collection.save(folder)` publishes vectors, text and document IDs as one generation through an
+atomic manifest replacement. A failed save before publication leaves the previous snapshot readable.
+`ir.Collection.load(folder)` also reads legacy folders. Saves retain old and unfinished generations,
+so budget disk space for full snapshots. Wrapper operations on one Collection object are serialized.
+Loads, saves and cleanup coordinate through a folder lock; direct native index access still needs
+caller coordination. Separate loaded objects remain last-writer-wins when saved.
+Windows folder locks also serialize readers and can time out under contention.
+See [collection snapshot semantics](../../docs/file-format.md#collection-snapshots) for recovery,
+compatibility and platform limits.
+
+## Local collection command
+
+The source package installs `epzero-collection` (also available as `python -m epzero.collection_cli`).
+Provide one JSON object per line in `documents.jsonl`, using embeddings from your chosen model:
+
+```json
+{"id":"guide","vector":[1,0],"text":"Getting started with local search"}
+{"id":"backup","vector":[0,1],"text":"Saving and restoring your documents"}
+```
+
+```bash
+epzero-collection build ./documents documents.jsonl --metric cosine
+epzero-collection query ./documents --vector '[1,0]' --k 2
+epzero-collection query ./documents --mode keyword --text 'saving documents' --k 2
+epzero-collection upsert ./documents updates.jsonl
+epzero-collection remove ./documents guide
+epzero-collection inspect ./documents
+epzero-collection compact ./documents --threads 1    # rebuild the graph without tombstones, then save
+epzero-collection prune ./documents --keep 2          # preview sizes and generation names
+epzero-collection prune ./documents --keep 2 --apply  # explicit cleanup
+```
+
+`build` requires a new folder; `upsert` replaces matching IDs. Updates and removals hold a folder
+lock across loading, mutation and saving, so cooperating CLI writers cannot overwrite each other's
+updates. Inputs must have unique IDs, finite vectors of equal dimension, and text for every row or
+none. Use the same embedding model and dimensions for documents and queries. Inputs are loaded into
+memory; this command does not generate embeddings or provide a hosted search service.
+
+`inspect` reports live documents, historical allocation counters (`label_slots` and
+`retired_label_slots`), `live_label_entries`, native tombstones, capacity, estimated native bytes and
+snapshot disk bytes. Historical counters are not allocated Python slots: the live-label maps and
+version-2 metadata contain only live entries. Native bytes exclude Python and process overhead.
+Cleanup keeps the committed snapshot plus
+the newest unreferenced generations; those extras may include interrupted saves. Do not delete the
+`.collection.lock` file or run cleanup alongside older library versions that do not acquire it.
+
+`compact` removes graph tombstones and unused keyword storage through a rebuild and publishes the result under the same folder
+lock as an update. It keeps document IDs and keyword data, but can change approximate search results.
+It temporarily holds both graphs and text indexes and retains the next-label counter. Native
+capacity is retained by default; `compact --shrink-capacity` reserves only the live graph size
+(one slot for an empty collection). Later inserts can grow it again.
+It rebuilds the live-label maps to release excess Python hash-table capacity. Its JSON report
+distinguishes removed tombstones, live metadata entries and estimated native memory.
+Compaction and snapshot cleanup serve different purposes; old snapshots remain until explicitly pruned.
+The Python equivalent is `collection.compact(threads=1)`, followed by `collection.save(folder)`.
+Pass `shrink_capacity=True` to reclaim graph capacity. `inspect` includes `text_storage`: live
+documents, document slots, stored/live terms and postings. These counts are not process RSS.
+The text index also reclaims dead vocabulary during its existing automatic cleanup trigger.
+
+### From text to a searchable collection
+
+From the repository root, install `pip install "./engine[embeddings]"` and supply an already downloaded Sentence Transformers
+model directory. Input `texts.jsonl` contains one `{"id":"guide","text":"Your text"}` per line.
+
+```bash
+epzero-collection embed texts.jsonl vectors.jsonl --model ./models/my-encoder --batch-size 32
+epzero-collection build ./documents vectors.jsonl --metric cosine
+epzero-collection encode-query 'How do I save my documents?' --model ./models/my-encoder
+epzero-collection query ./documents --vector '[paste the vector printed above]' --k 5
+epzero-collection query ./documents --mode keyword --text 'save documents' --k 5
+```
+
+The encoder runs locally on CPU by default (`--device` selects another device). No model is
+downloaded implicitly. Use the same model snapshot for documents, updates and queries; use
+`--prefix` for a model's required document/query instructions. The model's default prompt is
+disabled so the explicit prefix controls the input. Long texts follow the model's truncation
+behavior: split them into meaningful chunks with stable IDs before ingestion. Source text is
+retained for keyword indexing; query output returns IDs and scores, not stored source passages.
+The collection does not persist or enforce encoder identity, so retain the model/configuration
+with your application. [Sentence Transformers API](https://www.sbert.net/docs/package_reference/sentence_transformer/model.html).
+
+`embed` batches text and vectors, retaining an ID set to reject duplicates. It refuses an
+existing output file and publishes only after encoding succeeds; the output directory must exist
+on a filesystem supporting hard links. Collection `build` still loads the vector JSONL into
+memory. The Python API `epzero.ingest.encode_jsonl(input, output, encode)` accepts any callable
+that returns a finite, nonzero vector for each supplied text, without requiring this optional model
+dependency. Embedding quality and source-document chunking remain application choices.
+
+New saves use collection metadata version 2. Legacy folders and version-1 snapshots load without
+changing native labels or keyword data; saving upgrades their metadata. Older collection readers
+cannot read version 2. Migration can temporarily require memory for the old dense label array.
+The fix bounds metadata entry count by live documents, not total process memory under arbitrary
+updates; native capacity, text vocabulary and retained snapshots have separate storage costs.
+Sparse maps have more overhead per live entry than a dense array, so the benefit is strongest after
+replacement/deletion history accumulates; a newly built collection may use more metadata bytes.
 
 ## Platforms
 

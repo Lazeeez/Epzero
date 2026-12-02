@@ -21,7 +21,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   const fs::path out = argv[1];
-  for (const char* name : {"snapshot", "graph", "wal", "text", "metadata"}) fs::create_directories(out / name);
+  for (const char* name : {"snapshot", "graph", "wal", "text", "metadata", "collection"}) fs::create_directories(out / name);
 
   std::vector<float> vectors(40 * kDim);
   for (std::size_t i = 0; i < vectors.size(); ++i) vectors[i] = static_cast<float>((i * 7919) % 101) / 101.0f;
@@ -79,6 +79,11 @@ int main(int argc, char** argv) {
   meta.set(1, {{"source", std::string("faq")}, {"year", std::int64_t{2021}}, {"public", true}});
   meta.set(2, {{"source", std::string("blog")}, {"score", 0.5}});
   meta.save((out / "metadata" / "valid").string());
+  // Collection IDs are a Python-level format. These seeds also feed its mutation/property tests;
+  // they are not native index snapshots and must not be passed to the snapshot fuzz target.
+  std::ofstream(out / "collection" / "valid-v1.json") << R"(["first",null,"third"])";
+  std::ofstream(out / "collection" / "valid-v2.json") << R"({"next_label":11,"documents":[[0,"first"],[9,"tenth"]]})";
+  std::ofstream(out / "collection" / "empty-exhausted-v2.json") << R"({"next_label":9223372036854775808,"documents":[]})";
   std::printf("seeds written to %s\n", out.string().c_str());
   return 0;
 }

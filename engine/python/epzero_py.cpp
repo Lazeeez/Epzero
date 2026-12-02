@@ -522,9 +522,9 @@ class Index {
     return out;
   }
 
-  Index compact(std::size_t threads) const {
+  Index compact(std::size_t threads, bool shrink_capacity) const {
     py::gil_scoped_release release;
-    return Index(index_->compacted(threads));
+    return Index(index_->compacted(threads, shrink_capacity));
   }
 
   void save(const std::filesystem::path& path) const {
@@ -785,6 +785,20 @@ class TextIndex {
   }
   void save(const std::filesystem::path& path) const { index_.save(path.string()); }
   static TextIndex load(const std::filesystem::path& path) { return TextIndex(epzero::TextIndex::load(path.string())); }
+  TextIndex compact() const {
+    py::gil_scoped_release release;
+    return TextIndex(index_.compacted());
+  }
+  py::dict storage_stats() const {
+    const auto s = index_.storage_stats();
+    py::dict out;
+    out["documents"] = s.documents;
+    out["document_slots"] = s.document_slots;
+    out["terms"] = s.terms;
+    out["live_terms"] = s.live_terms;
+    out["postings"] = s.postings;
+    return out;
+  }
   const epzero::TextIndex& raw() const noexcept { return index_; }
   std::string stemmer() const { return index_.options().stemmer == epzero::TextIndex::Stemmer::Porter ? "porter" : "none"; }
 
@@ -1031,7 +1045,8 @@ PYBIND11_MODULE(_core, m) {
            "not-in-index, filtered-out, not-near-enough (the search was right) or search-missed, with\n"
            "the label's exact rank, whether the walk scored it, and the beam width that finds it.")
       .def("trace", &Index::trace, py::arg("query"), py::arg("k") = 10, py::arg("ef") = py::none())
-      .def("compact", &Index::compact, py::arg("threads") = 0, "A new index without deleted vectors.")
+      .def("compact", &Index::compact, py::arg("threads") = 0, py::arg("shrink_capacity") = false,
+           "A new index without deleted vectors; optionally release reserved capacity.")
       .def("save", &Index::save, py::arg("path"))
       .def_static("load", &Index::load, py::arg("path"))
       .def("level", [](const Index& self, std::uint64_t label) { return self.raw().level_of(label); })
@@ -1108,6 +1123,8 @@ PYBIND11_MODULE(_core, m) {
            "Returns (labels, scores), best first, by BM25 score. Texts sharing no word with the query are omitted.")
       .def("save", &TextIndex::save, py::arg("path"))
       .def_static("load", &TextIndex::load, py::arg("path"))
+      .def("compact", &TextIndex::compact, "A new text index with only live documents, terms and postings.")
+      .def_property_readonly("storage_stats", &TextIndex::storage_stats)
       .def_static("tokenize", &epzero::TextIndex::tokenize, py::arg("text"), "The words of a text, before stemming.")
       .def("terms", [](const TextIndex& self, const std::string& text) { return self.raw().terms(text); }, py::arg("text"),
            "The terms a text is indexed and searched by: its words, stemmed if the index stems.")

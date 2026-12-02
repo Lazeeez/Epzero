@@ -258,7 +258,8 @@ class HnswIndex {
   // A fresh index holding only the live vectors (same parameters), for reclaiming the space of
   // deleted nodes. Requires full-precision vectors (always true unless SQ8 without keep_vectors,
   // where the decoded approximations are used instead).
-  std::unique_ptr<HnswIndex> compacted(std::size_t threads = 0) const;
+  // shrink_capacity reserves only max(1, live_count()) slots in the replacement.
+  std::unique_ptr<HnswIndex> compacted(std::size_t threads = 0, bool shrink_capacity = false) const;
 
   // Once the index is built: gives each node's free layer-0 link slots to its closest two-hop
   // neighbours. A cheaper way than fill_links to the same end, as links added here are never pruned

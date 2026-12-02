@@ -1786,8 +1786,10 @@ std::vector<SearchResult> HnswIndex::search(const float* query, std::size_t k, c
   return results;
 }
 
-std::unique_ptr<HnswIndex> HnswIndex::compacted(std::size_t threads) const {
-  auto out = std::make_unique<HnswIndex>(params_);
+std::unique_ptr<HnswIndex> HnswIndex::compacted(std::size_t threads, bool shrink_capacity) const {
+  auto parameters = params_;
+  if (shrink_capacity) parameters.max_elements = std::max<std::size_t>(1, live_count());
+  auto out = std::make_unique<HnswIndex>(parameters);
   out->sq8_min_ = sq8_min_;
   out->sq8_scale_ = sq8_scale_;
   out->nav_basis_ = nav_basis_;

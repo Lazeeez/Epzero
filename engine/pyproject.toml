@@ -4,11 +4,11 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "epzero"
-version = "0.6.0"
+version = "0.7.0.dev0"
 description = "A fast HNSW vector database in C++20 that configures itself: SIMD search, filtered search, recall monitoring, crash-safe storage"
 readme = "python/README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { file = "LICENSE" }
 authors = [{ name = "Lajat" }]
 keywords = ["vector database", "hnsw", "ann", "nearest neighbor", "embeddings", "rag", "langchain"]
 classifiers = [
@@ -25,7 +25,11 @@ classifiers = [
 ]
 dependencies = ["numpy"]
 
+[project.scripts]
+epzero-collection = "epzero.collection_cli:main"
+
 [project.optional-dependencies]
+embeddings = ["sentence-transformers>=3"]
 langchain = ["langchain-core>=0.3"]
 llamaindex = ["llama-index-core>=0.12"]
 haystack = ["haystack-ai>=2.10"]

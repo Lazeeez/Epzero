@@ -99,20 +99,8 @@ void TextIndex::add(std::uint64_t label, std::string_view text) {
   remove_locked(label);
   // Postings of removed documents are skipped at query time; once they are the majority, drop them.
   if (docs_.size() >= 1024 && docs_.size() > 2 * live_) {
-    std::vector<std::uint32_t> remap(docs_.size(), UINT32_MAX);
-    std::vector<Doc> kept;
-    kept.reserve(live_);
-    for (std::uint32_t i = 0; i < docs_.size(); ++i) {
-      if (!docs_[i].live) continue;
-      remap[i] = static_cast<std::uint32_t>(kept.size());
-      kept.push_back(std::move(docs_[i]));
-    }
-    for (auto& list : postings_) {
-      std::erase_if(list, [&](const Posting& p) { return remap[p.doc] == UINT32_MAX; });
-      for (auto& p : list) p.doc = remap[p.doc];
-    }
-    docs_ = std::move(kept);
-    for (std::uint32_t i = 0; i < docs_.size(); ++i) slot_of_[docs_[i].label] = i;
+    auto replacement = compacted_locked();
+    replace_storage(replacement);
   }
 
   const auto slot = static_cast<std::uint32_t>(docs_.size());
@@ -162,6 +150,65 @@ std::size_t TextIndex::size() const {
 bool TextIndex::contains(std::uint64_t label) const {
   std::shared_lock lock(lock_);
   return slot_of_.contains(label);
+}
+
+TextIndex::StorageStats TextIndex::storage_stats() const {
+  std::shared_lock lock(lock_);
+  StorageStats out{live_, docs_.size(), term_ids_.size(), 0, 0};
+  for (std::size_t t = 0; t < postings_.size(); ++t) {
+    out.live_terms += live_df_[t] != 0;
+    out.postings += postings_[t].size();
+  }
+  return out;
+}
+
+void TextIndex::replace_storage(TextIndex& replacement) noexcept {
+  term_ids_.swap(replacement.term_ids_);
+  postings_.swap(replacement.postings_);
+  live_df_.swap(replacement.live_df_);
+  docs_.swap(replacement.docs_);
+  slot_of_.swap(replacement.slot_of_);
+  std::swap(live_, replacement.live_);
+  std::swap(total_length_, replacement.total_length_);
+}
+
+TextIndex TextIndex::compacted_locked() const {
+  TextIndex out(options_);
+  std::vector<std::uint32_t> remap(docs_.size(), UINT32_MAX);
+  out.docs_.reserve(live_);
+  out.slot_of_.reserve(live_);
+  for (std::size_t i = 0; i < docs_.size(); ++i) {
+    const auto& doc = docs_[i];
+    if (!doc.live) continue;
+    auto slot = static_cast<std::uint32_t>(out.docs_.size());
+    remap[i] = slot;
+    out.docs_.push_back({doc.label, doc.length, true, {}});
+    out.slot_of_.emplace(doc.label, slot);
+  }
+  // Original term IDs define traversal order. Preserve it to keep score accumulation stable.
+  std::vector<const std::string*> names(postings_.size());
+  for (const auto& [name, id] : term_ids_) names[id] = &name;
+  for (std::size_t t = 0; t < postings_.size(); ++t) {
+    if (live_df_[t] == 0) continue;
+    auto id = static_cast<std::uint32_t>(out.postings_.size());
+    out.term_ids_.emplace(*names[t], id);
+    out.postings_.emplace_back();
+    out.postings_.back().reserve(live_df_[t]);
+    out.live_df_.push_back(live_df_[t]);
+    for (const auto& p : postings_[t]) {
+      if (remap[p.doc] == UINT32_MAX) continue;
+      out.postings_.back().push_back({remap[p.doc], p.tf});
+      out.docs_[remap[p.doc]].terms.push_back(id);
+    }
+  }
+  out.live_ = live_;
+  out.total_length_ = total_length_;
+  return out;
+}
+
+TextIndex TextIndex::compacted() const {
+  std::shared_lock lock(lock_);
+  return compacted_locked();
 }
 
 std::vector<SearchResult> TextIndex::search(std::string_view query, std::size_t k) const {

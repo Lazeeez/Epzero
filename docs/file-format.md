@@ -10,6 +10,9 @@ version number.
 | Text index | `TextIndex.save` | `EPZRTXT1`, `EPZRTXT2` (`ORYXTXT1` still read) | 1-2 |
 | Database | `Database` directory: `wal.log`, `CHECKPOINT` and `snapshot-<lsn>.epzero` (an index snapshot) | per record CRC32C | 1 |
 
+The Python `ir.Collection` also has a versioned JSON manifest that groups existing index and text
+files with document IDs into a single snapshot; it does not change their native formats.
+
 ## The promise
 
 1. **A newer Epzero reads every file an older one wrote.** Old versions are never dropped.
@@ -48,6 +51,105 @@ The text index's version is the last character of its magic string.
 |---|---|---|
 | 1 | before 0.5 | k1 and b, then each live document's label, length and (term, count) pairs |
 | 2 | 0.5 | A stemmer byte after b (1: Porter). Written only by indexes that stem; version 1 files were written without stemming and load with `stemmer="none"`, so their terms still match their queries |
+
+## Collection snapshots
+
+`ir.Collection.save` writes a new `generation-<32 lowercase hex digits>/` directory containing
+`vectors.epzero`, `ids.json`, and optionally `text.epzero`. It then atomically replaces
+`collection.json` in the collection folder with a UTF-8 JSON manifest:
+
+```json
+{"version": 2, "generation": "generation-0123456789abcdef0123456789abcdef", "text": true}
+```
+
+Version 2 writes only live native labels and their document IDs in `ids.json`, plus the next
+label to allocate:
+
+```json
+{"next_label": 11, "documents": [[0, "first"], [9, "tenth"]]}
+```
+
+The counter reserves every attempted insertion, including failed batches. Labels below it are
+never reused within the committed collection history. Both labels and the counter must be integers
+(not booleans); labels are nonnegative and smaller than `next_label`. Usable labels are below 2^63;
+an exhausted counter may equal 2^63, and further nonempty insertions fail before mutation. Document
+IDs and live labels must be unique. Unknown metadata fields, duplicate JSON object fields and
+malformed pairs are rejected. Load also verifies live-label membership in both native components,
+their counts, and that the counter is not behind the native physical insertion count. The counter
+remains the authoritative reservation history beyond the native graph's surviving information;
+this validation is not authentication against deliberate, internally consistent file edits.
+
+Version 1 uses a dense `ids.json` array indexed by label, with `null` for retired labels. Both
+version-1 snapshots and manifest-free legacy folders remain readable; the next counter is the
+array length. Their next save writes version 2, preserving the old files. Migration initially
+parses the old array, so its one-time peak memory still depends on the old history. New in-memory
+maps and version-2 metadata contain only live entries. The counter and encoded live labels grow
+in digit length, bounded by the int64 label range, rather than adding one slot per replacement.
+The sparse representation has greater per-live-entry overhead than the dense array; it is not
+claimed to reduce metadata for a collection whose labels are all still live.
+Readers that support only version 1 reject version 2; releases that ignore manifests can only
+see a retained legacy snapshot. Use the current collection reader after upgrading.
+
+The manifest is the commit point. Readers read it once and load only that generation. A save that
+fails before publication leaves the previous snapshot readable; an error after publication can mean
+the complete new snapshot is already visible. An interrupted first save has no committed snapshot.
+Files are flushed before publication. POSIX directory entries are also fsynced; Windows guarantees
+here cover process interruption, not power-loss durability. Collection wrapper operations on one
+object are serialized by a reentrant lock. Direct access to its native `index` or `text` objects
+requires caller coordination. This is snapshot persistence, not a document WAL.
+
+Loaders reject unknown manifest versions, invalid generation names, non-boolean text flags, invalid
+or duplicate document IDs, and inconsistent live-document counts. A missing committed component is
+an error: readers do not silently fall back to a different generation. When no manifest exists,
+the legacy layout (`vectors.epzero`, optional `text.epzero`, and `ids.json` directly in the folder)
+is still readable. Saving a legacy collection creates a manifest without altering those legacy files.
+Native vector and text file versions are unchanged by this metadata migration. Compatibility tests
+include native components and a legacy ID array written by the released PyPI 0.6.0 package; a
+separately disclosed version-1 manifest fixture wraps those same release-written components.
+
+Loads acquire an OS lock on `.collection.lock` until all components have loaded. On POSIX readers
+share a lock, while saves and cleanup acquire an exclusive lock. Windows CRT locking serializes
+readers as well as writers ([Microsoft's locking constants](https://learn.microsoft.com/en-us/cpp/c-runtime-library/locking-constants)).
+Never delete or replace this lock file while the folder
+is in use. These locks coordinate cooperating processes using this implementation; older releases
+and external filesystem tools do not participate. Existing lock files permit read-only loading;
+legacy folders without one need write access on first use to initialize it. Windows lock contention
+can raise an error after roughly ten seconds. Filesystem locking and atomic replacement must be
+supported by the storage system; network filesystem behavior has not been validated.
+
+Each save retains older and unfinished generations and needs space for another full snapshot.
+`Collection.snapshot_inventory(folder)` reports their sizes. `Collection.prune_snapshots(folder,
+keep=2)` previews deletion by default; pass `dry_run=False` to apply it. Cleanup always preserves
+the committed generation and retains the newest `keep-1` unreferenced generations by modification
+time. Unreferenced generations can be incomplete, so retention is not a history of successful
+commits. Cleanup rejects linked directories, unexpected children and missing current components
+before deleting anything. Legacy files and temporary manifests remain untouched. A partial cleanup
+failure can leave an incomplete old generation; it does not delete the committed one. This is
+structural validation, not a checksum audit of native snapshot contents.
+
+Separate loaded Collection objects do not share document state: saving stale objects remains
+last-writer-wins. The `epzero-collection upsert/remove` commands hold one exclusive folder lock
+across load, update and publication to prevent this race between cooperating CLI writers. Archive
+the committed manifest and its referenced generation together. Native index and text formats are
+unchanged; tests cover publication failure, process exit, cross-process locking and retention.
+
+`Collection.compact` rebuilds the native graph without tombstones while preserving external labels,
+live document mappings, the reservation counter and keyword index. The new graph replaces the in-memory graph only after
+construction and count checks succeed. Saving it uses the same generation publication protocol;
+no native format version changes. The CLI holds the folder lock across load, compaction and publication.
+Compaction retains native capacity by default and always retains the historical reservation counter.
+With `shrink_capacity=True` (`compact --shrink-capacity` in the CLI), the replacement reserves
+max(1, live document count) native slots. It can change approximate results and temporarily holds
+both native graphs. It does not delete old snapshot generations.
+It also rebuilds the Python label dictionaries to release excess hash-table capacity from a
+previously larger live population. This does not establish bounded total process memory or text
+vocabulary storage under arbitrary churn. Compaction now also rebuilds the text index from live
+postings, preserving BM25 options, term frequencies, document lengths and labels without needing
+the original text. Dead vocabulary and posting allocations are released. The text index's existing
+automatic cleanup trigger (at least 1,024 document slots and a dead-document majority) also uses
+this rebuild. Native text file versions and serialized content semantics are unchanged: the existing
+format already writes only live documents and their terms. Allocator behavior may retain released
+memory in process RSS. Rebuilds still require temporary space for old and new structures.
 
 ## Changing a format
 

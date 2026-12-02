@@ -37,6 +37,36 @@ Code that reads files (snapshots, the write-ahead log, metadata, the text index)
 `-DEPZERO_BUILD_FUZZ=ON`, then `build/fuzz_<target>` for `snapshot`, `graph`, `wal`, `text` or
 `metadata`. A crash it finds goes into `engine/fuzz/regressions/` with the fix.
 
+### Validate a Python source release
+
+A successful build from the checkout does not establish that the source distribution contains
+everything a user needs. The wheels workflow separately verifies the source archive, installs
+that archive in a fresh environment, and runs its packaged tests with all declared adapter
+dependencies. The publishing job waits for this check. Validation reports are kept separate
+from the wheels and source archive sent to the package registry.
+
+For a local candidate, use Python 3.11+ for the archive verifier (the library's supported Python
+versions remain those listed in `engine/pyproject.toml`):
+
+```bash
+python -m build --sdist --outdir dist engine
+python scripts/verify_sdist.py dist/epzero-VERSION.tar.gz build/verified-source --tag vVERSION
+python -m pip install "dist/epzero-VERSION.tar.gz[test]"
+python -m pip check
+python -m pytest -q build/verified-source/epzero-VERSION/python/tests
+epzero-collection --help
+```
+
+Replace `VERSION` with the candidate version and use a fresh environment/output directory.
+An optional integration can be skipped when its dependencies are absent; release validation
+must install `[test]` and verify imports of LangChain's and Haystack's conformance suites as
+well as LlamaIndex. Retain the resolved dependency list and test report with the artifact hashes.
+The Linux source-release CI job additionally installs `pytrec-eval-terrier==0.5.11` so the
+retrieval-metric comparison runs instead of skipping its optional reference implementation.
+A local Linux check does not replace the supported OS/architecture/Python wheel matrix.
+No release is published by these local commands. Creating a version tag triggers the existing
+publication workflow; its tag must match the source-distribution version exactly.
+
 ## Performance changes: measure, and keep only gains
 
 A change meant to make Epzero faster comes with a measurement, and so does any change to the search or

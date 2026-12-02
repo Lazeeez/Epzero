@@ -57,6 +57,13 @@ class TextIndex {
   std::size_t size() const;
   bool contains(std::uint64_t label) const;
 
+  struct StorageStats {
+    std::size_t documents, document_slots, terms, live_terms, postings;
+  };
+  StorageStats storage_stats() const;
+  // Rebuild from live postings, preserving term frequencies, lengths, labels and BM25 options.
+  TextIndex compacted() const;
+
   void save(const std::string& path) const;
   static TextIndex load(const std::string& path);
 
@@ -81,6 +88,8 @@ class TextIndex {
     std::vector<std::uint32_t> terms;  // distinct term ids, to update document frequencies on remove
   };
   void remove_locked(std::uint64_t label);
+  TextIndex compacted_locked() const;
+  void replace_storage(TextIndex& replacement) noexcept;
 
   Options options_;
   mutable std::shared_mutex lock_;
