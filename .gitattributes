@@ -1,0 +1,3 @@
+# Compatibility fixtures are checksum-protected evidence. Preserve their original bytes
+# through Windows/Unix checkouts, including JSON line endings.
+engine/python/tests/data/collection-released-0.6.0/** -text
