@@ -1,6 +1,10 @@
 # epzero
 
-An HNSW vector database written from scratch in C++20, with Python bindings.
+An HNSW vector search library written from scratch in C++20, with Python bindings.
+
+The [Python 1.0 contract](https://github.com/Lazeeez/Epzero/blob/main/docs/python-1.0-contract.md) describes the supported APIs, tested platforms, snapshot migration and concurrency limits. The distributed cluster and browser demo are experimental.
+
+**Performance evidence:** numerical comparisons below are maintainer-run experiments, not independent benchmark rankings. See the [reproduction guide](https://github.com/Lazeeez/Epzero/blob/main/BENCHMARKS.md) for versions, settings and limitations.
 
 - **Configures itself:** `epzero.build(vectors)` picks compression, the graph build and the search
   effort for your data and recall target, times memory prefetching on your CPU, saves the choices

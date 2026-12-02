@@ -1,8 +1,12 @@
 # Changelog
 
-## 0.7.0.dev0 (unreleased)
+## 1.0.0 (unreleased)
 
-Collection persistence and local document workflows are the focus of this development candidate.
+This release establishes the supported embedded Python library and local collection CLI.
+See the Python 1.0 compatibility contract for API stability, persistence and operational limits.
+The distributed cluster and browser demonstration remain experimental.
+
+Collection persistence and local document workflows are the focus of this release candidate.
 The native vector/text file formats remain compatible with 0.6.0; newly saved Collection metadata
 uses version 2 and requires upgraded readers.
 

@@ -55,8 +55,8 @@ export const PAGES = {
     path: "benchmarks",
     title: "Vector search benchmarks: Epzero vs FAISS, hnswlib, Glass",
     description:
-      "Recall vs queries per second for Epzero, hnswlib, FAISS, USearch, VSAG and Glass on SIFT1M, GIST1M, GloVe, OpenAI embeddings and DEEP10M, plus a lab.",
-    heading: "Faster than hnswlib and FAISS on SIFT1M. Measured against the field.",
+      "Maintainer-run vector search comparisons, reproducible methods and limitations for Epzero, FAISS, hnswlib and other libraries, plus an interactive lab.",
+    heading: "Epzero performance measurements. Methods, results and limitations.",
   },
   blog: {
     path: "blog",
