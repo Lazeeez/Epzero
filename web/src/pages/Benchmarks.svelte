@@ -94,7 +94,10 @@
       />
     </div>
     <p class="eyebrow">Benchmarks</p>
-    <h1><span class="gradient-text">Faster than hnswlib and FAISS on SIFT1M.</span><br />Measured against the field.</h1>
+    <h1><span class="gradient-text">Epzero performance measurements.</span><br />Methods, results and limitations.</h1>
+    <p class="section-lede"><strong>Maintainer-run results.</strong> The comparisons on this page were run by the Epzero project.
+      Reproducible scripts and public datasets make them inspectable; they are not an independent ranking or endorsement.
+      Public benchmark integration is in progress. Results apply to the recorded versions, hardware and settings.</p>
     <p class="section-lede">
       SIFT1M, the standard ANN benchmark: {compare.n.toLocaleString()} × {compare.dim}-D vectors, {compare.queries.toLocaleString()}
       queries, exact ground truth. Every library builds with the same parameters (M = {compare.M}, efConstruction = {compare.ef_construction}) and
@@ -116,7 +119,7 @@
           <p>Up and to the right is better. Hover a point to compare libraries at the same <code>ef</code>.</p>
         </div>
       </div>
-      <RecallChart {series} label="Recall versus queries per second on SIFT1M for Epzero, FAISS and hnswlib; Epzero is highest at every recall" />
+      <RecallChart {series} label="Maintainer-run recall versus queries per second on SIFT1M for Epzero, FAISS and hnswlib" />
       <details>
         <summary>Show the data</summary>
         <div class="table-wrap">

@@ -1,5 +1,7 @@
 # Epzero
 
+**Benchmark provenance:** the performance figures below are maintainer-run measurements. They are not an independent public ranking. We are preparing public benchmark integration; results apply to the recorded versions and configurations.
+
 **[epzero.dev](https://epzero.dev/)** · **[Reproduce the benchmarks yourself](BENCHMARKS.md)**: regenerate every
 published table in seconds, or rerun the head-to-head against five libraries in two minutes with
 `pip install`.

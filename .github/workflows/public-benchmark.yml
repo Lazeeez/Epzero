@@ -1,0 +1,42 @@
+name: public benchmark adapter
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ["vibe/**", "scripts/tests/test_vibe_adapter.py", ".github/workflows/public-benchmark.yml"]
+permissions:
+  contents: read
+jobs:
+  adapter:
+    runs-on: ubuntu-24.04
+    env:
+      VIBE_TEST_ROOT: upstream-vibe
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMBA_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: vector-index-bench/vibe
+          ref: f6618700f07c6b78d146ec90abaf69c42b75b16c
+          path: upstream-vibe
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install released benchmark target and runner dependencies
+        run: |
+          python -m pip install epzero==0.6.0 numpy pytest numba h5py psutil
+          python -m pip freeze > adapter-requirements.txt
+          python -c "import epzero; assert epzero.__version__ == '0.6.0'"
+      - name: Exercise adapter through upstream runner
+        run: |
+          cp -r vibe/epzero upstream-vibe/vibe/algorithms/epzero
+          python -m pytest -q scripts/tests/test_vibe_adapter.py --junitxml=adapter-tests.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: public-benchmark-adapter-validation
+          path: |
+            adapter-tests.xml
+            adapter-requirements.txt

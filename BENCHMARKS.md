@@ -1,5 +1,7 @@
 # Reproducing the benchmarks
 
+**Evidence status:** these are maintainer-run measurements. Public code and datasets support reproduction; they do not establish independent execution or a public leaderboard position. Each result applies to its recorded versions, hardware, parameters and query selection. Public benchmark integration is tracked in [the launch plan](docs/stable-launch-20261202.md).
+
 This guide lets anyone check Epzero's published numbers on their own machine. The steps are
 ordered from cheapest to most thorough, and every command below was run on a clean Linux machine
 with Python 3.12. You need nothing but Python for steps 1–3: the engine and every competing
