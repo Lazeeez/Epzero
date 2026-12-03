@@ -990,7 +990,7 @@
   }
   @media (max-width: 900px) {
     .tiles {
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
     .stages li {
       grid-template-columns: 14px 1fr auto;
@@ -1004,6 +1004,24 @@
     }
     .krow span:last-child {
       grid-column: 2;
+    }
+  }
+  @media (max-width: 600px) {
+    .setup,
+    .pad {
+      padding: 16px;
+    }
+    .seg label {
+      min-height: 36px;
+      display: inline-flex;
+      align-items: center;
+    }
+    .run {
+      width: 100%;
+    }
+    .tiles {
+      grid-template-columns: 1fr;
+      gap: 12px;
     }
   }
 </style>

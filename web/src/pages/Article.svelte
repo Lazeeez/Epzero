@@ -198,13 +198,26 @@
   }
   @media (max-width: 700px) {
     .article {
-      padding-top: calc(var(--nav-h) + 40px);
+      padding-top: calc(var(--nav-h) + 36px);
+      padding-bottom: 64px;
     }
     .prose {
       font-size: 16px;
     }
+    .prose :global(pre) {
+      overflow-x: auto;
+      max-width: 100%;
+    }
     .next {
       grid-template-columns: 1fr;
+      padding: 20px;
+    }
+    .actions {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .actions .btn {
+      width: 100%;
     }
   }
 </style>

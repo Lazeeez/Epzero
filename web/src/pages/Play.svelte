@@ -666,6 +666,21 @@
     }
   }
   @media (max-width: 560px) {
+    .play {
+      padding: calc(var(--nav-h) + 28px) 0 48px;
+    }
+    .intro,
+    .result {
+      padding: 18px;
+    }
+    .compare {
+      grid-template-columns: 1fr;
+      gap: 10px;
+    }
+    .vs {
+      justify-self: start;
+      font-size: 12px;
+    }
     .options {
       grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
     }

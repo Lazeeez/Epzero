@@ -5,6 +5,7 @@
   import HowItWorks from "../components/landing/HowItWorks.svelte";
   import Problem from "../components/landing/Problem.svelte";
   import Product from "../components/landing/Product.svelte";
+  import ProPreview from "../components/landing/ProPreview.svelte";
   import { engine } from "../lib/engine/engine.svelte";
   import { reveal } from "../lib/reveal";
   import { router } from "../lib/router.svelte";
@@ -15,6 +16,7 @@
 <HowItWorks />
 <Engineering />
 <Product />
+<ProPreview />
 <Architecture />
 
 <section class="cta section" aria-labelledby="cta-title">
@@ -65,5 +67,14 @@
   .actions .btn {
     height: 50px;
     padding: 0 24px;
+  }
+  @media (max-width: 560px) {
+    .actions {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .actions .btn {
+      width: 100%;
+    }
   }
 </style>

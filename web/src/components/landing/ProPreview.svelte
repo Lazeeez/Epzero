@@ -1,0 +1,380 @@
+<script lang="ts">
+  import { reveal } from "../../lib/reveal";
+  import { router } from "../../lib/router.svelte";
+  import { spotlight } from "../../lib/spotlight";
+
+  const pillars = [
+    {
+      tag: "Cross-modal & OOD",
+      title: "Aligned to both corpus and queries",
+      text: "Corpus-only PCA degrades when queries follow a different distribution (such as text searching image embeddings). SAH-SQ4 aligns its 4-bit subspace jointly to corpus and query signal geometry, with automatic small-sample shrinkage.",
+    },
+    {
+      tag: "4-bit + FP16 rerank",
+      title: "1–3 cache lines per node, half the vector RAM",
+      text: "Hadamard coordinate equalization eliminates outlier spikes so 4-bit integer kernels (AVX-512 VNNI, AVX-VNNI, AVX2, NEON) score compact codes directly, while optional FP16 reranking halves full-vector memory with negligible recall loss.",
+    },
+    {
+      tag: "Zero-trial auto-config",
+      title: "Analytical dimension selection",
+      text: "Instead of slow trial builds or grid sweeps, Epzero Pro picks the traversal subspace width directly from the cross-moment spectrum—keeping the same one-line epzero.build(..., quantization='sah4') workflow.",
+    },
+    {
+      tag: "Drop-in compatible",
+      title: "Same API, snapshots, and adapters",
+      text: "Built on the same C++20 HNSW core as Epzero Open Source (MIT). Snapshots, compaction, Recall Guard, metadata filters, and framework integrations carry over without rewriting application code.",
+    },
+  ];
+
+  // Verified local micro-evaluation on Intel Core i5-13420H (AVX2/AVX-VNNI), 512-d -> 128-d 4-bit.
+  // Full 14-dataset multi-CPU server suite (1M-8.8M) is currently running on PACE.
+  const oodRows = [
+    { m: "50", ratio: "0.10×D", sah4: 99.45, leanvec: 90.25, pca: 88.55 },
+    { m: "100", ratio: "0.20×D", sah4: 99.45, leanvec: 97.20, pca: 88.55 },
+    { m: "250", ratio: "0.49×D", sah4: 99.60, leanvec: 97.80, pca: 88.55 },
+    { m: "500", ratio: "0.98×D", sah4: 99.85, leanvec: 97.40, pca: 88.55 },
+    { m: "1,000", ratio: "1.95×D", sah4: 99.85, leanvec: 95.05, pca: 88.55 },
+    { m: "5,000", ratio: "9.77×D", sah4: 99.95, leanvec: 88.70, pca: 88.55 },
+  ];
+
+  const highlights = [
+    {
+      label: "50× heavy-tail outlier spike",
+      value: "100.0%",
+      detail: "Recall@10 vs. 97.1% global SQ4",
+    },
+    {
+      label: "Unnormalized Cosine (k = 100)",
+      value: "99.35%",
+      detail: "99.20% Recall@10 post-compaction",
+    },
+    {
+      label: "Compact 4-bit code (d = 256)",
+      value: "140 B",
+      detail: "98.45% R@10 (rerank 20) · 99.90% (rerank 96)",
+    },
+    {
+      label: "FP16 rerank latency (ef = 80)",
+      value: "29.5 µs",
+      detail: "p50 · 45.2 µs p99 (101 / 143 µs at ef = 320)",
+    },
+  ];
+</script>
+
+<section class="pro section" id="pro" aria-labelledby="pro-title">
+  <div class="container">
+    <header use:reveal>
+      <p class="eyebrow"><span class="status-dot" aria-hidden="true"></span> In progress · Epzero Pro</p>
+      <h2 id="pro-title" class="section-title">Next up: SAH-SQ4 for high-dimensional &amp; cross-modal search.</h2>
+      <p class="section-lede">
+        Epzero Open Source (<code>pip install epzero</code>, MIT) remains free and self-contained. In parallel, we are building
+        <strong>Epzero Pro</strong>—a commercial edition powered by our proprietary <strong>SAH-SQ4</strong> (Signal-Aligned
+        Hadamard 4-bit) engine for high-dimensional embeddings, tight memory budgets, and out-of-distribution queries.
+      </p>
+    </header>
+
+    <div class="pillars">
+      {#each pillars as item, i (item.title)}
+        <article class="card pillar" use:reveal={i * 0.06} use:spotlight>
+          <span class="kicker">{item.tag}</span>
+          <h3>{item.title}</h3>
+          <p>{item.text}</p>
+        </article>
+      {/each}
+    </div>
+
+    <div class="bench-grid">
+      <article class="card panel" use:reveal use:spotlight>
+        <div class="panel-head">
+          <div>
+            <span class="badge">Preliminary micro-eval · AVX2 / AVX-VNNI</span>
+            <h3>OOD Recall@10 across learning query budgets</h3>
+            <p class="sub">
+              512-d vectors compressed to 128-d 4-bit codes under modality shift, varying disjoint learning queries <code>m</code>
+              (Intel Core i5-13420H, single thread).
+            </p>
+          </div>
+        </div>
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <div class="table-wrap" tabindex="0" role="region" aria-label="SAH-SQ4 preliminary OOD recall benchmarks">
+          <table>
+            <thead>
+              <tr>
+                <th>Queries (m)</th>
+                <th>SAH-SQ4</th>
+                <th>Query-only OOD</th>
+                <th>Corpus PCA-LVQ4</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each oodRows as row (row.m)}
+                <tr>
+                  <td class="num"><b>{row.m}</b> <span class="muted">({row.ratio})</span></td>
+                  <td class="num win">{row.sah4.toFixed(2)}%</td>
+                  <td class="num">{row.leanvec.toFixed(2)}%</td>
+                  <td class="num muted">{row.pca.toFixed(2)}%</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="card panel" use:reveal={0.1} use:spotlight>
+        <div class="panel-head">
+          <div>
+            <span class="badge">Verified stress &amp; latency checks</span>
+            <h3>Adversarial edge cases &amp; FP16 latency</h3>
+            <p class="sub">
+              Measured on the same <code>epzero-pro 1.1.0.dev0</code> C++20 engine with 141/141 ASan+UBSan C++ tests and 175/175 Python tests passing.
+            </p>
+          </div>
+        </div>
+        <dl class="metrics">
+          {#each highlights as h (h.label)}
+            <div class="metric">
+              <dt>{h.label}</dt>
+              <dd class="val num">{h.value}</dd>
+              <dd class="detail">{h.detail}</dd>
+            </div>
+          {/each}
+        </dl>
+      </article>
+    </div>
+
+    <div class="card roadmap" use:reveal={0.12} use:spotlight>
+      <div class="roadmap-copy">
+        <span class="badge live">Full server benchmarks running now</span>
+        <h3>14-dataset multi-CPU evaluation in progress</h3>
+        <p>
+          Full 1M–8.8M vector evaluations (VIBE &amp; ann-benchmarks, both in-distribution and text-to-image OOD) are currently
+          running on dedicated <strong>Intel Xeon Gold 6226</strong>, <strong>AMD EPYC 7513</strong>, and
+          <strong>Intel Xeon 6 Granite Rapids</strong> servers against Glass SQ4/SQ8 and Epzero 1.0. Verified server numbers will
+          be published as soon as the suite finishes.
+        </p>
+      </div>
+      <div class="roadmap-actions">
+        <a class="btn btn-primary" href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20Early%20Access">
+          Request early access
+        </a>
+        <a class="btn btn-ghost" href={router.href("download", "#editions")}>Compare editions</a>
+        <a class="btn btn-ghost" href={router.href("benchmarks", "#pro-benchmarks")}>Full benchmark status</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<style>
+  .pro {
+    background: linear-gradient(
+      180deg,
+      transparent,
+      color-mix(in srgb, var(--accent-2) 6%, var(--surface-2) 35%) 50%,
+      transparent
+    );
+  }
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent-2);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent-2) 60%, transparent);
+    animation: pro-ping 2.2s infinite;
+  }
+  @keyframes pro-ping {
+    70% {
+      box-shadow: 0 0 0 8px transparent;
+    }
+    100% {
+      box-shadow: 0 0 0 0 transparent;
+    }
+  }
+  .pillars {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    margin-top: 48px;
+  }
+  .pillar {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 24px;
+    background: color-mix(in srgb, var(--surface-solid) 76%, transparent);
+    transition: border-color 0.25s;
+  }
+  .pillar:hover {
+    border-color: color-mix(in srgb, var(--accent-2) 42%, var(--border));
+  }
+  .kicker {
+    color: var(--accent-strong);
+    font: 600 12px var(--mono);
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }
+  h3 {
+    font-size: 20px;
+    line-height: 1.24;
+    letter-spacing: -0.02em;
+  }
+  .pillar p,
+  .sub,
+  .roadmap-copy p {
+    margin: 0;
+    color: var(--text-2);
+    font-size: 14.5px;
+    line-height: 1.62;
+  }
+  .bench-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
+    gap: 16px;
+    margin-top: 20px;
+  }
+  .panel {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    padding: 24px;
+    min-width: 0;
+    background: color-mix(in srgb, var(--surface-solid) 80%, transparent);
+  }
+  .panel-head h3 {
+    margin: 10px 0 6px;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    color: var(--accent-strong);
+    font: 600 11.5px var(--mono);
+    letter-spacing: 0.03em;
+  }
+  .badge.live {
+    border-color: color-mix(in srgb, var(--accent-2) 45%, var(--border));
+    background: color-mix(in srgb, var(--accent-2) 14%, transparent);
+    color: var(--text);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+  }
+  th,
+  td {
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border);
+    text-align: right;
+    white-space: nowrap;
+  }
+  th {
+    color: var(--muted);
+    font: 500 12px var(--mono);
+  }
+  th:first-child,
+  td:first-child {
+    text-align: left;
+  }
+  tbody tr:last-child td {
+    border-bottom: 0;
+  }
+  td.win {
+    color: var(--good);
+    font-weight: 700;
+  }
+  .muted {
+    color: var(--muted);
+  }
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin: 0;
+  }
+  .metric {
+    display: grid;
+    gap: 4px;
+    padding: 14px 16px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+  }
+  dt {
+    color: var(--text-2);
+    font-size: 12.5px;
+    line-height: 1.35;
+  }
+  dd {
+    margin: 0;
+  }
+  dd.val {
+    font: 700 clamp(22px, 2.5vw, 28px)/1.15 var(--font);
+    letter-spacing: -0.03em;
+    color: var(--accent-strong);
+  }
+  dd.detail {
+    color: var(--muted);
+    font: 12px/1.45 var(--mono);
+  }
+  .roadmap {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 24px;
+    margin-top: 20px;
+    padding: 26px;
+    border-color: color-mix(in srgb, var(--accent-2) 38%, var(--border));
+    background: color-mix(in srgb, var(--surface-solid) 82%, transparent);
+  }
+  .roadmap-copy {
+    display: grid;
+    gap: 10px;
+    justify-items: start;
+  }
+  .roadmap-copy strong {
+    color: var(--text);
+  }
+  .roadmap-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    justify-content: flex-end;
+  }
+
+  @media (max-width: 960px) {
+    .bench-grid,
+    .roadmap {
+      grid-template-columns: 1fr;
+    }
+    .roadmap-actions {
+      justify-content: flex-start;
+    }
+  }
+  @media (max-width: 720px) {
+    .pillars {
+      grid-template-columns: 1fr;
+      margin-top: 32px;
+    }
+    .pillar,
+    .panel,
+    .roadmap {
+      padding: 20px;
+    }
+  }
+  @media (max-width: 520px) {
+    .metrics {
+      grid-template-columns: 1fr;
+    }
+    .roadmap-actions {
+      flex-direction: column;
+      width: 100%;
+    }
+    .roadmap-actions .btn {
+      width: 100%;
+    }
+  }
+</style>

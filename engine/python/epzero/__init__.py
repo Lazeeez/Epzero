@@ -25,7 +25,7 @@ from .auto import Plan, build, plan
 try:
     __version__ = version("epzero")
 except PackageNotFoundError:  # running from a source tree
-    __version__ = "0.0.0"
+    __version__ = "1.0.0"
 
 __all__ = [
     "Database",

@@ -74,14 +74,19 @@
   .credits a {
     color: var(--text-2);
   }
-  @media (max-width: 640px) {
+  @media (max-width: 720px) {
     .inner {
       grid-template-columns: 1fr;
+      padding: 36px 0 32px;
+      gap: 20px;
     }
     nav {
       flex-direction: row;
       flex-wrap: wrap;
-      gap: 10px 20px;
+      gap: 12px 20px;
+    }
+    nav a {
+      padding: 4px 0;
     }
   }
 </style>

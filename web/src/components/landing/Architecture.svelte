@@ -114,17 +114,27 @@
       background-position: 160% 0, 0 0;
     }
   }
-  @media (max-width: 900px) {
+  @media (max-width: 960px) {
     .lane {
       grid-template-columns: 1fr;
       gap: 12px;
+      margin-top: 32px;
     }
     ol {
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 12px;
     }
     li::after {
       display: none;
+    }
+  }
+  @media (max-width: 560px) {
+    ol {
+      grid-template-columns: 1fr;
+      gap: 10px;
+    }
+    li {
+      padding: 16px 18px;
     }
   }
 </style>

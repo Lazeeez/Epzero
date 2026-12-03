@@ -830,8 +830,13 @@
     }
     .buttons .btn:not(.icon-only) {
       font-size: 0;
-      width: 36px;
+      width: 40px;
+      height: 40px;
       padding: 0;
+    }
+    .knobs .btn.icon-only {
+      width: 40px;
+      height: 40px;
     }
     .dock {
       display: none;

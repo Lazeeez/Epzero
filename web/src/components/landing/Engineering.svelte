@@ -358,21 +358,33 @@
       stroke-dashoffset: 0;
     }
   }
-  @media (max-width: 1000px) {
+  @media (max-width: 1024px) {
     .bento {
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      margin-top: 36px;
+    }
+    .wide {
+      grid-column: span 2;
+      grid-template-columns: 1fr;
+      gap: 20px;
     }
   }
-  @media (max-width: 700px) {
+  @media (max-width: 680px) {
     .bento {
       grid-template-columns: 1fr;
     }
     .wide {
       grid-column: auto;
-      grid-template-columns: 1fr;
+    }
+    .tile {
+      padding: 20px;
+    }
+    .bar-row {
+      grid-template-columns: 62px 1fr 48px;
+      gap: 10px;
     }
     .big {
-      font-size: 44px;
+      font-size: clamp(36px, 10vw, 46px);
     }
   }
 </style>

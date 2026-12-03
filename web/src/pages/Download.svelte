@@ -397,15 +397,20 @@ epzero-collection prune ./documents --keep 2 --apply`,
         <p class="edition-meta"><code>pip install epzero</code> · Source on GitHub</p>
       </article>
       <article class="card edition pro" use:reveal={0.08} use:spotlight>
-        <span class="tag next">Proprietary · Commercial</span>
+        <span class="tag next">In Progress · Commercial Early Access</span>
         <h3>Epzero Pro</h3>
         <p>
-          Everything in Epzero Open Source plus the proprietary <strong>SAH-SQ4</strong> coupled subspace-rotated 4-bit quantization engine,
-          fast 4-bit graph construction, FP16 reranking, and unified high-recall cross-modal out-of-distribution search—drop-in compatible with
-          the <code>epzero</code> Python API.
+          Everything in Epzero Open Source plus our proprietary <strong>SAH-SQ4</strong> coupled subspace-rotated 4-bit traversal engine,
+          zero-trial analytical dimension selection, optional FP16 reranking (~2× lower vector RAM), and unified high-recall cross-modal
+          OOD search—drop-in compatible with the <code>epzero</code> Python API.
+        </p>
+        <p class="edition-stats num">
+          Preliminary micro-eval (i5-13420H): 99.45–99.95% OOD R@10 (m = 50–5,000) · 100% under 50× outliers · 29.5 µs p50 (FP16, ef = 80).
+          Full 14-dataset Xeon/EPYC/Granite Rapids server benchmarks running now.
         </p>
         <div class="edition-cta">
-          <a class="btn btn-primary" href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20Licensing">Request commercial license</a>
+          <a class="btn btn-primary" href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20Early%20Access">Request early access</a>
+          <a class="btn btn-ghost" href={router.href("home", "#pro")}>Preview benchmarks</a>
           <span class="edition-meta">licensing@epzero.dev</span>
         </div>
       </article>
@@ -594,10 +599,11 @@ epzero-collection prune ./documents --keep 2 --apply`,
     position: absolute;
     top: 10px;
     right: 10px;
+    z-index: 1;
   }
   pre {
     margin: 0;
-    padding: 18px 20px;
+    padding: 18px 80px 18px 20px;
     overflow-x: auto;
     border: 1px solid var(--border);
     border-radius: 12px;
@@ -695,6 +701,14 @@ epzero-collection prune ./documents --keep 2 --apply`,
     font-size: 14.5px;
     line-height: 1.65;
   }
+  .edition-stats {
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+    color: var(--text);
+    font: 500 12.5px/1.55 var(--mono);
+  }
   .edition-meta {
     margin-top: auto;
     color: var(--muted);
@@ -732,20 +746,67 @@ epzero-collection prune ./documents --keep 2 --apply`,
   }
   @media (max-width: 980px) {
     .features {
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @media (max-width: 820px) {
+    .editions {
+      grid-template-columns: 1fr;
     }
   }
   @media (max-width: 640px) {
-    .features,
-    .editions {
+    .download {
+      padding: calc(var(--nav-h) + 32px) 0 36px;
+    }
+    .head h1 {
+      font-size: clamp(32px, 8.2vw, 44px);
+    }
+    .features {
       grid-template-columns: 1fr;
+    }
+    .feature,
+    .edition {
+      padding: 20px;
     }
     .install {
       display: flex;
       justify-content: space-between;
+      width: 100%;
+      padding: 10px 10px 10px 14px;
+      gap: 10px;
+    }
+    .install code {
+      font-size: 14px;
+      overflow-x: auto;
+    }
+    .tabs {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      padding-bottom: 6px;
+      margin-bottom: 14px;
+      scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
+    }
+    .tabs::-webkit-scrollbar {
+      display: none;
+    }
+    .tabs button {
+      flex: 0 0 auto;
+      min-height: 40px;
     }
     pre {
+      padding: 46px 14px 16px;
       font-size: 12.5px;
+    }
+    .edition-cta,
+    .actions {
+      flex-direction: column;
+      align-items: stretch;
+      width: 100%;
+    }
+    .edition-cta .btn,
+    .actions .btn {
+      width: 100%;
     }
   }
 </style>

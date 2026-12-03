@@ -52,7 +52,7 @@
         <div>
           <span class="kicker">Open Source (MIT) · Linux · macOS · Windows · Python 3.10–3.13</span>
           <code><span aria-hidden="true">$ </span>pip install epzero</code>
-          <p class="pro-note">Need proprietary <strong>SAH-SQ4</strong> for high-dimensional or cross-modal OOD search? <a href={router.href("download", "#editions")}>Compare Epzero Pro →</a></p>
+          <p class="pro-note">Need proprietary <strong>SAH-SQ4</strong> for high-dimensional or cross-modal OOD search? <a href="#pro">Preview Epzero Pro (in progress) →</a></p>
         </div>
         <a class="btn btn-primary" href={router.href("download")}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 19h14" /></svg>
@@ -162,7 +162,23 @@
   }
   @media (max-width: 1000px) {
     .grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      margin-top: 36px;
+    }
+  }
+  @media (max-width: 680px) {
+    .grid {
       grid-template-columns: 1fr;
+    }
+    .tile {
+      padding: 20px;
+    }
+    .install {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .install .btn {
+      width: 100%;
     }
   }
 </style>

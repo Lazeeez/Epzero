@@ -71,7 +71,7 @@
   });
   $effect(() => {
     if (!menuOpen) return;
-    const wide = matchMedia("(min-width: 721px)");
+    const wide = matchMedia("(min-width: 861px)");
     const onKey = (event: KeyboardEvent) => event.key === "Escape" && closeMenu(true);
     const onWide = () => wide.matches && closeMenu();
     addEventListener("keydown", onKey);
@@ -378,18 +378,19 @@
     inset: 0;
     z-index: 48;
     border: 0;
-    background: rgba(0, 0, 0, 0.35);
+    background: rgba(0, 0, 0, 0.48);
+    backdrop-filter: blur(4px);
     animation: fade 0.2s var(--ease);
   }
   .menu {
     position: fixed;
     z-index: 49;
-    top: calc(var(--nav-h) + 8px);
-    right: max(12px, env(safe-area-inset-right, 0px));
-    width: min(300px, calc(100% - 24px));
+    top: calc(var(--nav-h) + 10px);
+    right: max(16px, env(safe-area-inset-right, 0px));
+    width: min(320px, calc(100% - 32px));
     display: grid;
-    gap: 2px;
-    padding: 8px;
+    gap: 4px;
+    padding: 10px;
     background: var(--surface-solid);
     transform-origin: top right;
     animation: drop 0.25s var(--ease);
@@ -452,7 +453,19 @@
     }
   }
 
-  @media (max-width: 720px) {
+  @media (max-width: 1020px) {
+    .inner {
+      gap: 14px;
+    }
+    .tabs {
+      margin-left: 4px;
+    }
+    .link {
+      padding: 7px 9px;
+      font-size: 14px;
+    }
+  }
+  @media (max-width: 860px) {
     .tabs,
     .cta {
       display: none;
@@ -460,15 +473,20 @@
     .menu-button {
       display: grid;
     }
+    .icon {
+      width: 40px;
+      height: 40px;
+    }
     .inner,
     .overlay .inner {
-      width: calc(100% - 32px);
+      width: calc(100% - 36px);
       gap: 12px;
     }
     /* Narrow bars: the free-look toggle is just its icon, and while it's on it takes the theme
        toggle's place. */
     .look {
-      width: 36px;
+      width: 40px;
+      height: 40px;
       padding: 0;
       justify-content: center;
     }

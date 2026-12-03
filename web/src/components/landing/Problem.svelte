@@ -161,16 +161,36 @@
     font-size: 12.5px;
     line-height: 1.55;
   }
-  @media (max-width: 900px) {
+  @media (max-width: 960px) {
     .grid {
       grid-template-columns: 1fr;
-    }
-    .row {
-      grid-template-columns: 110px 1fr 62px;
-      gap: 10px;
+      gap: 28px;
     }
     dd {
-      font-size: 22px;
+      font-size: 24px;
+    }
+  }
+  @media (max-width: 560px) {
+    .race {
+      padding: 18px;
+      gap: 16px;
+    }
+    .row {
+      grid-template-columns: 1fr auto;
+      gap: 6px 12px;
+    }
+    .bar {
+      grid-column: 1 / -1;
+      grid-row: 2;
+    }
+    .facts {
+      gap: 10px;
+    }
+    dt {
+      font-size: 11.5px;
+    }
+    dd {
+      font-size: 20px;
     }
   }
 </style>

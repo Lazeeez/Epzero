@@ -25,7 +25,16 @@ test("phone: explainer stepper, expandable search sheet and blog table cards", a
   expect(Math.abs((await top()) - y)).toBeLessThan(2);
   await stepper.getByRole("button", { name: "Previous step" }).click();
   await expect(steps.nth(0)).toHaveClass(/active/);
+  const pro = page.locator("#pro");
+  await pro.scrollIntoViewIfNeeded();
+  await expect(pro.getByRole("heading", { level: 2 })).toContainText("SAH-SQ4");
   expect(await fits(page)).toBe(true);
+
+  // Tablet portrait (768px): navigation switches cleanly to the drawer and nothing overflows sideways.
+  await page.setViewportSize({ width: 768, height: 1024 });
+  await expect(page.getByRole("button", { name: "Open the menu" })).toBeVisible();
+  expect(await fits(page)).toBe(true);
+  await page.setViewportSize({ width: 390, height: 844 });
 
   // The search sheet expands for the results and shrinks back to show the graph.
   await page.goto("try");

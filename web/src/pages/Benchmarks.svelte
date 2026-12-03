@@ -506,6 +506,68 @@
     </p>
   </section>
 
+  <section id="pro-benchmarks" class="container block pro-bench" aria-labelledby="pro-bench-title">
+    <h2 id="pro-bench-title" class="block-title" use:reveal>Epzero Pro (in progress): SAH-SQ4 preliminary benchmarks</h2>
+    <p class="caption lead" use:reveal>
+      <strong>Epzero Pro</strong> adds our proprietary <strong>SAH-SQ4</strong> (Signal-Aligned Hadamard 4-bit) traversal engine on top
+      of the same C++20 SIMD core. Full 14-dataset server comparisons (1M–8.8M vectors on Intel Xeon Gold 6226, AMD EPYC 7513, and Intel
+      Xeon 6 Granite Rapids) are currently running; below are the verified local micro-evaluation measurements already completed on an
+      Intel Core i5-13420H (AVX2 / AVX-VNNI, single thread).
+    </p>
+    <div class="card panel" use:reveal use:spotlight>
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Epzero Pro preliminary SAH-SQ4 benchmarks">
+        <table>
+          <thead>
+            <tr>
+              <th>Check (512-d, single thread)</th>
+              <th>SAH-SQ4 (Pro)</th>
+              <th>Baseline</th>
+              <th>Notes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>OOD shift, m = 50 learning queries</td>
+              <td class="win">99.45% R@10</td>
+              <td>90.25% (query-only) · 88.55% (PCA-LVQ4)</td>
+              <td>128-d 4-bit codes with shrinkage</td>
+            </tr>
+            <tr>
+              <td>OOD shift, m = 500–5,000 queries</td>
+              <td class="win">99.85–99.95% R@10</td>
+              <td>88.70–97.40% (query-only) · 88.55% (PCA)</td>
+              <td>Stable across small &amp; large m</td>
+            </tr>
+            <tr>
+              <td>50× heavy-tail outlier spike</td>
+              <td class="win">100.0% R@10</td>
+              <td>97.10% (global SQ4)</td>
+              <td>Hadamard coordinate equalization</td>
+            </tr>
+            <tr>
+              <td>Unnormalized Cosine (k = 100)</td>
+              <td class="win">99.35% R@100</td>
+              <td>99.20% R@10 post-compaction</td>
+              <td>Disjoint test queries</td>
+            </tr>
+            <tr>
+              <td>FP16 rerank latency (ef = 80 / 320)</td>
+              <td class="win">29.5 / 101.4 µs p50</td>
+              <td>45.2 / 143.0 µs p99</td>
+              <td>~2× lower full-vector RAM vs FP32</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <p class="caption" use:reveal>
+      See the full <a href={router.href("home", "#pro")}>Epzero Pro preview</a> or
+      <a href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20Early%20Access">request early access (licensing@epzero.dev)</a>.
+      Full dedicated server results will replace this preliminary table as soon as the 3-CPU cluster suite finishes.
+    </p>
+  </section>
+
 </div>
 
 <style>
@@ -536,6 +598,7 @@
   }
   .ratios {
     display: inline-flex;
+    flex-wrap: wrap;
     gap: 4px;
   }
   .ratio {
@@ -897,8 +960,9 @@
   }
   .removed header {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
-    gap: 12px;
+    gap: 6px 12px;
     margin-bottom: 8px;
   }
   .removed header span {
@@ -913,16 +977,51 @@
     line-height: 1.6;
   }
   @media (max-width: 900px) {
+    .bench {
+      padding: calc(var(--nav-h) + 40px) 0 40px;
+    }
     .stats {
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      margin-top: 32px;
     }
     .two,
     .removed {
       grid-template-columns: 1fr;
     }
     dd {
-      font-size: 30px;
+      font-size: 28px;
     }
+  }
+  @media (max-width: 520px) {
+    .bench {
+      padding: calc(var(--nav-h) + 28px) 0 36px;
+    }
+    .head h1 {
+      font-size: clamp(30px, 8.2vw, 40px);
+    }
+    .stats {
+      grid-template-columns: 1fr;
+      gap: 12px;
+    }
+    .stats div {
+      padding: 16px;
+    }
+    .panel {
+      padding: 16px;
+    }
+    .build-row {
+      grid-template-columns: 60px 1fr 54px;
+      gap: 8px;
+      font-size: 13px;
+    }
+  }
+  .pro-bench td {
+    white-space: normal;
+  }
+  .pro-bench td.win {
+    color: var(--good);
+    font-weight: 700;
+    white-space: nowrap;
   }
   .filter-table th[scope="row"] {
     color: var(--text);

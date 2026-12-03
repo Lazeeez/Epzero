@@ -164,10 +164,11 @@
   }
   h1 {
     max-width: 820px;
-    font-size: clamp(44px, 7.6vw, 96px);
+    font-size: clamp(36px, 7.2vw, 92px);
     font-weight: 700;
-    letter-spacing: -0.045em;
-    line-height: 0.98;
+    letter-spacing: -0.042em;
+    line-height: 1.02;
+    text-wrap: balance;
   }
   .lede {
     max-width: 610px;
@@ -339,12 +340,19 @@
       transform: translateY(10px);
     }
   }
-  /* Phones: the loading line and the ready line wrap differently. Reserving both rows keeps the
-     (vertically centered) hero from shifting when the index comes up. */
-  @media (max-width: 640px) {
-    .telemetry {
-      min-height: 48px;
-      align-content: flex-start;
+  /* Tablets: place the live query card cleanly in flow below the hero content so it never
+     overlaps the actions or telemetry line at 900–1180px. */
+  @media (max-width: 1180px) {
+    .hero {
+      align-content: center;
+      gap: 28px;
+    }
+    .live {
+      position: relative;
+      right: auto;
+      bottom: auto;
+      width: min(380px, calc(100% - 40px));
+      margin-left: max(20px, calc((100% - var(--content)) / 2));
     }
   }
   @media (max-width: 900px) {
@@ -353,7 +361,39 @@
     }
     /* On narrow screens the text sits over the graph: veil it more. */
     .shade {
-      background: linear-gradient(180deg, color-mix(in srgb, var(--page) 45%, transparent), color-mix(in srgb, var(--page) 78%, transparent) 55%, var(--page));
+      background: linear-gradient(180deg, color-mix(in srgb, var(--page) 52%, transparent), color-mix(in srgb, var(--page) 84%, transparent) 55%, var(--page));
+    }
+  }
+  /* Phones: comfortable spacing, crisp headline scale, full-width buttons, no overlapping scroll cue. */
+  @media (max-width: 640px) {
+    .hero {
+      min-height: min(86svh, 680px);
+      padding: calc(var(--nav-h) + 32px) 0 48px;
+    }
+    h1 {
+      font-size: clamp(32px, 8.8vw, 44px);
+      line-height: 1.05;
+    }
+    .lede {
+      margin-top: 18px;
+      font-size: 16px;
+    }
+    .actions {
+      margin-top: 26px;
+      flex-direction: column;
+    }
+    .actions .btn {
+      width: 100%;
+      height: 48px;
+    }
+    .telemetry {
+      min-height: 48px;
+      margin-top: 28px;
+      align-content: flex-start;
+      gap: 6px 14px;
+    }
+    .scroll {
+      display: none;
     }
   }
 </style>

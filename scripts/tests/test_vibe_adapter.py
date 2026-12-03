@@ -8,6 +8,8 @@ import numpy as np
 import pytest
 
 UPSTREAM = Path(os.environ.get("VIBE_TEST_ROOT", "build/vibe-public-submission-20261202")).resolve()
+if not UPSTREAM.is_dir():
+    pytest.skip(f"upstream VIBE checkout not present at {UPSTREAM}", allow_module_level=True)
 sys.path.insert(0, str(UPSTREAM))
 from vibe.algorithms.epzero.module import Epzero
 from vibe.runner import run_individual_query
@@ -16,6 +18,7 @@ import epzero
 
 @pytest.mark.parametrize("metric", ["euclidean", "cosine", "normalized", "ip"])
 def test_upstream_runner_and_exact_neighbors(metric):
+    pytest.importorskip("numba")
     rng = np.random.default_rng(721)
     x = rng.normal(size=(320,16)).astype(np.float32)
     q = rng.normal(size=(6,16)).astype(np.float32)
@@ -71,7 +74,7 @@ def test_ood_learning_is_bounded_separate_and_does_not_leak_to_next_fit(monkeypa
 
 
 def test_plan_metadata_survives_hdf5(tmp_path):
-    import h5py
+    h5py = pytest.importorskip("h5py")
     x = np.random.default_rng(91).normal(size=(80,8)).astype(np.float32)
     algo = Epzero('euclidean',8,40); algo.fit(x)
     with h5py.File(tmp_path/'attrs.hdf5','w') as out:
