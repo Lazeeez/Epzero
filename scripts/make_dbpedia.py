@@ -16,7 +16,7 @@ import time
 
 import numpy as np
 
-ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "ann")
+ROOT = os.environ.get("EPZERO_DBPEDIA_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "ann")
 RAW = os.path.join(ROOT, "dbpedia-openai-raw")
 OUT = os.path.join(ROOT, "dbpedia-openai-1000k-angular.hdf5")
 QUERIES = 10_000
@@ -94,5 +94,12 @@ def build():
     print("wrote", OUT)
 
 
+def both():
+    import shutil
+    download()
+    build()
+    shutil.rmtree(RAW, ignore_errors=True)
+
+
 if __name__ == "__main__":
-    {"download": download, "build": build}[sys.argv[1] if len(sys.argv) > 1 else "build"]()
+    {"download": download, "build": build, "both": both}[sys.argv[1] if len(sys.argv) > 1 else "build"]()

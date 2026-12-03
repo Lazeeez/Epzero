@@ -20,7 +20,7 @@
 #SBATCH --constraint=gold6226
 #SBATCH --partition=coc-cpu,ice-cpu   # the partitions with Gold 6226 nodes
 #SBATCH --mem=0
-#SBATCH --tmp=60G
+#SBATCH --tmp=100G
 #SBATCH --time=16:00:00
 #SBATCH --output=vibe-%j.log
 set -euo pipefail
@@ -31,12 +31,48 @@ COUNT="${COUNT:-100}"
 PARALLELISM="${PARALLELISM:-12}"
 vibe_runtime
 vibe_local
-VIBE_FAKEROOT="$(cat "$EPZERO_ROOT/.vibe/fakeroot" 2>/dev/null || true)"
-export VIBE_FAKEROOT
-for method in $VIBE_METHODS; do
-  [ -f "$VIBE_DIR/images/$method.sif" ] || { echo "no image for $method: run scripts/pace/vibe-images.sbatch first"; exit 1; }
-done
-[ -f "$VIBE_DIR/plot.sif" ] || { echo "no plot.sif: run scripts/pace/vibe-images.sbatch first"; exit 1; }
+trap 'rm -rf "${VIBE_LOCAL:?}"' EXIT
+export APPTAINER_TMPDIR="$VIBE_LOCAL/tmp" APPTAINER_CACHEDIR="$VIBE_LOCAL/cache"
+mkdir -p "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"
+
+WORK="$VIBE_LOCAL/vibe"
+mkdir -p "$WORK/images" "$WORK/data"
+(cd "$VIBE_DIR" && tar --exclude=./images --exclude=./results --exclude=./data --exclude=./.git -cf - .) | (cd "$WORK" && tar -xf -)
+
+if [ -n "${BUILD_LOCAL:-}" ]; then
+  # Zero .sif images on scratch: build all requested images + plot.sif on the compute node's local disk.
+  printf 'Bootstrap: docker\nFrom: ubuntu:24.04\n\n%%post\n  true\n' > "$VIBE_LOCAL/probe.def"
+  if singularity build -F "$VIBE_LOCAL/probe.sif" "$VIBE_LOCAL/probe.def"; then
+    export VIBE_FAKEROOT=""
+  elif VIBE_FAKEROOT=1 singularity build -F "$VIBE_LOCAL/probe.sif" "$VIBE_LOCAL/probe.def"; then
+    export VIBE_FAKEROOT=1
+  else
+    echo "This node can't build container images, plain or with --fakeroot." >&2
+    exit 1
+  fi
+  rm -f "$VIBE_LOCAL/probe.sif" "$VIBE_LOCAL/probe.def"
+  (
+    cd "$WORK"
+    for method in $VIBE_METHODS; do
+      echo "== build $method (node-local)"
+      ./install.sh --algorithm "$method" --build-dir "$VIBE_LOCAL/build" --image-dir "$WORK/images" --force
+    done
+    rm -f "$WORK/images/base.sif"
+    echo "== build plot.sif (node-local)"
+    singularity build -F "$WORK/plot.sif" plot.def
+  )
+  IMG_DIR="$WORK/images"
+else
+  VIBE_FAKEROOT="$(cat "$EPZERO_ROOT/.vibe/fakeroot" 2>/dev/null || true)"
+  export VIBE_FAKEROOT
+  for method in $VIBE_METHODS; do
+    [ -f "$VIBE_DIR/images/$method.sif" ] || { echo "no image for $method: run scripts/pace/vibe-images.sbatch first (or pass BUILD_LOCAL=1)"; exit 1; }
+    ln -s "$VIBE_DIR/images/$method.sif" "$WORK/images/$method.sif"
+  done
+  [ -f "$VIBE_DIR/plot.sif" ] || { echo "no plot.sif: run scripts/pace/vibe-images.sbatch first (or pass BUILD_LOCAL=1)"; exit 1; }
+  ln -sf "$VIBE_DIR/plot.sif" "$WORK/plot.sif"
+  IMG_DIR="$VIBE_DIR/images"
+fi
 python3 -c "from ctypes.util import find_library as f; assert f('numa'), 'libnuma missing'"
 
 OUT="$EPZERO_ROOT/pace-results/vibe/$DATASET-$SLURM_JOB_ID"
@@ -45,17 +81,10 @@ mkdir -p "$OUT"
   date -u; hostname; lscpu; free -g
   singularity --version
   git -C "$VIBE_DIR" rev-parse HEAD
-  singularity exec "$VIBE_DIR/images/epzero.sif" python3 -c "import epzero; print('epzero', epzero.__version__)"
-  singularity exec "$VIBE_DIR/images/epzero.sif" cat /opt/epzero-commit 2>/dev/null || echo "epzero: the PyPI release"
-  echo "methods: $VIBE_METHODS; count $COUNT; parallelism $PARALLELISM"
+  singularity exec "$IMG_DIR/epzero.sif" python3 -c "import epzero; print('epzero', epzero.__version__)"
+  singularity exec "$IMG_DIR/epzero.sif" cat /opt/epzero-commit 2>/dev/null || echo "epzero: the PyPI release"
+  echo "methods: $VIBE_METHODS; count $COUNT; parallelism $PARALLELISM; build_local=${BUILD_LOCAL:-0}"
 } > "$OUT/node.txt" 2>&1
-
-# VIBE on the node's disk: its code and the chosen images (linked), the dataset, its results.
-WORK="$VIBE_LOCAL/vibe"
-mkdir -p "$WORK/images" "$WORK/data"
-(cd "$VIBE_DIR" && tar --exclude=./images --exclude=./results --exclude=./data --exclude=./.git -cf - .) | (cd "$WORK" && tar -xf -)
-for method in $VIBE_METHODS; do ln -s "$VIBE_DIR/images/$method.sif" "$WORK/images/$method.sif"; done
-ln -sf "$VIBE_DIR/plot.sif" "$WORK/plot.sif"
 
 echo "== download $DATASET"
 curl -fsSL --retry 3 -o "$WORK/data/$DATASET.hdf5.part" \

@@ -41,12 +41,13 @@ VENV="$EPZERO_ROOT/.pace-bench"
 DATA="data/ann/$DATASET.hdf5"
 HW="${HW:-gold6226}"
 CACHE="data/indexes/compete-$HW"
-if [ -n "${LOCAL:-}" ] && [ -n "${TMPDIR:-}" ] && [ -w "$TMPDIR" ]; then
-  # LOCAL=1: indexes on the node's own disk, which keeps them off scratch. On PACE that is the node's
-  # shared /tmp, not a per-job folder, so the job makes its own and deletes it when it ends.
-  CACHE="${TMPDIR:?}/epzero-${SLURM_JOB_ID:?}"
-  trap 'rm -rf "${TMPDIR:?}/epzero-${SLURM_JOB_ID:?}"' EXIT
-  echo "index cache: $CACHE ($(df -h "$TMPDIR" | awk 'NR==2{print $4" free"}'))"
+LOCAL_ROOT="${SLURM_TMPDIR:-${TMPDIR:-/tmp}}"
+if [ -n "${LOCAL:-}" ] && [ -n "$LOCAL_ROOT" ] && [ -w "$LOCAL_ROOT" ]; then
+  # LOCAL=1: datasets and indexes live on the compute node's local disk, keeping scratch free.
+  CACHE="${LOCAL_ROOT:?}/epzero-${SLURM_JOB_ID:?}"
+  mkdir -p "$CACHE"
+  trap 'rm -rf "${CACHE:?}"' EXIT
+  echo "local workdir: $CACHE ($(df -h "$LOCAL_ROOT" | awk 'NR==2{print $4" free"}'))"
 fi
 [ -x "$VENV/bin/python" ] || { echo "set up first: bash scripts/pace/bench-env.sh && bash scripts/pace/compete-env.sh"; exit 1; }
 if [ -n "${VIBE:-}" ]; then
@@ -57,6 +58,19 @@ if [ -n "${VIBE:-}" ]; then
   DATA="$CACHE/$DATASET.hdf5"
   curl -fsSL --retry 3 -o "$DATA.part" "https://huggingface.co/datasets/vector-index-bench/vibe/resolve/main/$DATASET.hdf5"
   mv "$DATA.part" "$DATA"
+  echo "dataset: $DATASET ($(du -h "$DATA" | cut -f1))"
+elif [ ! -f "$DATA" ] && [ -n "${LOCAL:-}" ] && [ "$CACHE" != "data/indexes/compete-$HW" ]; then
+  # Standard ann-benchmarks datasets downloaded/built directly on the compute node's local disk.
+  mkdir -p "$CACHE"
+  DATA="$CACHE/$DATASET.hdf5"
+  if [ "$DATASET" = "dbpedia-openai-1000k-angular" ]; then
+    echo "== download + build $DATASET on compute node ($CACHE)"
+    EPZERO_DBPEDIA_DIR="$CACHE" "$VENV/bin/python" scripts/make_dbpedia.py both
+  else
+    echo "== download $DATASET onto compute node ($CACHE)"
+    curl -fsSL --retry 3 -o "$DATA.part" "https://ann-benchmarks.com/$DATASET.hdf5"
+    mv "$DATA.part" "$DATA"
+  fi
   echo "dataset: $DATASET ($(du -h "$DATA" | cut -f1))"
 fi
 [ -f "$DATA" ] || { echo "download first: scripts/download_ann_dataset.sh $DATASET"; exit 1; }

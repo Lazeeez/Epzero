@@ -20,7 +20,25 @@ cd "$SLURM_SUBMIT_DIR"
 source scripts/pace/env.sh
 VENV="$EPZERO_ROOT/.pace-bench"
 [ -x "$VENV/bin/python" ] || { echo "set up first: bash scripts/pace/bench-env.sh"; exit 1; }
-[ -f data/sift/sift_base.fvecs ] || { echo "download first: scripts/download_sift1m.sh"; exit 1; }
+
+OUT=pace-results/gold6226
+CACHE=data/indexes/compare-gold6226
+DATA_DIR=data/sift
+LOCAL_ROOT="${SLURM_TMPDIR:-${TMPDIR:-/tmp}}"
+if [ -n "${LOCAL:-}" ] && [ -n "$LOCAL_ROOT" ] && [ -w "$LOCAL_ROOT" ]; then
+  WORK="${LOCAL_ROOT:?}/epzero-compare-${SLURM_JOB_ID:?}"
+  mkdir -p "$WORK/cache"
+  trap 'rm -rf "${WORK:?}"' EXIT
+  CACHE="$WORK/cache"
+  if [ ! -f "$DATA_DIR/sift_base.fvecs" ]; then
+    echo "== download SIFT1M onto compute node ($WORK)"
+    curl -fsSL --retry 3 -o "$WORK/sift.tar.gz" ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz
+    tar -xzf "$WORK/sift.tar.gz" -C "$WORK"
+    rm -f "$WORK/sift.tar.gz"
+    DATA_DIR="$WORK/sift"
+  fi
+fi
+[ -f "$DATA_DIR/sift_base.fvecs" ] || { echo "download first: scripts/download_sift1m.sh (or pass LOCAL=1)"; exit 1; }
 
 # hnswlib compiles with -march=native on this node; Epzero installs from this checkout.
 exec 9>"$VENV/.install.lock"
@@ -29,10 +47,8 @@ flock 9
 "$VENV/bin/pip" install --quiet --no-deps --force-reinstall "$EPZERO_ROOT/engine"
 flock -u 9
 
-OUT=pace-results/gold6226
-CACHE=data/indexes/compare-gold6226
 mkdir -p "$OUT" "$CACHE"
-COMMON=(--data data/sift --cache "$CACHE" --M 16 --efc 200 --threads "$(nproc)")
+COMMON=(--data "$DATA_DIR" --cache "$CACHE" --M 16 --efc 200 --threads "$(nproc)")
 
 echo "== build all three on $(nproc) cores"
 "$VENV/bin/python" bench/compare_libs.py "${COMMON[@]}" --rounds 1 --ef 10 --out "$OUT/sift1m-compare-build.json"

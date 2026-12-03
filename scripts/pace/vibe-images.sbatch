@@ -21,6 +21,7 @@ source scripts/pace/vibe-lib.sh
 [ -f "$VIBE_DIR/vibe/algorithms/epzero/image.def" ] || { echo "run scripts/pace/vibe-env.sh first"; exit 1; }
 vibe_runtime
 vibe_local
+trap 'rm -rf "${VIBE_LOCAL:?}"' EXIT
 export APPTAINER_TMPDIR="$VIBE_LOCAL/tmp" APPTAINER_CACHEDIR="$VIBE_LOCAL/cache"
 mkdir -p "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"
 
@@ -45,7 +46,10 @@ for method in $VIBE_METHODS; do
   ./install.sh --algorithm "$method" --build-dir "$VIBE_LOCAL" --image-dir images --force
 done
 echo "== plot (exports results)"
-singularity build -F plot.sif plot.def
+singularity build -F "$VIBE_LOCAL/plot.sif" plot.def
+mv "$VIBE_LOCAL/plot.sif" plot.sif
+# base.sif is only needed while building child images; drop it to save 1-2 GB of scratch.
+rm -f images/base.sif
 
 echo "== images"
 ls -la images plot.sif

@@ -1,19 +1,17 @@
 #!/usr/bin/env bash
-# Release 1.0.0 PACE benchmark sweep on dedicated Gold 6226 nodes:
-#   1. SIFT1M (Epzero 1.0.0 vs hnswlib vs FAISS via compare.sbatch, when data/sift is present)
-#   2. Core ann-benchmarks datasets (GIST1M, DBpedia OpenAI, GloVe-100, DEEP10M) at k = 10 and k = 100
-#   3. Core VIBE in-distribution + OOD text-to-image datasets at k = 10 and k = 100
+# Release 1.0.0 PACE benchmark sweep on dedicated Gold 6226 nodes.
+# ALL heavy work, dataset downloads/builds, and index caches run on the compute node's local
+# $SLURM_TMPDIR/$TMPDIR (1 TB) and are deleted on job exit — scratch only receives small JSON logs.
 #
-# Run once on a login node before submitting:
+# Run once on a login node before submitting (small Python venvs only; no datasets):
 #   bash scripts/pace/bench-env.sh
 #   bash scripts/pace/compete-env.sh
-#   scripts/download_sift1m.sh
-#   scripts/download_ann_dataset.sh gist-960-euclidean glove-100-angular deep-image-96-angular
 #
 # Submit as one chained queue (safe against shared .pace-bench installs):
 #   bash scripts/pace/round16-1.0.sh
 #   AFTER=<job_id> bash scripts/pace/round16-1.0.sh
 #   SKIP_DEEP=1 bash scripts/pace/round16-1.0.sh     # skip 16h DEEP10M jobs for faster turnaround
+#   SKIP_DBPEDIA=1 bash scripts/pace/round16-1.0.sh  # skip DBpedia parquet download+build
 set -euo pipefail
 
 last="${AFTER:-}"
@@ -29,38 +27,36 @@ chain() {  # libs dataset k widths [VAR=value ...]
   shift 4
   last=$(env DATASET="$dataset" K="$k" WIDTHS="$widths" TAG="release100-k$k" LIBS="$libs" LOCAL=1 "$@" \
     sbatch --parsable --export=ALL $(after) scripts/pace/speed.sbatch)
-  echo "$last  release100 speed $dataset k=$k on ${HW:-gold6226}"
+  echo "$last  release100 speed $dataset k=$k on ${HW:-gold6226} (node-local TMPDIR)"
 }
 
-if [ -z "${SKIP_SIFT:-}" ] && [ -f data/sift/sift_base.fvecs ]; then
-  last=$(sbatch --parsable $(after) scripts/pace/compare.sbatch)
-  echo "$last  release100 compare SIFT1M on gold6226"
-else
-  echo "skip  SIFT1M compare (set SKIP_SIFT= or run scripts/download_sift1m.sh first)"
+if [ -z "${SKIP_SIFT:-}" ]; then
+  last=$(env LOCAL=1 sbatch --parsable --export=ALL $(after) scripts/pace/compare.sbatch)
+  echo "$last  release100 compare SIFT1M on gold6226 (node-local TMPDIR)"
 fi
 
 for k in 10 100; do
   widths=$([ "$k" = 100 ] && echo "$WIDE100" || echo "$WIDE10")
-  # Core ann-benchmarks datasets (skip gracefully if not downloaded yet)
-  for dataset in gist-960-euclidean dbpedia-openai-1000k-angular glove-100-angular; do
-    if [ -f "data/ann/$dataset.hdf5" ]; then
-      chain "$ID_LIBS" "$dataset" "$k" "$widths"
-    else
-      echo "skip  $dataset k=$k (missing data/ann/$dataset.hdf5)"
-    fi
+
+  # Core ann-benchmarks datasets (downloaded directly onto compute-node TMPDIR; zero scratch)
+  for dataset in gist-960-euclidean glove-100-angular; do
+    chain "$ID_LIBS" "$dataset" "$k" "$widths"
   done
-  if [ -z "${SKIP_DEEP:-}" ] && [ -f "data/ann/deep-image-96-angular.hdf5" ]; then
+  if [ -z "${SKIP_DBPEDIA:-}" ]; then
+    chain "$ID_LIBS" dbpedia-openai-1000k-angular "$k" "$widths"
+  fi
+  if [ -z "${SKIP_DEEP:-}" ]; then
     chain "$ID_LIBS" deep-image-96-angular "$k" "$widths" SBATCH_TIMELIMIT=16:00:00
   fi
 
-  # VIBE modern in-distribution datasets (downloaded onto node-local $TMPDIR)
+  # VIBE modern in-distribution datasets (downloaded directly onto compute-node TMPDIR)
   for dataset in agnews-mxbai-1024-euclidean arxiv-nomic-768-normalized \
                  gooaq-distilroberta-768-normalized imagenet-clip-512-normalized \
                  yahoo-minilm-384-normalized; do
     chain "$ID_LIBS" "$dataset" "$k" "$widths" VIBE=1
   done
 
-  # VIBE out-of-distribution text-to-image datasets
+  # VIBE out-of-distribution text-to-image datasets (downloaded directly onto compute-node TMPDIR)
   for dataset in laion-clip-512-normalized imagenet-align-640-normalized coco-nomic-768-normalized; do
     chain "$OOD_LIBS" "$dataset" "$k" "$widths" VIBE=1
   done
