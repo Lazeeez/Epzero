@@ -292,7 +292,7 @@ epzero-collection prune ./documents --keep 2 --apply`,
       </button>
     </div>
     <p class="release">
-      <span class="tag next">1.0.0</span> on
+      <span class="tag next">1.0.1</span> on
       <a href="https://pypi.org/project/epzero/" target="_blank" rel="noopener noreferrer">PyPI</a>
       and
       <a href="https://github.com/Lazeeez/Epzero" target="_blank" rel="noopener noreferrer">GitHub</a>

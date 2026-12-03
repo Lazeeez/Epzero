@@ -26,9 +26,9 @@ jobs:
           python-version: "3.12"
       - name: Install released benchmark target and runner dependencies
         run: |
-          python -m pip install epzero==1.0.0 numpy pytest numba h5py psutil
+          python -m pip install epzero==1.0.1 numpy pytest numba h5py psutil
           python -m pip freeze > adapter-requirements.txt
-          python -c "import epzero; assert epzero.__version__ == '1.0.0'"
+          python -c "import epzero; assert epzero.__version__ == '1.0.1'"
       - name: Exercise adapter through upstream runner
         run: |
           cp -r vibe/epzero upstream-vibe/vibe/algorithms/epzero

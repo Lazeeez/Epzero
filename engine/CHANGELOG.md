@@ -1,6 +1,14 @@
 # Changelog
 
-## 1.0.0 (unreleased)
+## 1.0.1 (2026-12-04)
+
+Performance and packaging patch release for the `1.0` series, and the pinned target for the upstream VIBE submission.
+
+- **AVX-512 FP16 & VNNI SIMD optimizations:** Added 512-bit AVX-512 FP16 distance and conversion kernels (`l2_half_avx512`, `ip_half_avx512`, `half_to_float_avx512`, `float_to_half_avx512`), SIMD `float_to_half` dispatch across AVX-512, F16C and NEON, 4-way unrolled `sq8_dot_avx512`, and 4-accumulator `sq4_int_dot_avx512vnni` (256 codes per iteration).
+- **SQ4 & build-path optimizations:** Block-vectorized `sq4::pack()` and `sq4::decode_affine()`, eliminated per-node heap allocations in `HnswIndex::add()`, `connect()`, `add_extra_backlinks()`, and `fill_free_links()`, 4-row dynamically blocked `pca::covariance()`, and hoisted BM25 loop invariants in `TextIndex`.
+- **Packaging & benchmark readiness:** Pinned the upstream VIBE adapter (`vibe/epzero/image.def` and `public-benchmark.yml`) to `epzero==1.0.1`, enforced LF line endings via `.gitattributes`, and updated the source-tree `__version__` fallback.
+
+## 1.0.0 (2026-12-03)
 
 This release establishes the supported embedded Python library and local collection CLI.
 See the Python 1.0 compatibility contract for API stability, persistence and operational limits.

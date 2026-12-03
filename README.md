@@ -113,7 +113,7 @@ The site works in Chrome, Edge, Firefox and Safari (16.4+), on desktop and
 mobile, and offline after one visit. Browsers without WebGL get everything but
 the 3D view; browsers too old for WebAssembly SIMD get a clear explanation.
 
-> **Status:** `1.0.0` is live on PyPI (December 2026) — the first stable release. It
+> **Status:** `1.0.1` is the current stable release on PyPI (December 2026). It
 > establishes the [Python 1.0 compatibility contract](docs/python-1.0-contract.md), adds
 > durable atomic `epzero.ir.Collection` snapshots with live-only metadata, compaction
 > (`--shrink-capacity`) and the `epzero-collection` CLI (including local batched `embed`),
