@@ -113,13 +113,36 @@ std::vector<double> covariance(RowFn row, std::size_t n, std::size_t dim, std::s
     float* v = x.data() + i * dim;
     for (std::size_t d = 0; d < dim; ++d) v[d] -= centred_mean[d];
   });
-  // The upper triangle, a block of rows per task (each sample row is read once per block), then mirrored.
+  // The upper triangle, a block of rows per task (each sample row is read once per block, 4 rows
+  // accumulated in parallel so v[b] is loaded once per 4 rows), then mirrored.
   std::vector<double> cov(dim * dim, 0.0);
-  parallel_for(0, (dim + kRowBlock - 1) / kRowBlock, threads, [&](std::size_t block) {
-    const std::size_t first = block * kRowBlock, last = std::min(dim, first + kRowBlock);
+  const std::size_t row_block = dim >= 512 ? 64 : kRowBlock;
+  parallel_for(0, (dim + row_block - 1) / row_block, threads, [&](std::size_t block) {
+    const std::size_t first = block * row_block, last = std::min(dim, first + row_block);
     for (std::size_t i = 0; i < sample; ++i) {
       const float* v = x.data() + i * dim;
-      for (std::size_t a = first; a < last; ++a) {
+      std::size_t a = first;
+      for (; a + 4 <= last; a += 4) {
+        const double v0 = v[a], v1 = v[a + 1], v2 = v[a + 2], v3 = v[a + 3];
+        double* o0 = cov.data() + a * dim;
+        double* o1 = o0 + dim;
+        double* o2 = o1 + dim;
+        double* o3 = o2 + dim;
+        o0[a] += v0 * v0;
+        o0[a + 1] += v0 * v1;
+        o0[a + 2] += v0 * v2;
+        o1[a + 1] += v1 * v1;
+        o1[a + 2] += v1 * v2;
+        o2[a + 2] += v2 * v2;
+        for (std::size_t b = a + 3; b < dim; ++b) {
+          const double vb = v[b];
+          o0[b] += v0 * vb;
+          o1[b] += v1 * vb;
+          o2[b] += v2 * vb;
+          o3[b] += v3 * vb;
+        }
+      }
+      for (; a < last; ++a) {
         const double va = v[a];
         double* out = cov.data() + a * dim;
         for (std::size_t b = a; b < dim; ++b) out[b] += va * v[b];

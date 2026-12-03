@@ -88,6 +88,12 @@ void half_to_float_neon(const std::uint16_t* in, float* out, std::size_t n) noex
   for (; i < n; ++i) out[i] = half::to_float(in[i]);
 }
 
+void float_to_half_neon(const float* in, std::uint16_t* out, std::size_t n) noexcept {
+  std::size_t i = 0;
+  for (; i + 4 <= n; i += 4) vst1_u16(out + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(in + i))));
+  for (; i < n; ++i) out[i] = half::from_float(in[i]);
+}
+
 float l2_half_neon(const float* a, const std::uint16_t* b, std::size_t dim) noexcept {
   float32x4_t acc0 = vdupq_n_f32(0.0f);
   float32x4_t acc1 = vdupq_n_f32(0.0f);

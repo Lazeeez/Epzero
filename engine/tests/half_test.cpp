@@ -40,6 +40,39 @@ TEST(Half, WholeVectorConversionMatchesTheExactOneForEveryValue) {
   }
 }
 
+TEST(Half, WholeVectorFloatToHalfMatchesScalarExactly) {
+  std::mt19937_64 rng(9);
+  std::uniform_real_distribution<float> exponent(-26.0f, 16.5f);
+  std::uniform_int_distribution<int> sign(0, 1);
+  std::vector<float> values(50000);
+  values[0] = 0.0f;
+  values[1] = -0.0f;
+  values[2] = 65504.0f;
+  values[3] = -65504.0f;
+  values[4] = std::numeric_limits<float>::infinity();
+  values[5] = -std::numeric_limits<float>::infinity();
+  values[6] = std::numeric_limits<float>::quiet_NaN();
+  for (std::size_t i = 7; i < values.size(); ++i) {
+    values[i] = (sign(rng) ? -1.0f : 1.0f) * std::exp2(exponent(rng));
+  }
+  for (SimdLevel level : {SimdLevel::Scalar, SimdLevel::AVX2, SimdLevel::AVX512, SimdLevel::NEON}) {
+    const FloatToHalfFn convert = get_float_to_half_fn(level);
+    ASSERT_NE(convert, nullptr);
+    for (const std::size_t n : {std::size_t{50000}, std::size_t{1023}, std::size_t{31}, std::size_t{15}, std::size_t{7}, std::size_t{1}}) {
+      std::vector<std::uint16_t> out(n, 0xbeefu);
+      convert(values.data(), out.data(), n);
+      for (std::size_t i = 0; i < n; ++i) {
+        const std::uint16_t expected = half::from_float(values[i]);
+        if (std::isnan(values[i])) {
+          EXPECT_TRUE(std::isnan(half::to_float(out[i]))) << to_string(level) << " " << i;
+        } else {
+          EXPECT_EQ(out[i], expected) << to_string(level) << " n=" << n << " i=" << i << " val=" << values[i];
+        }
+      }
+    }
+  }
+}
+
 TEST(Half, EveryHalfRoundTrips) {
   for (std::uint32_t h = 0; h <= 0xffffu; ++h) {
     const auto bits = static_cast<std::uint16_t>(h);

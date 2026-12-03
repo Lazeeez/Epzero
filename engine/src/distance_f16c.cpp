@@ -34,6 +34,17 @@ void half_to_float_f16c(const std::uint16_t* in, float* out, std::size_t n) noex
   for (; i < n; ++i) out[i] = half_to_float(in[i]);
 }
 
+void float_to_half_f16c(const float* in, std::uint16_t* out, std::size_t n) noexcept {
+  constexpr int kRound = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+  std::size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm256_cvtps_ph(_mm256_loadu_ps(in + i), kRound));
+  }
+  for (; i < n; ++i) {
+    out[i] = static_cast<std::uint16_t>(_mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(in[i]), kRound), 0));
+  }
+}
+
 float l2_half_f16c(const float* a, const std::uint16_t* b, std::size_t dim) noexcept {
   __m256 acc0 = _mm256_setzero_ps();
   __m256 acc1 = _mm256_setzero_ps();

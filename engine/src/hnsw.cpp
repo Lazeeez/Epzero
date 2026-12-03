@@ -19,7 +19,6 @@
 #endif
 
 #include "epzero/parallel.h"
-#include "half.h"
 #include "platform.h"
 #include "pca.h"
 #include "sq4.h"
@@ -705,6 +704,7 @@ HnswIndex::HnswIndex(const HnswParams& params)
     half_.reset(static_cast<std::uint16_t*>(allocate_block(params_.max_elements * params_.dim * sizeof(std::uint16_t))));
     dist_half_ = get_half_distance_fn(params_.metric, simd_level_);
     half_to_float_ = get_half_to_float_fn(simd_level_);
+    float_to_half_ = get_float_to_half_fn(simd_level_);
   } else if (quantized() && params_.keep_vectors) {
     full_.reset(static_cast<float*>(allocate_block(params_.max_elements * params_.dim * sizeof(float))));
   }
@@ -1061,7 +1061,7 @@ void HnswIndex::decode(id_t id, float* out) const noexcept {
   // candidate pair it prunes.
   const std::size_t dim = code_dim();
   if (four_bit()) {
-    for (std::size_t i = 0; i < dim; ++i) out[i] = sq8_min_[i] + sq4::get(codes, i, dim) * sq8_scale_[i];
+    sq4::decode_affine(codes, dim, sq8_min_.data(), sq8_scale_.data(), out);
   } else {
     for (std::size_t i = 0; i < dim; ++i) out[i] = sq8_min_[i] + codes[i] * sq8_scale_[i];
   }
@@ -1768,7 +1768,8 @@ void HnswIndex::connect(id_t id, const std::vector<Candidate>& neighbors, int la
 
   // Forward links. Another thread may already have linked itself to this node on this layer
   // (it can reach us from a layer above), so merge with what is there instead of overwriting.
-  std::vector<id_t> existing;
+  thread_local std::vector<id_t> existing;
+  thread_local std::vector<Candidate> pool;
   {
     std::lock_guard lock(node_lock(id));
     copy_links(id, layer, existing);
@@ -1792,11 +1793,11 @@ void HnswIndex::connect(id_t id, const std::vector<Candidate>& neighbors, int la
       continue;
     }
     // The neighbor is full: re-run the heuristic over its current links plus the new node.
-    std::vector<Candidate> pool;
+    pool.clear();
     pool.reserve(existing.size() + 1);
     pool.push_back({neighbor.distance, id});
     for (const id_t e : existing) pool.push_back({pair_distance(neighbor.id, e), e});
-    write_links(neighbor.id, layer, select_neighbors(std::move(pool), capacity));
+    write_links(neighbor.id, layer, select_neighbors(pool, capacity));
   }
 }
 
@@ -1806,7 +1807,8 @@ void HnswIndex::add_extra_backlinks(id_t id, const std::vector<Candidate>& candi
   // ask the closest construction candidates the node did not choose to link to it. A full candidate
   // gives up its farthest link. Candidates come closest first.
   const std::size_t capacity = max_links(0);
-  std::vector<id_t> existing;
+  thread_local std::vector<id_t> existing;
+  thread_local std::vector<Candidate> list;
   std::size_t given = 0;
   for (const Candidate& candidate : candidates) {
     if (given == params_.extra_backlinks) break;
@@ -1821,7 +1823,7 @@ void HnswIndex::add_extra_backlinks(id_t id, const std::vector<Candidate>& candi
       ++given;
       continue;
     }
-    std::vector<Candidate> list;
+    list.clear();
     list.reserve(existing.size());
     for (const id_t e : existing) list.push_back({pair_distance(candidate.id, e), e});
     auto farthest = std::max_element(list.begin(), list.end(),
@@ -1851,24 +1853,31 @@ void HnswIndex::add(std::uint64_t label, const float* vector) {
 
   // Everything below is written before the node becomes reachable. Other threads only reach it
   // through a neighbor list slot, published with a release store (see load_link / store_link).
+  constexpr std::size_t kInlineNorm = 1600;
+  float norm_buf[kInlineNorm];
   std::vector<float> normalized;
   if (params_.metric == Metric::Cosine) {
-    normalized.assign(vector, vector + params_.dim);
-    normalize(normalized.data(), params_.dim);
-    vector = normalized.data();
+    float* dst = norm_buf;
+    if (params_.dim > kInlineNorm) {
+      normalized.resize(params_.dim);
+      dst = normalized.data();
+    }
+    std::memcpy(dst, vector, params_.dim * sizeof(float));
+    normalize(dst, params_.dim);
+    vector = dst;
   }
   if (rabitq()) {
-    std::vector<float> scratch(rbq_padded_);
+    thread_local std::vector<float> rbq_scratch;
+    rbq_scratch.resize(rbq_padded_);
     auto* factors = reinterpret_cast<rabitq::Factors*>(record(id));
     auto* bits = reinterpret_cast<std::uint64_t*>(record(id) + sizeof(rabitq::Factors));
-    rabitq::encode(vector, params_.dim, rbq_center_.data(), rbq_signs_.data(), rbq_padded_, bits, *factors, scratch.data());
+    rabitq::encode(vector, params_.dim, rbq_center_.data(), rbq_signs_.data(), rbq_padded_, bits, *factors, rbq_scratch.data());
     std::memcpy(full_.get() + static_cast<std::size_t>(id) * params_.dim, vector, params_.dim * sizeof(float));
   } else if (sq8()) {
     auto* codes = reinterpret_cast<std::uint8_t*>(record(id) + sizeof(float));
     encode(vector, codes, reinterpret_cast<float*>(record(id)));
     if (half_) {
-      std::uint16_t* h = half_.get() + static_cast<std::size_t>(id) * params_.dim;
-      for (std::size_t d = 0; d < params_.dim; ++d) h[d] = half::from_float(vector[d]);
+      float_to_half_(vector, half_.get() + static_cast<std::size_t>(id) * params_.dim, params_.dim);
     } else if (full_) {
       std::memcpy(full_.get() + static_cast<std::size_t>(id) * params_.dim, vector, params_.dim * sizeof(float));
     }
@@ -2209,18 +2218,20 @@ std::size_t HnswIndex::fill_free_links(std::size_t threads) {
   parallel_for(0, size(), threads, [&](std::size_t i) {
     const auto id = static_cast<id_t>(i);
     if (is_deleted(id)) return;
-    std::vector<id_t> links;
-    std::vector<id_t> hop;
+    thread_local std::vector<id_t> links;
+    thread_local std::vector<id_t> hop;
+    thread_local std::vector<id_t> pool;
+    thread_local std::vector<Candidate> scored;
     copy_links(id, 0, links);
     if (links.size() >= max_links0_) return;
-    std::vector<id_t> pool;
+    pool.clear();
     for (const id_t neighbor : links) {
       copy_links(neighbor, 0, hop);
       pool.insert(pool.end(), hop.begin(), hop.end());
     }
     std::sort(pool.begin(), pool.end());
     pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
-    std::vector<Candidate> scored;
+    scored.clear();
     scored.reserve(pool.size());
     for (const id_t other : pool) {
       if (other == id || is_deleted(other) || std::find(links.begin(), links.end(), other) != links.end()) continue;

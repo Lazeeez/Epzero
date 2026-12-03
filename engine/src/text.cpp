@@ -241,6 +241,8 @@ std::vector<SearchResult> TextIndex::search_filtered(std::string_view query, std
   }
   const double n = static_cast<double>(live_);
   const double average = static_cast<double>(total_length_) / n;
+  const double k1_base = options_.k1 * (1.0 - options_.b);
+  const double k1_b_inv_avg = options_.k1 * options_.b / std::max(average, 1e-9);
   std::unordered_map<std::uint32_t, double> scores;
   for (const auto& token : tokens) {
     const auto it = term_ids_.find(token);
@@ -248,13 +250,14 @@ std::vector<SearchResult> TextIndex::search_filtered(std::string_view query, std
     const double df = live_df_[it->second];
     if (df == 0) continue;
     const double idf = std::log(1.0 + (n - df + 0.5) / (df + 0.5));  // never negative (Lucene's form)
+    const double idf_scale = idf * (options_.k1 + 1.0);
     for (const Posting& p : postings_[it->second]) {
       if (filtered && ((allowed_bits[p.doc >> 6] >> (p.doc & 63)) & 1u) == 0) continue;
       const Doc& doc = docs_[p.doc];
       if (!doc.live) continue;
       const double tf = p.tf;
-      const double norm = options_.k1 * (1.0 - options_.b + options_.b * doc.length / std::max(average, 1e-9));
-      scores[p.doc] += idf * tf * (options_.k1 + 1.0) / (tf + norm);
+      const double norm = k1_base + k1_b_inv_avg * doc.length;
+      scores[p.doc] += idf_scale * tf / (tf + norm);
     }
   }
   std::vector<SearchResult> results;

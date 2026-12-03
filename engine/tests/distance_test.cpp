@@ -112,6 +112,15 @@ TEST(Distance, Sq4IntKernelsMatchScalarExactly) {
       plain += static_cast<std::int32_t>(w[i]) * values[i];
     }
     for (const auto& [name, fn] : variants) EXPECT_EQ(fn(w.data(), packed.data(), padded), plain) << name << " dim=" << dim;
+    std::vector<float> mins(dim), scales(dim), decoded(dim);
+    for (std::size_t i = 0; i < dim; ++i) {
+      mins[i] = -0.5f + 0.01f * static_cast<float>(i % 17);
+      scales[i] = 0.05f + 0.002f * static_cast<float>(i % 13);
+    }
+    sq4::decode_affine(packed.data(), dim, mins.data(), scales.data(), decoded.data());
+    for (std::size_t i = 0; i < dim; ++i) {
+      EXPECT_FLOAT_EQ(decoded[i], mins[i] + static_cast<float>(values[i]) * scales[i]) << "dim=" << dim << " i=" << i;
+    }
   }
   for (SimdLevel level : kAllLevels) EXPECT_NE(get_sq4_int_dot_fn(level, 256), nullptr) << to_string(level);
 }

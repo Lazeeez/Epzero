@@ -120,6 +120,9 @@ std::string machine_name() {
 HalfDistanceFn get_half_distance_fn(Metric metric, SimdLevel level) noexcept {
   const bool l2 = metric == Metric::L2;
 #if defined(__x86_64__) || defined(_M_X64)
+  if (level == SimdLevel::AVX512 && simd_level_supported(SimdLevel::AVX512) && platform::cpu().f16c) {
+    return l2 ? kernels::l2_half_avx512 : kernels::ip_half_avx512;
+  }
   if ((level == SimdLevel::AVX2 || level == SimdLevel::AVX512) && simd_level_supported(level) &&
       platform::cpu().f16c) {
     return l2 ? kernels::l2_half_f16c : kernels::ip_half_f16c;
@@ -133,6 +136,9 @@ HalfDistanceFn get_half_distance_fn(Metric metric, SimdLevel level) noexcept {
 
 HalfToFloatFn get_half_to_float_fn(SimdLevel level) noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
+  if (level == SimdLevel::AVX512 && simd_level_supported(SimdLevel::AVX512) && platform::cpu().f16c) {
+    return kernels::half_to_float_avx512;
+  }
   if ((level == SimdLevel::AVX2 || level == SimdLevel::AVX512) && simd_level_supported(level) && platform::cpu().f16c) {
     return kernels::half_to_float_f16c;
   }
@@ -141,6 +147,21 @@ HalfToFloatFn get_half_to_float_fn(SimdLevel level) noexcept {
 #endif
   (void)level;
   return kernels::half_to_float_scalar;
+}
+
+FloatToHalfFn get_float_to_half_fn(SimdLevel level) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+  if (level == SimdLevel::AVX512 && simd_level_supported(SimdLevel::AVX512) && platform::cpu().f16c) {
+    return kernels::float_to_half_avx512;
+  }
+  if ((level == SimdLevel::AVX2 || level == SimdLevel::AVX512) && simd_level_supported(level) && platform::cpu().f16c) {
+    return kernels::float_to_half_f16c;
+  }
+#elif defined(__aarch64__)
+  if (level == SimdLevel::NEON) return kernels::float_to_half_neon;
+#endif
+  (void)level;
+  return kernels::float_to_half_scalar;
 }
 
 DistanceFn get_distance_fn(Metric metric, SimdLevel level) noexcept {

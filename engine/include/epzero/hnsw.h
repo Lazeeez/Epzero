@@ -493,6 +493,7 @@ class HnswIndex {
   std::unique_ptr<std::uint16_t[], AlignedFree> half_;  // instead of full_, with half_vectors
   HalfDistanceFn dist_half_ = nullptr;
   HalfToFloatFn half_to_float_ = nullptr;  // widens a whole 16-bit vector (full_floats)
+  FloatToHalfFn float_to_half_ = nullptr;  // narrows a whole 32-bit vector to 16-bit (add)
 
   // RaBitQ: the centroid, the rotation's random signs, and the padded (power of two) dimension.
   std::vector<float> rbq_center_;
