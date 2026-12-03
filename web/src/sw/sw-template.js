@@ -48,6 +48,13 @@ self.addEventListener("activate", (event) => {
 
 function isolate(response) {
   if (response.status === 0) return response; // opaque: headers cannot be added
+  if (
+    response.headers.get("Cross-Origin-Embedder-Policy") === "require-corp" &&
+    response.headers.get("Cross-Origin-Opener-Policy") === "same-origin" &&
+    response.headers.get("Cross-Origin-Resource-Policy") === "same-origin"
+  ) {
+    return response;
+  }
   const headers = new Headers(response.headers);
   headers.set("Cross-Origin-Embedder-Policy", "require-corp");
   headers.set("Cross-Origin-Opener-Policy", "same-origin");

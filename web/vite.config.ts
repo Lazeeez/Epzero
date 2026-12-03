@@ -12,6 +12,7 @@ import { defineConfig, type Plugin } from "vite";
 const isolation = {
   "Cross-Origin-Opener-Policy": "same-origin",
   "Cross-Origin-Embedder-Policy": "require-corp",
+  "Cross-Origin-Resource-Policy": "same-origin",
 };
 
 // The site is a single-page app with client-side routes. Give every route its own index.html so a

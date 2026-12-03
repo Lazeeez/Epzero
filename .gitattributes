@@ -1,3 +1,8 @@
+# Normalize text files to LF across Windows and WSL/Linux checkouts so
+# gofmt, shell scripts, and SLURM batch scripts never break on CRLF.
+* text=auto eol=lf
+*.epzero binary -eol
+
 # Compatibility fixtures are checksum-protected evidence. Preserve their original bytes
 # through Windows/Unix checkouts, including JSON line endings.
-engine/python/tests/data/collection-released-0.6.0/** -text
+engine/python/tests/data/collection-released-0.6.0/** -text -eol

@@ -1,4 +1,24 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+
+// Firefox occasionally aborts a cross-origin-isolated navigation (NS_BINDING_ABORTED) if the
+// service worker finishes clients.claim() or tears down WASM workers mid-goto. Wait briefly for
+// any in-flight SW activation to settle and retry once on that transient Gecko abort.
+async function visit(page: Page, url: string) {
+  await page
+    .evaluate(() =>
+      Promise.race([
+        navigator.serviceWorker?.ready ?? Promise.resolve(),
+        new Promise((resolve) => setTimeout(resolve, 1500)),
+      ]),
+    )
+    .catch(() => {});
+  try {
+    await page.goto(url);
+  } catch (err) {
+    if (!/NS_BINDING_ABORTED/.test(String(err))) throw err;
+    await page.goto(url);
+  }
+}
 
 // The core journeys in Firefox and WebKit (Safari's engine); Chromium runs the full suites.
 test("landing, text search, similar photos, the game and the lab all work", async ({ page, browserName }) => {
@@ -11,7 +31,7 @@ test("landing, text search, similar photos, the game and the lab all work", asyn
   await expect(page.getByRole("heading", { level: 1 })).toContainText("A vector database");
   await expect(page.locator(".telemetry")).toContainText(/Index (ready|built)/, { timeout: 200_000 });
 
-  await page.goto("try");
+  await visit(page, "try");
   const panel = page.getByRole("complementary", { name: "Search" });
   await expect(panel.locator(".result")).toHaveCount(12, { timeout: 200_000 });
   const input = panel.getByRole("searchbox", { name: "Describe a photo to search for" });
@@ -24,7 +44,7 @@ test("landing, text search, similar photos, the game and the lab all work", asyn
   await panel.locator(".result").nth(2).click();
   await expect(panel.locator(".results h2")).toContainText("Photos like");
 
-  await page.goto("play");
+  await visit(page, "play");
   await page.getByRole("button", { name: "Start navigating" }).click({ timeout: 150_000 });
   await expect(page.locator(".options button").first()).toBeVisible({ timeout: 30_000 });
   for (let hop = 0; hop < 3 && !(await page.locator(".result").isVisible()); hop++) {
@@ -32,7 +52,7 @@ test("landing, text search, similar photos, the game and the lab all work", asyn
     await page.locator(".options button.hinted").click();
   }
 
-  await page.goto("benchmarks");
+  await visit(page, "benchmarks");
   const lab = page.locator("#lab");
   await lab.scrollIntoViewIfNeeded();
   await expect(lab.locator(".env")).toContainText("SIMD128", { timeout: 60_000 });
