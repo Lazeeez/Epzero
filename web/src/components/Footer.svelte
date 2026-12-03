@@ -9,17 +9,31 @@
       <a class="brand" href={router.href("home")}><Logo size={20} /><span>Epzero</span></a>
       <p>An HNSW vector database written from scratch in C++20, compiled to WebAssembly for this site. Searches run on your device; result photos load from Flickr, and the site uses Cloudflare's page analytics.</p>
     </div>
-    <nav aria-label="Footer">
-      <a href={router.href("home")}>Home</a>
-      <a href={router.href("try")}>Try it</a>
-      <a href={router.href("download")}>Download</a>
-      <a href={router.href("play")}>Play</a>
-      <a href={router.href("cluster")}>Cluster</a>
-      <a href={router.href("benchmarks")}>Benchmarks</a>
-      <a href={router.href("blog")}>Blog</a>
+    <nav class="cols" aria-label="Footer">
+      <div class="col">
+        <span class="heading">Explore</span>
+        <a href={router.href("home")}>Home</a>
+        <a href={router.href("try")}>Try it</a>
+        <a href={router.href("play")}>Play</a>
+        <a href={router.href("cluster")}>Cluster</a>
+      </div>
+      <div class="col">
+        <span class="heading">Product</span>
+        <a href={router.href("download")}>Download</a>
+        <a href={router.href("benchmarks")}>Benchmarks</a>
+        <a href={router.href("blog")}>Blog</a>
+        <a href={router.href("home", "#pro")}>Epzero Pro</a>
+      </div>
+      <div class="col">
+        <span class="heading">Source</span>
+        <a href="https://github.com/Lazeeez/Epzero" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+        <a href="https://pypi.org/project/epzero/" target="_blank" rel="noopener noreferrer">PyPI ↗</a>
+        <a href="https://github.com/Lazeeez/Epzero/blob/main/docs/performance.md" target="_blank" rel="noopener noreferrer">Benchmark log ↗</a>
+        <a href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20Early%20Access">Early access</a>
+      </div>
     </nav>
     <p class="credits">
-      Photos: <a href="https://storage.googleapis.com/openimages/web/index.html" rel="noopener">Open Images</a>, CC BY 2.0 via Flickr
+      MIT licensed open-source core · Photos: <a href="https://storage.googleapis.com/openimages/web/index.html" target="_blank" rel="noopener noreferrer">Open Images</a>, CC BY 2.0 via Flickr
       (authors credited on each photo) · Labels CC BY 4.0
     </p>
   </div>
@@ -34,8 +48,9 @@
   }
   .inner {
     display: grid;
-    grid-template-columns: 1fr auto;
-    gap: 24px 48px;
+    grid-template-columns: minmax(0, 1.15fr) auto;
+    align-items: start;
+    gap: 28px 56px;
     padding: 48px 0 40px;
   }
   .brand {
@@ -50,17 +65,31 @@
     margin: 12px 0 0;
     color: var(--text-2);
     font-size: 14px;
+    line-height: 1.6;
   }
-  nav {
+  .cols {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(105px, auto));
+    gap: 24px 36px;
+  }
+  .col {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
     font-size: 14px;
   }
-  nav a {
-    color: var(--text-2);
+  .heading {
+    margin-bottom: 2px;
+    color: var(--muted);
+    font: 600 11.5px var(--mono);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
   }
-  nav a:hover {
+  .col a {
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .col a:hover {
     color: var(--text);
   }
   .credits {
@@ -70,23 +99,26 @@
     border-top: 1px solid var(--border);
     color: var(--muted);
     font-size: 12.5px;
+    line-height: 1.6;
   }
   .credits a {
     color: var(--text-2);
   }
-  @media (max-width: 720px) {
+  @media (max-width: 820px) {
     .inner {
       grid-template-columns: 1fr;
       padding: 36px 0 32px;
+      gap: 28px;
+    }
+    .cols {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 20px;
     }
-    nav {
-      flex-direction: row;
-      flex-wrap: wrap;
-      gap: 12px 20px;
-    }
-    nav a {
-      padding: 4px 0;
+  }
+  @media (max-width: 480px) {
+    .cols {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px 16px;
     }
   }
 </style>

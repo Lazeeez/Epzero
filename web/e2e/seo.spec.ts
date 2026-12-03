@@ -38,12 +38,11 @@ test("every page's raw HTML is ready for search engines", async ({ request, base
   expect(titles.size).toBe(pages.length); // no two pages share a title or a description
   expect(descriptions.size).toBe(pages.length);
 
-  // The article's whole text is in its static HTML, with its own structured data, and no link to
-  // the repository (the site never links there).
+  // The article's whole text is in its static HTML, with its own structured data and GitHub source link.
   const article = await (await request.get("blog/")).text();
   expect(article).toContain("Where the time actually goes");
   expect(article).toContain('"@type":"BlogPosting"');
-  expect(article).not.toContain("github.com");
+  expect(article).toContain("https://github.com/Lazeeez/Epzero");
 
   const sitemap = await (await request.get("sitemap.xml")).text();
   for (const { path } of pages) expect(sitemap).toContain(`<loc>https://epzero.dev/${path}</loc>`);

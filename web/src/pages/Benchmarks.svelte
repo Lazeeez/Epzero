@@ -83,26 +83,30 @@
 
 <div class="bench">
   <header class="head container">
-    <div class="hero-art">
-      <HeroRace
-        recall={operating.recall}
-        lanes={[
-          { name: "Epzero", qps: operating.qps, lead: true },
-          { name: "FAISS", qps: operating.qps / vsFaiss },
-          { name: "hnswlib", qps: operating.qps / vsHnswlib },
-        ].sort((a, b) => b.qps - a.qps)}
-      />
+    <div class="head-grid">
+      <div class="head-copy">
+        <p class="eyebrow">Benchmarks</p>
+        <h1><span class="gradient-text">Epzero performance measurements.</span><br />Methods, results and limitations.</h1>
+        <p class="section-lede"><strong>Maintainer-run results.</strong> The comparisons on this page were run by the Epzero project.
+          Reproducible scripts and public datasets make them inspectable; they are not an independent ranking or endorsement.
+          Public benchmark integration is in progress. Results apply to the recorded versions, hardware and settings.</p>
+        <p class="section-lede">
+          SIFT1M, the standard ANN benchmark: {compare.n.toLocaleString()} × {compare.dim}-D vectors, {compare.queries.toLocaleString()}
+          queries, exact ground truth. Every library builds with the same parameters (M = {compare.M}, efConstruction = {compare.ef_construction}) and
+          is queried from one process on one thread, in {compare.rounds} interleaved rounds, on a dedicated server node ({MACHINE}).
+        </p>
+      </div>
+      <div class="hero-art">
+        <HeroRace
+          recall={operating.recall}
+          lanes={[
+            { name: "Epzero", qps: operating.qps, lead: true },
+            { name: "FAISS", qps: operating.qps / vsFaiss },
+            { name: "hnswlib", qps: operating.qps / vsHnswlib },
+          ].sort((a, b) => b.qps - a.qps)}
+        />
+      </div>
     </div>
-    <p class="eyebrow">Benchmarks</p>
-    <h1><span class="gradient-text">Epzero performance measurements.</span><br />Methods, results and limitations.</h1>
-    <p class="section-lede"><strong>Maintainer-run results.</strong> The comparisons on this page were run by the Epzero project.
-      Reproducible scripts and public datasets make them inspectable; they are not an independent ranking or endorsement.
-      Public benchmark integration is in progress. Results apply to the recorded versions, hardware and settings.</p>
-    <p class="section-lede">
-      SIFT1M, the standard ANN benchmark: {compare.n.toLocaleString()} × {compare.dim}-D vectors, {compare.queries.toLocaleString()}
-      queries, exact ground truth. Every library builds with the same parameters (M = {compare.M}, efConstruction = {compare.ef_construction}) and
-      is queried from one process on one thread, in {compare.rounds} interleaved rounds, on a dedicated server node ({MACHINE}).
-    </p>
     <dl class="stats">
       <div use:spotlight><dt>vs hnswlib</dt><dd class="num" use:countUp>{vsHnswlib.toFixed(2)}×</dd><dd class="note">QPS at equal recall ({operating.recall.toFixed(3)})</dd></div>
       <div use:spotlight><dt>vs FAISS HNSW</dt><dd class="num" use:countUp>{vsFaiss.toFixed(2)}×</dd><dd class="note">QPS at equal recall ({operating.recall.toFixed(3)})</dd></div>
@@ -236,7 +240,7 @@
     <div class="card panel" use:reveal use:spotlight>
       <!-- Focusable, as it can scroll sideways on narrow screens: keyboard users can scroll it too. -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <div class="table-wrap" tabindex="0" role="region" aria-label="Round 8 results against Glass">
+      <div class="table-wrap modern-wrap stack" tabindex="0" role="region" aria-label="Round 8 results against Glass">
         <table class="modern">
           <thead>
             <tr>
@@ -516,8 +520,8 @@
     </p>
     <div class="card panel" use:reveal use:spotlight>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <div class="table-wrap" tabindex="0" role="region" aria-label="Epzero Pro preliminary SAH-SQ4 benchmarks">
-        <table>
+      <div class="table-wrap pro-wrap stack" tabindex="0" role="region" aria-label="Epzero Pro preliminary SAH-SQ4 benchmarks">
+        <table class="pro-table">
           <thead>
             <tr>
               <th>Check (512-d, single thread)</th>
@@ -529,33 +533,33 @@
           <tbody>
             <tr>
               <td>OOD shift, m = 50 learning queries</td>
-              <td class="win">99.45% R@10</td>
-              <td>90.25% (query-only) · 88.55% (PCA-LVQ4)</td>
-              <td>128-d 4-bit codes with shrinkage</td>
+              <td class="win" data-label="SAH-SQ4 (Pro)">99.45% R@10</td>
+              <td data-label="Baseline">90.25% (query-only) · 88.55% (PCA-LVQ4)</td>
+              <td data-label="Notes">128-d 4-bit codes with shrinkage</td>
             </tr>
             <tr>
               <td>OOD shift, m = 500–5,000 queries</td>
-              <td class="win">99.85–99.95% R@10</td>
-              <td>88.70–97.40% (query-only) · 88.55% (PCA)</td>
-              <td>Stable across small &amp; large m</td>
+              <td class="win" data-label="SAH-SQ4 (Pro)">99.85–99.95% R@10</td>
+              <td data-label="Baseline">88.70–97.40% (query-only) · 88.55% (PCA)</td>
+              <td data-label="Notes">Stable across small &amp; large m</td>
             </tr>
             <tr>
               <td>50× heavy-tail outlier spike</td>
-              <td class="win">100.0% R@10</td>
-              <td>97.10% (global SQ4)</td>
-              <td>Hadamard coordinate equalization</td>
+              <td class="win" data-label="SAH-SQ4 (Pro)">100.0% R@10</td>
+              <td data-label="Baseline">97.10% (global SQ4)</td>
+              <td data-label="Notes">Hadamard coordinate equalization</td>
             </tr>
             <tr>
               <td>Unnormalized Cosine (k = 100)</td>
-              <td class="win">99.35% R@100</td>
-              <td>99.20% R@10 post-compaction</td>
-              <td>Disjoint test queries</td>
+              <td class="win" data-label="SAH-SQ4 (Pro)">99.35% R@100</td>
+              <td data-label="Baseline">99.20% R@10 post-compaction</td>
+              <td data-label="Notes">Disjoint test queries</td>
             </tr>
             <tr>
               <td>FP16 rerank latency (ef = 80 / 320)</td>
-              <td class="win">29.5 / 101.4 µs p50</td>
-              <td>45.2 / 143.0 µs p99</td>
-              <td>~2× lower full-vector RAM vs FP32</td>
+              <td class="win" data-label="SAH-SQ4 (Pro)">29.5 / 101.4 µs p50</td>
+              <td data-label="Baseline">45.2 / 143.0 µs p99</td>
+              <td data-label="Notes">~2× lower full-vector RAM vs FP32</td>
             </tr>
           </tbody>
         </table>
@@ -571,6 +575,14 @@
 </div>
 
 <style>
+  .modern th,
+  .modern td {
+    text-align: left;
+  }
+  .modern th:last-child,
+  .modern td:last-child {
+    text-align: right;
+  }
   .modern td {
     vertical-align: top;
     white-space: normal; /* the notes under a cell wrap rather than widen the table */
@@ -684,6 +696,7 @@
     color: var(--text-2);
   }
   .bars .arrow {
+    margin-left: 4px;
     color: var(--good);
   }
   .legend {
@@ -710,6 +723,10 @@
   }
   @media (max-width: 720px) {
     /* Each dataset as a card: the multiples are what matter, and a wide table hides them off-screen. */
+    .modern-wrap {
+      overflow: visible;
+      background: none;
+    }
     .modern thead {
       display: none;
     }
@@ -723,9 +740,16 @@
       padding: 12px 0;
       border-top: 1px solid var(--border);
     }
-    .modern td {
+    .modern tr:first-child {
+      border-top: 0;
+      padding-top: 0;
+    }
+    .modern td,
+    .modern td:last-child {
+      position: static;
       padding: 4px 0;
       border: 0;
+      background: none;
       text-align: left;
     }
     .modern td[data-label]::before {
@@ -748,46 +772,43 @@
   .bench {
     padding: calc(var(--nav-h) + 72px) 0 40px;
   }
-  .head {
-    position: relative;
+  .head-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 340px;
+    align-items: start;
+    gap: 28px 48px;
+  }
+  .head-copy {
+    min-width: 0;
   }
   .hero-art {
-    position: absolute;
-    top: 64px;
-    right: 0;
-    width: 340px;
+    margin-top: 34px;
   }
-  @media (max-width: 1240px) {
+  @media (max-width: 1120px) {
+    .head-grid {
+      grid-template-columns: 1fr;
+    }
     .hero-art {
       display: none;
     }
   }
-  /* Beside the race, the headline and intro keep to their own column (the race is positioned out
-     of the flow, so nothing else stops a longer headline running under it). */
-  @media (min-width: 1241px) {
-    .head h1,
-    .head .section-lede {
-      max-width: calc(100% - 340px - 56px);
-    }
-    .bench .head h1 {
-      font-size: clamp(48px, 4.4vw, 56px);
-    }
-  }
   .head h1 {
-    font-size: clamp(38px, 6vw, 72px);
-    letter-spacing: -0.045em;
-    line-height: 1.02;
+    font-size: clamp(36px, 5vw, 60px);
+    letter-spacing: -0.042em;
+    line-height: 1.04;
     text-wrap: balance;
   }
   .stats {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 16px;
-    margin: 48px 0 0;
+    margin: 44px 0 0;
   }
   .stats div {
     display: grid;
-    gap: 2px;
+    grid-template-rows: auto auto 1fr;
+    align-content: start;
+    gap: 4px;
     padding: 18px 20px;
     border: 1px solid var(--border);
     border-radius: var(--radius);
@@ -853,7 +874,11 @@
   .panel-head {
     margin-bottom: 18px;
   }
-  .panel-head p,
+  .panel-head p {
+    margin: 6px 0 0;
+    color: var(--text-2);
+    font-size: 14px;
+  }
   .sub {
     margin: 6px 0 18px;
     color: var(--text-2);
@@ -882,9 +907,17 @@
   }
   .two {
     display: grid;
-    grid-template-columns: 1.5fr 1fr;
+    grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
     gap: 16px;
-    align-items: start;
+    align-items: stretch;
+  }
+  .two .panel {
+    display: flex;
+    flex-direction: column;
+  }
+  .two .sub.small {
+    margin-top: auto;
+    padding-top: 16px;
   }
   .builds {
     display: grid;
@@ -952,7 +985,7 @@
   }
   .removed {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 16px;
   }
   .removed article {
@@ -1015,6 +1048,12 @@
       font-size: 13px;
     }
   }
+  .pro-bench th,
+  .pro-bench td {
+    text-align: left;
+    vertical-align: top;
+    padding: 10px 12px;
+  }
   .pro-bench td {
     white-space: normal;
   }
@@ -1022,6 +1061,48 @@
     color: var(--good);
     font-weight: 700;
     white-space: nowrap;
+  }
+  @media (max-width: 720px) {
+    .pro-wrap {
+      overflow: visible;
+      background: none;
+    }
+    .pro-table thead {
+      display: none;
+    }
+    .pro-table,
+    .pro-table tbody,
+    .pro-table tr,
+    .pro-table td {
+      display: block;
+    }
+    .pro-table tr {
+      padding: 12px 0;
+      border-top: 1px solid var(--border);
+    }
+    .pro-table tr:first-child {
+      padding-top: 0;
+      border-top: 0;
+    }
+    .pro-table td {
+      padding: 4px 0;
+      border: 0;
+    }
+    .pro-table td:first-child {
+      color: var(--text);
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+    .pro-table td[data-label]::before {
+      content: attr(data-label);
+      display: block;
+      margin-top: 4px;
+      margin-bottom: 2px;
+      color: var(--muted);
+      font: 500 11px var(--mono);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
   }
   .filter-table th[scope="row"] {
     color: var(--text);

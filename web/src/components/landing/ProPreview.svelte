@@ -229,7 +229,7 @@
     display: grid;
     grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
     gap: 16px;
-    margin-top: 20px;
+    margin-top: 16px;
   }
   .panel {
     display: flex;
@@ -290,15 +290,18 @@
     color: var(--muted);
   }
   .metrics {
+    flex: 1;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-content: stretch;
     gap: 12px;
     margin: 0;
   }
   .metric {
     display: grid;
-    gap: 4px;
-    padding: 14px 16px;
+    grid-template-rows: auto auto 1fr;
+    gap: 6px;
+    padding: 16px;
     border: 1px solid var(--border);
     border-radius: 12px;
     background: var(--surface);
@@ -325,7 +328,7 @@
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
     gap: 24px;
-    margin-top: 20px;
+    margin-top: 16px;
     padding: 26px;
     border-color: color-mix(in srgb, var(--accent-2) 38%, var(--border));
     background: color-mix(in srgb, var(--surface-solid) 82%, transparent);
@@ -343,15 +346,20 @@
     flex-wrap: wrap;
     gap: 10px;
     justify-content: flex-end;
+    align-items: center;
   }
 
-  @media (max-width: 960px) {
-    .bench-grid,
+  @media (max-width: 1080px) {
     .roadmap {
       grid-template-columns: 1fr;
     }
     .roadmap-actions {
       justify-content: flex-start;
+    }
+  }
+  @media (max-width: 960px) {
+    .bench-grid {
+      grid-template-columns: 1fr;
     }
   }
   @media (max-width: 720px) {

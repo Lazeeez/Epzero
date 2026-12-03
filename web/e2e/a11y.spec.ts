@@ -60,6 +60,7 @@ for (const theme of ["dark", "light"]) {
     await scan(page, "play");
 
     await page.goto("benchmarks");
+    await expect(page.getByRole("heading", { level: 1 })).toContainText("Epzero performance measurements");
     await page.evaluate(() => document.querySelectorAll("[data-reveal]").forEach((el) => el.classList.add("revealed")));
     const lab = page.locator("#lab");
     await lab.scrollIntoViewIfNeeded();

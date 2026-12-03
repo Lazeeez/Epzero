@@ -1,8 +1,8 @@
 // The engineering article (docs/blog/vector-search-is-a-memory-problem.md), as HTML for the site's
 // /blog page. Converted at build time (and by the dev server), so no Markdown library ships to
-// visitors. The site version ends with the site's own pages instead of the repository, which the
-// site doesn't link to. Tables get a scrolling wrapper, and those of three or more columns carry
-// each cell's header as data-label, so phones can show their rows as labelled cards.
+// visitors. Site links become root-relative SPA routes, relative repository links resolve to
+// GitHub, and tables of three or more columns carry each cell's header as data-label so phones
+// can render their rows as labelled cards.
 import { readFile } from "node:fs/promises";
 import { Marked, Renderer, type Token } from "marked";
 
@@ -16,26 +16,34 @@ export interface Article {
 }
 
 const SOURCE = new URL("../../docs/blog/vector-search-is-a-memory-problem.md", import.meta.url);
-
-const CLOSING =
-  "You can search 30,000 photos with the same engine, compiled to WebAssembly, [in your browser](/try), " +
-  "add your own photos there, or [benchmark it on your own embeddings](/benchmarks#lab).";
+const REPO_BLOB_DOCS = "https://github.com/Lazeeez/Epzero/blob/main/docs/";
 
 export async function loadArticle(): Promise<Article> {
   let markdown = (await readFile(SOURCE, "utf8")).replace(/\r\n/g, "\n");
   const title = /^# (.+)$/m.exec(markdown)?.[1] ?? "Vector search is a memory problem";
   const subtitle = /^\*([^*\n]+)\*$/m.exec(markdown)?.[1] ?? "";
   markdown = markdown.replace(/^# .+\n+/, "").replace(/^\*[^*\n]+\*\n+/, "");
-  // The last paragraph points at the repository and its files: the site says where to go instead.
-  markdown = markdown.replace(/\nThe code, the benchmark scripts[\s\S]*$/, `\n${CLOSING}\n`);
-  // Links to this site become site-relative; any other link to the repository becomes plain text.
+  // Keep GitHub repository links live, rewrite epzero.dev links to site-relative SPA paths,
+  // and resolve relative links inside docs/blog/ to GitHub blob URLs.
   markdown = markdown
     .replace(/\]\(https:\/\/epzero\.dev\/?([^)]*)\)/g, (_, path: string) => `](/${path})`)
-    .replace(/\[([^\]]+)\]\((?:https:\/\/github\.com[^)]*|\.\.?\/[^)]*)\)/g, "$1");
+    .replace(/\]\(\.\.\/([^)]+)\)/g, (_, path: string) => `](${REPO_BLOB_DOCS}${path})`)
+    .replace(/\]\(\.\/([^)]+)\)/g, (_, path: string) => `](${REPO_BLOB_DOCS}blog/${path})`)
+    .replace(
+      /\[in your browser\]\(\/try\)\./,
+      "[in your browser](/try), or [benchmark it on your own embeddings](/benchmarks#lab).",
+    );
   const marked = new Marked({ gfm: true });
   const base = new Renderer();
   marked.use({
     renderer: {
+      link(token) {
+        const html = base.link.call(this, token);
+        if (/^https?:\/\//.test(token.href)) {
+          return html.replace(/^<a /, '<a target="_blank" rel="noopener noreferrer" ');
+        }
+        return html;
+      },
       table(token) {
         if (token.header.length < 3) return `<div class="table-wrap">${base.table.call(this, token)}</div>`;
         const inline = (cell: { tokens: Token[] }) => this.parser.parseInline(cell.tokens);

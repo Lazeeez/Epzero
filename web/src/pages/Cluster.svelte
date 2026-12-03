@@ -298,6 +298,8 @@
   }
   .tile {
     display: grid;
+    align-content: start;
+    min-width: 0;
     gap: 2px;
   }
   .tile span {
@@ -405,6 +407,7 @@
   .lower {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: stretch;
     gap: 20px;
     margin-top: 20px;
   }
@@ -415,6 +418,8 @@
   .log ol {
     display: grid;
     gap: 6px;
+    max-height: 320px;
+    overflow-y: auto;
     margin: 0;
     padding: 0;
     list-style: none;

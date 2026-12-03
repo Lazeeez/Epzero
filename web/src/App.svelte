@@ -7,20 +7,24 @@
   import { PAGES, SITE } from "./lib/pages";
   import { router } from "./lib/router.svelte";
   import { sceneController, type SceneMode } from "./lib/scene/scene.svelte";
-  import Article from "./pages/Article.svelte";
-  import Benchmarks from "./pages/Benchmarks.svelte";
   import Landing from "./pages/Landing.svelte";
-  import NotFound from "./pages/NotFound.svelte";
-  import Play from "./pages/Play.svelte";
-  import Try from "./pages/Try.svelte";
 
   let stage: HTMLDivElement;
 
   const modes: Record<string, SceneMode> = { home: "hero", try: "explore", download: "hidden", play: "hidden", cluster: "hidden", benchmarks: "hidden", blog: "hidden", notfound: "hidden" };
-  // The cluster page carries its own (Go) engine: load its code only when it is opened.
-  const loadCluster = () => import("./pages/Cluster.svelte");
-  // So is the download page, which most visitors to the demo don't open.
-  const loadDownload = () => import("./pages/Download.svelte");
+  // Route-level code splitting: only the landing page ships in the initial bundle; every other
+  // page loads on demand and caches its module promise so repeat visits are instantaneous.
+  const cached = <T,>(loader: () => Promise<T>) => {
+    let promise: Promise<T> | null = null;
+    return () => (promise ??= loader());
+  };
+  const loadTry = cached(() => import("./pages/Try.svelte"));
+  const loadDownload = cached(() => import("./pages/Download.svelte"));
+  const loadPlay = cached(() => import("./pages/Play.svelte"));
+  const loadCluster = cached(() => import("./pages/Cluster.svelte"));
+  const loadBenchmarks = cached(() => import("./pages/Benchmarks.svelte"));
+  const loadArticle = cached(() => import("./pages/Article.svelte"));
+  const loadNotFound = cached(() => import("./pages/NotFound.svelte"));
 
   // Pages that show the graph start the engine and the scene; the benchmarks page needs neither.
   $effect(() => {
@@ -69,6 +73,8 @@
     setMeta('meta[property="og:title"]', page.title);
     setMeta('meta[property="og:description"]', page.description);
     setMeta('meta[property="og:url"]', SITE + page.path);
+    setMeta('meta[name="twitter:title"]', page.title);
+    setMeta('meta[name="twitter:description"]', page.description);
     const canonical = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
     if (canonical) canonical.href = SITE + page.path;
   });
@@ -90,7 +96,11 @@
   {#if router.route === "home"}
     <Landing />
   {:else if router.route === "try"}
-    <Try />
+    {#await loadTry()}
+      <div class="page-pending"></div>
+    {:then { default: Try }}
+      <Try />
+    {/await}
   {:else if router.route === "download"}
     {#await loadDownload()}
       <div class="page-pending"></div>
@@ -98,7 +108,11 @@
       <Download />
     {/await}
   {:else if router.route === "play"}
-    <Play />
+    {#await loadPlay()}
+      <div class="page-pending"></div>
+    {:then { default: Play }}
+      <Play />
+    {/await}
   {:else if router.route === "cluster"}
     {#await loadCluster()}
       <div class="page-pending"></div>
@@ -106,11 +120,23 @@
       <Cluster />
     {/await}
   {:else if router.route === "benchmarks"}
-    <Benchmarks />
+    {#await loadBenchmarks()}
+      <div class="page-pending"></div>
+    {:then { default: Benchmarks }}
+      <Benchmarks />
+    {/await}
   {:else if router.route === "blog"}
-    <Article />
+    {#await loadArticle()}
+      <div class="page-pending"></div>
+    {:then { default: Article }}
+      <Article />
+    {/await}
   {:else}
-    <NotFound />
+    {#await loadNotFound()}
+      <div class="page-pending"></div>
+    {:then { default: NotFound }}
+      <NotFound />
+    {/await}
   {/if}
 </main>
 

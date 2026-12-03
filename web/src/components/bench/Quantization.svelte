@@ -48,14 +48,14 @@
       <div class="line" class:best={row.best} role="row">
         <span class="mode" role="cell">{row.mode}</span>
         <span class="num recall" role="cell">{row.recall.toFixed(4)}</span>
-        <span class="cell" role="cell">
+        <span class="cell" role="cell" data-label="Queries / s">
           <i class="qps" style:width="{(row.qps / maxQps) * 100}%"></i>
           <b class="num">
             {row.qps.toLocaleString()}
             {#if row.mode !== "float32"}<em>+{Math.round((row.qps / set.rows[0].qps - 1) * 100)}%</em>{/if}
           </b>
         </span>
-        <span class="cell" role="cell">
+        <span class="cell" role="cell" data-label={set.memoryLabel}>
           <i class="mem" style:width="{(row.memory / maxMemory) * 100}%"></i>
           <b class="num">{row.memory} {row.unit}</b>
         </span>
@@ -176,9 +176,21 @@
     .line {
       grid-template-columns: 1fr auto;
       gap: 8px;
+      border-color: var(--border);
+      background: var(--surface);
     }
     .cell {
       grid-column: 1 / -1;
+      justify-content: space-between;
+      padding-right: 10px;
+    }
+    .cell::after {
+      content: attr(data-label);
+      position: relative;
+      color: var(--muted);
+      font: 500 11px var(--mono);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
     }
   }
 </style>

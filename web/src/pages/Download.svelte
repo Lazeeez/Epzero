@@ -292,7 +292,11 @@ epzero-collection prune ./documents --keep 2 --apply`,
       </button>
     </div>
     <p class="release">
-      <span class="tag next">1.0.0</span> on PyPI now, for Linux, macOS and Windows. The <span class="tag next">1.0</span> tags mark what it adds.
+      <span class="tag next">1.0.0</span> on
+      <a href="https://pypi.org/project/epzero/" target="_blank" rel="noopener noreferrer">PyPI</a>
+      and
+      <a href="https://github.com/Lazeeez/Epzero" target="_blank" rel="noopener noreferrer">GitHub</a>
+      now, for Linux, macOS and Windows. The <span class="tag next">1.0</span> tags mark what it adds.
     </p>
   </header>
 
@@ -394,7 +398,11 @@ epzero-collection prune ./documents --keep 2 --apply`,
           Full C++20 HNSW engine with 8-bit and 4-bit quantization, principal-direction walk, <code>epzero.build</code> auto-configuration,
           Recall Guard, filtered hybrid BM25 search, <code>epzero.ir</code>, and LangChain / LlamaIndex / Haystack stores.
         </p>
-        <p class="edition-meta"><code>pip install epzero</code> · Source on GitHub</p>
+        <div class="edition-cta">
+          <a class="btn btn-primary" href="https://github.com/Lazeeez/Epzero" target="_blank" rel="noopener noreferrer">View source on GitHub ↗</a>
+          <a class="btn btn-ghost" href="https://pypi.org/project/epzero/" target="_blank" rel="noopener noreferrer">PyPI ↗</a>
+        </div>
+        <p class="edition-meta"><code>pip install epzero</code> · MIT licensed</p>
       </article>
       <article class="card edition pro" use:reveal={0.08} use:spotlight>
         <span class="tag next">In Progress · Commercial Early Access</span>
@@ -411,8 +419,8 @@ epzero-collection prune ./documents --keep 2 --apply`,
         <div class="edition-cta">
           <a class="btn btn-primary" href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20Early%20Access">Request early access</a>
           <a class="btn btn-ghost" href={router.href("home", "#pro")}>Preview benchmarks</a>
-          <span class="edition-meta">licensing@epzero.dev</span>
         </div>
+        <p class="edition-meta"><a href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20Early%20Access">licensing@epzero.dev</a> · Commercial early access</p>
       </article>
     </div>
   </section>
@@ -426,7 +434,8 @@ epzero-collection prune ./documents --keep 2 --apply`,
       <div class="actions">
         <a class="btn btn-primary" href={router.href("try")}>Open the playground <span aria-hidden="true">→</span></a>
         <a class="btn btn-ghost" href={router.href("benchmarks", "#lab")}>Benchmark your vectors</a>
-        <a class="btn btn-ghost" href="https://pypi.org/project/epzero/" rel="noopener">epzero on PyPI</a>
+        <a class="btn btn-ghost" href="https://github.com/Lazeeez/Epzero" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+        <a class="btn btn-ghost" href="https://pypi.org/project/epzero/" target="_blank" rel="noopener noreferrer">PyPI ↗</a>
       </div>
     </div>
   </section>
@@ -453,6 +462,9 @@ epzero-collection prune ./documents --keep 2 --apply`,
     background: var(--surface);
   }
   .install code {
+    padding: 0;
+    border: 0;
+    background: none;
     font: 500 16px var(--mono);
     color: var(--text);
   }
@@ -509,7 +521,7 @@ epzero-collection prune ./documents --keep 2 --apply`,
   }
   .features {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 16px;
     margin: 28px 0 0;
     padding: 0;
@@ -519,6 +531,7 @@ epzero-collection prune ./documents --keep 2 --apply`,
     display: flex;
     flex-direction: column;
     gap: 8px;
+    min-width: 0;
     padding: 22px;
   }
   .feature h3 {
@@ -538,6 +551,7 @@ epzero-collection prune ./documents --keep 2 --apply`,
     border-top: 1px solid var(--border);
     color: var(--text);
     font: 500 12.5px/1.5 var(--mono);
+    overflow-wrap: anywhere;
   }
   .feature .tag {
     align-self: flex-start;
@@ -687,6 +701,9 @@ epzero-collection prune ./documents --keep 2 --apply`,
     gap: 12px;
     padding: 26px;
   }
+  .edition .tag {
+    align-self: flex-start;
+  }
   .edition.pro {
     border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
   }
@@ -710,7 +727,7 @@ epzero-collection prune ./documents --keep 2 --apply`,
     font: 500 12.5px/1.55 var(--mono);
   }
   .edition-meta {
-    margin-top: auto;
+    margin: 0;
     color: var(--muted);
     font: 500 12.5px var(--mono);
   }
@@ -718,16 +735,15 @@ epzero-collection prune ./documents --keep 2 --apply`,
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 12px 16px;
+    gap: 10px 12px;
     margin-top: auto;
     padding-top: 8px;
   }
   .ctas {
-    display: flex;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
-    justify-content: space-between;
-    gap: 20px;
+    gap: 20px 32px;
   }
   .ctas h2 {
     margin: 0;
@@ -743,10 +759,17 @@ epzero-collection prune ./documents --keep 2 --apply`,
     display: flex;
     flex-wrap: wrap;
     gap: 10px;
+    justify-content: flex-end;
   }
   @media (max-width: 980px) {
     .features {
       grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .ctas {
+      grid-template-columns: 1fr;
+    }
+    .actions {
+      justify-content: flex-start;
     }
   }
   @media (max-width: 820px) {

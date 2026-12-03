@@ -122,11 +122,13 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 18px;
+    gap: 18px 28px;
   }
   .install div {
     display: grid;
-    gap: 10px;
+    gap: 8px;
+    flex: 1 1 360px;
+    min-width: 0;
   }
   .install code {
     padding: 0;
@@ -136,6 +138,7 @@
     font: 500 clamp(20px, 2.4vw, 26px) var(--mono);
   }
   .install code span {
+    margin-right: 0.4ch;
     color: var(--muted);
   }
   .pro-note {
@@ -151,6 +154,9 @@
   .pro-note a:hover {
     text-decoration: underline;
   }
+  .install .btn {
+    flex: 0 0 auto;
+  }
   .install .btn svg {
     width: 17px;
     height: 17px;
@@ -160,22 +166,25 @@
     stroke-linecap: round;
     stroke-linejoin: round;
   }
-  @media (max-width: 1000px) {
+  @media (max-width: 1020px) {
     .grid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
       margin-top: 36px;
-    }
-  }
-  @media (max-width: 680px) {
-    .grid {
-      grid-template-columns: 1fr;
     }
     .tile {
       padding: 20px;
     }
+  }
+  @media (max-width: 860px) {
+    .grid {
+      grid-template-columns: 1fr;
+    }
     .install {
       flex-direction: column;
       align-items: stretch;
+    }
+    .install div {
+      flex: none;
     }
     .install .btn {
       width: 100%;

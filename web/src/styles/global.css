@@ -194,6 +194,11 @@ h3 {
   border-radius: 6px;
 }
 
+/* Anchor targets (#pro, #how, #lab, #editions, article headings) land cleanly below the fixed navbar. */
+[id] {
+  scroll-margin-top: calc(var(--nav-h) + 20px);
+}
+
 .container {
   width: min(var(--content), 100% - 48px);
   margin-inline: auto;
@@ -271,10 +276,9 @@ h3 {
   box-shadow: var(--shadow);
 }
 
-/* Tables wider than the screen (data tables on phones): they scroll sideways inside their box,
-   with momentum and without dragging the page; the first column, which names the row, stays put;
-   and a shadow on an edge shows there is more that way (the "local" gradients cover the shadows
-   when scrolled to that end). --table-bg is the box's background, behind the pinned column. */
+/* Tables wider than the screen: they scroll sideways inside their box with momentum and without
+   dragging the page, and edge shadows show there is more to scroll. On narrow screens, column 1
+   pins cleanly to the left (skipped for stacked card tables). */
 .table-wrap {
   --table-bg: var(--surface-solid);
   overflow-x: auto;
@@ -283,14 +287,16 @@ h3 {
   background:
     linear-gradient(to right, var(--table-bg) 40%, transparent) left / 48px 100% no-repeat local,
     linear-gradient(to left, var(--table-bg) 40%, transparent) right / 48px 100% no-repeat local,
-    radial-gradient(farthest-side at 0 50%, rgba(0, 0, 0, 0.5), transparent) left / 16px 100% no-repeat scroll,
-    radial-gradient(farthest-side at 100% 50%, rgba(0, 0, 0, 0.5), transparent) right / 16px 100% no-repeat scroll;
+    radial-gradient(farthest-side at 0 50%, rgba(0, 0, 0, 0.35), transparent) left / 14px 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, rgba(0, 0, 0, 0.35), transparent) right / 14px 100% no-repeat scroll;
 }
-.table-wrap :is(th, td):first-child {
-  position: sticky;
-  left: 0;
-  z-index: 1;
-  background: var(--table-bg);
+@media (max-width: 780px) {
+  .table-wrap:not(.stack) :is(th, td):first-child {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    background: var(--table-bg);
+  }
 }
 
 /* Page transitions (View Transitions API) */

@@ -92,7 +92,7 @@
         </p>
       </article>
 
-      <article class="card tile" use:reveal={0.16} use:spotlight>
+      <article class="card tile isa" use:reveal={0.16} use:spotlight>
         <span class="kicker">SIMD</span>
         <h3>One kernel, four ISAs</h3>
         <div class="chips">
@@ -363,8 +363,11 @@
       grid-template-columns: repeat(2, minmax(0, 1fr));
       margin-top: 36px;
     }
-    .wide {
+    .wide,
+    .isa {
       grid-column: span 2;
+    }
+    .wide {
       grid-template-columns: 1fr;
       gap: 20px;
     }
@@ -373,7 +376,8 @@
     .bento {
       grid-template-columns: 1fr;
     }
-    .wide {
+    .wide,
+    .isa {
       grid-column: auto;
     }
     .tile {

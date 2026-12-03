@@ -28,8 +28,12 @@
     <meta property="og:image" content="https://epzero.dev/og.jpg" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Epzero vector database running live in the browser" />
     <meta property="og:locale" content="en_US" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Epzero · A vector database, running in your browser" />
+    <meta name="twitter:description" content="HNSW from scratch in C++20, compiled to WebAssembly. Search 29,825 photos by text, photo or webcam, and watch every query traverse the graph." />
+    <meta name="twitter:image" content="https://epzero.dev/og.jpg" />
     <meta name="author" content="Lajat" />
     <!-- For search engines: the site, the app it is, and who made it (a data block, not a script). -->
     <script type="application/ld+json">
@@ -45,7 +49,13 @@
             "inLanguage": "en",
             "author": { "@id": "https://epzero.dev/#author" }
           },
-          { "@type": "Person", "@id": "https://epzero.dev/#author", "name": "Lajat" },
+          {
+            "@type": "Person",
+            "@id": "https://epzero.dev/#author",
+            "name": "Lajat",
+            "url": "https://github.com/Lazeeez",
+            "sameAs": ["https://github.com/Lazeeez"]
+          },
           {
             "@type": "WebApplication",
             "@id": "https://epzero.dev/#app",
@@ -56,6 +66,9 @@
             "applicationCategory": "DeveloperApplication",
             "operatingSystem": "Any (runs in a web browser)",
             "browserRequirements": "Requires JavaScript and WebAssembly SIMD",
+            "softwareVersion": "1.0.0",
+            "license": "https://opensource.org/licenses/MIT",
+            "codeRepository": "https://github.com/Lazeeez/Epzero",
             "isAccessibleForFree": true,
             "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
             "author": { "@id": "https://epzero.dev/#author" }

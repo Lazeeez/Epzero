@@ -37,4 +37,16 @@
     gap: 12px;
     margin-top: 30px;
   }
+  @media (max-width: 640px) {
+    .notfound {
+      padding: calc(var(--nav-h) + 48px) 0 48px;
+    }
+    .actions {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .actions .btn {
+      width: 100%;
+    }
+  }
 </style>

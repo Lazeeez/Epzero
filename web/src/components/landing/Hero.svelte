@@ -340,9 +340,9 @@
       transform: translateY(10px);
     }
   }
-  /* Tablets: place the live query card cleanly in flow below the hero content so it never
-     overlaps the actions or telemetry line at 900–1180px. */
-  @media (max-width: 1180px) {
+  /* Tablets & short laptops: place the live query card cleanly in flow below the hero content so
+     it never overlaps the actions or telemetry line, aligned flush with .container. */
+  @media (max-width: 1220px), (max-height: 760px) {
     .hero {
       align-content: center;
       gap: 28px;
@@ -351,8 +351,13 @@
       position: relative;
       right: auto;
       bottom: auto;
-      width: min(380px, calc(100% - 40px));
-      margin-left: max(20px, calc((100% - var(--content)) / 2));
+      width: min(380px, calc(100% - 48px));
+      margin-left: max(24px, calc((100% - var(--content)) / 2));
+    }
+  }
+  @media (max-height: 740px) {
+    .scroll {
+      display: none;
     }
   }
   @media (max-width: 900px) {

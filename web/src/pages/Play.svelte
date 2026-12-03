@@ -311,6 +311,7 @@
   .head h1 {
     font-size: clamp(34px, 5vw, 60px);
     letter-spacing: -0.045em;
+    text-wrap: balance;
   }
   .lede {
     max-width: 700px;
@@ -320,8 +321,8 @@
   }
   .intro-row {
     display: grid;
-    grid-template-columns: minmax(0, 720px) minmax(0, 1fr);
-    gap: clamp(24px, 5vw, 72px);
+    grid-template-columns: minmax(0, 1.35fr) minmax(260px, 1fr);
+    gap: clamp(24px, 5vw, 64px);
     align-items: center;
     margin-top: 36px;
   }

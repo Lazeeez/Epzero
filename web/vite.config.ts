@@ -35,6 +35,8 @@ function pageHtml(html: string, page: Page, indexed: boolean, article?: Article)
     [/<meta property="og:title" content="[^"]*" \/>/, `<meta property="og:title" content="${title}" />`],
     [/<meta property="og:description" content="[^"]*" \/>/, `<meta property="og:description" content="${description}" />`],
     [/<meta property="og:url" content="[^"]*" \/>/, `<meta property="og:url" content="${url}" />`],
+    [/<meta name="twitter:title" content="[^"]*" \/>/, `<meta name="twitter:title" content="${title}" />`],
+    [/<meta name="twitter:description" content="[^"]*" \/>/, `<meta name="twitter:description" content="${description}" />`],
     [
       /<link rel="canonical" href="[^"]*" \/>/,
       indexed ? `<link rel="canonical" href="${url}" />` : `<meta name="robots" content="noindex" />`,
@@ -68,6 +70,7 @@ function fallback(page: Page, article?: Article): string {
 
 // Structured data for the article (schema.org BlogPosting), beside the site-wide block.
 function articleData(page: Page, article: Article): string {
+  const today = new Date().toISOString().slice(0, 10);
   const data = {
     "@context": "https://schema.org",
     "@type": "BlogPosting",
@@ -78,7 +81,10 @@ function articleData(page: Page, article: Article): string {
     image: `${SITE}og.jpg`,
     wordCount: article.words,
     inLanguage: "en",
-    author: { "@type": "Person", name: "Lajat", url: SITE },
+    datePublished: "2026-04-01",
+    dateModified: today,
+    isBasedOn: "https://github.com/Lazeeez/Epzero/blob/main/docs/blog/vector-search-is-a-memory-problem.md",
+    author: { "@type": "Person", name: "Lajat", url: "https://github.com/Lazeeez" },
     publisher: { "@type": "Person", name: "Lajat", url: SITE },
     about: ["Vector database", "HNSW", "Approximate nearest neighbor search", "Performance engineering"],
   };

@@ -11,7 +11,17 @@
     <p class="eyebrow">Engineering notes</p>
     <h1 id="article-title">{article.title}</h1>
     <p class="lede">{article.subtitle}</p>
-    <p class="byline">{minutes} min read</p>
+    <p class="byline">
+      <span>{minutes} min read</span>
+      <span aria-hidden="true">·</span>
+      <a href="https://github.com/Lazeeez/Epzero/blob/main/docs/blog/vector-search-is-a-memory-problem.md" target="_blank" rel="noopener noreferrer">
+        Source on GitHub <span aria-hidden="true">↗</span>
+      </a>
+      <span aria-hidden="true">·</span>
+      <a href="https://github.com/Lazeeez/Epzero/blob/main/docs/performance.md" target="_blank" rel="noopener noreferrer">
+        Benchmark log <span aria-hidden="true">↗</span>
+      </a>
+    </p>
   </header>
 
   <div class="prose">
@@ -22,11 +32,12 @@
   <aside class="next card" aria-label="Try it">
     <div>
       <strong>See the engine run</strong>
-      <p>The same C++ engine, compiled to WebAssembly: search 29,825 photos or your own, or benchmark it on your own embeddings.</p>
+      <p>The same C++ engine, compiled to WebAssembly: search 29,825 photos or your own, inspect the source, or benchmark your own embeddings.</p>
     </div>
     <div class="actions">
       <a class="btn btn-primary" href={router.href("try")}>Search photos</a>
       <a class="btn btn-ghost" href={router.href("benchmarks", "#lab")}>Benchmark your data</a>
+      <a class="btn btn-ghost" href="https://github.com/Lazeeez/Epzero" target="_blank" rel="noopener noreferrer">GitHub source ↗</a>
     </div>
   </aside>
 </article>
@@ -41,10 +52,10 @@
     margin-bottom: 40px;
   }
   h1 {
-    margin: 12px 0 0;
+    margin: 0;
     font-size: clamp(34px, 5vw, 52px);
     letter-spacing: -0.035em;
-    line-height: 1.05;
+    line-height: 1.06;
     text-wrap: balance;
   }
   .lede {
@@ -55,9 +66,16 @@
     text-wrap: pretty;
   }
   .byline {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
     margin: 16px 0 0;
     color: var(--muted);
     font: 13px var(--mono);
+  }
+  .byline a {
+    color: var(--accent-strong);
   }
   .prose {
     color: var(--text-2);
@@ -100,27 +118,56 @@
     color: var(--text);
     font: 0.88em var(--mono);
   }
+  .prose :global(pre) {
+    margin: 0 0 24px;
+    padding: 16px 18px;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface-solid);
+    font: 13.5px/1.65 var(--mono);
+    color: var(--text);
+  }
+  .prose :global(pre code) {
+    padding: 0;
+    border: 0;
+    background: none;
+    font: inherit;
+  }
+  .prose :global(blockquote) {
+    margin: 0 0 24px;
+    padding: 4px 0 4px 18px;
+    border-left: 3px solid var(--accent);
+    color: var(--text-2);
+  }
+  .prose :global(hr) {
+    margin: 36px 0;
+    border: 0;
+    border-top: 1px solid var(--border);
+  }
   .prose :global(.table-wrap) {
-    --table-bg: var(--page);
+    --table-bg: var(--surface-solid);
     margin: 0 0 24px;
     border: 1px solid var(--border);
     border-radius: 12px;
+    background: var(--surface-solid);
   }
   .prose :global(table) {
     width: 100%;
     border-collapse: collapse;
     font-size: 14.5px;
-    line-height: 1.5;
+    line-height: 1.55;
   }
   .prose :global(th),
   .prose :global(td) {
-    padding: 10px 14px;
+    padding: 11px 14px;
     border-bottom: 1px solid var(--border);
     text-align: left;
     vertical-align: top;
   }
-  .prose :global(th) {
-    background: var(--surface);
+  .prose :global(th),
+  .prose :global(.table-wrap thead th:first-child) {
+    background: var(--surface-2);
     color: var(--text);
     font-weight: 600;
     white-space: nowrap;
@@ -177,19 +224,19 @@
   }
   .next {
     display: grid;
-    grid-template-columns: 1fr auto;
-    align-items: center;
-    gap: 20px;
+    grid-template-columns: 1fr;
+    gap: 18px;
     margin-top: 56px;
-    padding: 24px;
+    padding: 24px 26px;
   }
   .next strong {
-    font-size: 17px;
+    font-size: 18px;
   }
   .next p {
     margin: 6px 0 0;
     color: var(--text-2);
-    font-size: 14px;
+    font-size: 14.5px;
+    line-height: 1.55;
   }
   .actions {
     display: flex;
