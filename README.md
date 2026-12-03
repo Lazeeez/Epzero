@@ -84,10 +84,11 @@ WebAssembly (SIMD128 + threads), running entirely in your browser:
   for recall against queries per second, with cosine, L2 or inner product. By
   default it **configures itself**, as `epzero.build` does, and shows each choice
   with its reason and the recall calibration promised beside what the queries got.
-- **[Download](https://epzero.dev/download).** `pip install epzero`, what 0.5
-  adds, copyable code for every workflow (automatic builds, upkeep, metadata
-  filters, hybrid search, retrieval evaluation, LangChain, LlamaIndex, Haystack)
-  and the BEIR results; the highlighted button in every page's header.
+- **[Download](https://epzero.dev/download).** `pip install epzero`, what 1.0
+  adds, copyable code for every workflow (automatic builds, upkeep, growing
+  indexes, local collection CLI, metadata filters, filtered hybrid search,
+  retrieval evaluation, LangChain, LlamaIndex, Haystack) and the BEIR results;
+  the highlighted button in every page's header.
 - **[Play](https://epzero.dev/play).** *Out-navigate Epzero*: hop
   from photo to photo along the real base-layer links to reach a target,
   then see the route Epzero's search took through its express layers.
@@ -107,15 +108,19 @@ The site works in Chrome, Edge, Firefox and Safari (16.4+), on desktop and
 mobile, and offline after one visit. Browsers without WebGL get everything but
 the 3D view; browsers too old for WebAssembly SIMD get a clear explanation.
 
-> **Status:** 0.6.0 is the current release (November 2026), on PyPI for Linux, macOS
-> and Windows. It adds indexes that keep growing without leaving their newest vectors
-> behind (`extra_backlinks`, `refine_links(first=...)`), 4-bit codes (opt-in), walks on principal
-> directions chosen by measurement (opt-in), a deeper re-rank at 100 neighbours, faster
-> 16-bit builds and clear errors for the usual first-time mistakes
-> ([changelog](engine/CHANGELOG.md)). Next: text embeddings at 100 neighbours, where
-> Glass's 4-bit walk is faster, and a VIBE submission. The cluster is
-> built and tested in CI on every push; its cloud deployment is on hold. See the
-> [roadmap](#roadmap).
+> **Status:** `1.0.0` is prepared on `main` (December 2026; `0.6.0` remains the latest
+> published PyPI wheel until `v1.0.0` is tagged after multi-OS CI). It establishes the
+> [Python 1.0 compatibility contract](docs/python-1.0-contract.md), adds durable atomic
+> `epzero.ir.Collection` snapshots with live-only metadata, compaction (`--shrink-capacity`)
+> and the `epzero-collection` CLI (including local batched `embed`), native filtered BM25 and
+> hybrid search (`TextIndex.search(filter=...)`, `hybrid_search(..., filter=...)`), live
+> index growth while `RecallGuard` is attached, 4-way SIMD and zero-branch search hot-path
+> optimizations (+7–19% QPS on local interleaved A/B benchmarks), striped writer locks,
+> contiguous `TombstoneBeam` deletion search, and lean zero-duplicate-vector adapters for
+> LangChain, LlamaIndex and Haystack ([changelog](engine/CHANGELOG.md)). Next: tag and
+> publish `v1.0.0` on PyPI, submit to VIBE on `1.0.0`, and close the remaining `k = 100`
+> text-embedding gap against Glass's 4-bit walk. The cluster is built and tested in CI on
+> every push; its cloud deployment is on hold. See the [roadmap](#roadmap).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/sift1m-recall-qps-dark.svg">
@@ -177,8 +182,15 @@ project was called Oryx until October 2026.)
 - **Metadata filters in the engine:** `epzero.Metadata` keeps fields per label with an inverted
   index and answers `{"year": {"$gte": 2022}, "lang": ["en", "de"]}`-style filters for a filtered
   search; the framework stores use it instead of filtering in Python.
+- **Durable local collections and CLI (1.0):** `epzero.ir.Collection` publishes vector, text
+  and live-only document ID generations atomically with folder locking, preview-first snapshot
+  pruning, and tombstone/capacity compaction (`shrink_capacity=True`). `epzero-collection`
+  exposes `build`, `upsert`, `remove`, `query`, `inspect`, `compact`, `prune` and optional
+  local-model `embed`/`encode-query` from the command line ([contract](docs/python-1.0-contract.md)).
 - **LangChain, LlamaIndex and Haystack** vector stores, each passing its framework's own
-  conformance suite, with filters run in the engine.
+  conformance suite, reading vectors directly from the engine (no duplicate float32 copies in
+  Python), running filters and hybrid BM25 natively in C++, and persisting/loading native
+  `index.epzero` / `keywords.epzero` / `metadata.epzero` without rebuilding on load.
 - **Retrieval evaluation** (`epzero.ir`): documents under string ids, dense, keyword and hybrid
   retrieval, TREC run files, and nDCG, MAP, recall and MRR identical to trec_eval's (tested against
   it, ties included). On BEIR with all-MiniLM-L6-v2 the dense scores reproduce the published ones
@@ -200,7 +212,9 @@ project was called Oryx until October 2026.)
   varies little, it is about even, so it is opt-in (dedicated server; [details](docs/recall-guard.md#per-query-effort)).
 - **Hybrid search:** a BM25 keyword index beside the vector index, merged by
   reciprocal rank fusion, for the exact terms (product codes, names, error
-  messages) that embeddings blur. English words are stemmed (Porter, as Lucene
+  messages) that embeddings blur. Both `TextIndex.search(..., filter=...)` and
+  `epzero.hybrid_search(..., filter=...)` filter allowed labels natively in C++.
+  English words are stemmed (Porter, as Lucene
   does): BM25 nDCG@10 rose from 0.660 to 0.688 on SciFact and from 0.305 to
   0.321 on NFCorpus (BEIR's Anserini baselines: 0.665 and 0.325).
 - **Searches don't stop for writes:** 4,049 writes/s cost concurrent readers
@@ -581,11 +595,14 @@ print(db.recovery())                            # what the last open() replayed 
 Batch calls release the GIL and run on C++ threads.
 
 **LangChain.** `epzero.langchain.EpzeroVectorStore` is a LangChain vector store: add texts or
-documents, search by similarity (with scores) or maximal marginal relevance, filter on metadata
-(compiled into an Epzero filter, so the engine picks its filtered-search strategy), delete and
-replace by id, and save and load a folder. It passes LangChain's standard vector-store
-conformance suite (`langchain-tests`) in CI, sync and async; that suite also found a real engine
-bug (new vectors were unreachable after every existing one had been deleted), now fixed.
+documents, search by similarity (with scores) or maximal marginal relevance (fetching candidate
+vectors directly from the engine with no duplicate Python vector array), filter on metadata
+(compiled into an Epzero filter, so the engine picks its filtered-search strategy), run
+natively filtered `hybrid_search()`, delete and replace by id, and save/load native
+`index.epzero`, `keywords.epzero`, and `metadata.epzero` directly. It passes LangChain's
+standard vector-store conformance suite (`langchain-tests`) in CI, sync and async; that suite
+also found a real engine bug (new vectors were unreachable after every existing one had been
+deleted), now fixed.
 
 ```python
 from epzero.langchain import EpzeroVectorStore
@@ -595,13 +612,14 @@ docs = store.similarity_search("reset my password", k=4, filter={"source": "faq"
 retriever = store.as_retriever(search_kwargs={"k": 8})
 ```
 
-**LlamaIndex and Haystack** (0.5). `epzero.llamaindex.EpzeroVectorStore` keeps nodes with their text
-and metadata, runs LlamaIndex's metadata filters (`==`, `!=`, ranges, `in`, `nin`, AND and OR) in the
-engine, deletes by reference document and persists to a folder. `epzero.haystack` has a
-`DocumentStore` and an embedding retriever for pipelines, with Haystack's filter syntax run in the
-engine wherever that gives exactly Haystack's answer. Each passes its framework's own test suite in
-CI. [Four executed notebooks](examples/) show them, with a quick start and retrieval evaluation on
-BEIR.
+**LlamaIndex and Haystack.** `epzero.llamaindex.EpzeroVectorStore` keeps nodes with their text
+and metadata (vectors stay in the engine), runs LlamaIndex's metadata filters (`==`, `!=`,
+ranges, `in`, `nin`, AND and OR) in the engine, deletes by reference document, and persists/loads
+`index.epzero` directly without rebuilding HNSW on load. `epzero.haystack` has a
+`DocumentStore` and an embedding retriever for pipelines, with Haystack's filter syntax run in
+the engine wherever that gives exactly Haystack's answer. Each passes its framework's own test
+suite in CI. [Four executed notebooks](examples/) show them, with a quick start and retrieval
+evaluation on BEIR.
 
 ## WebAssembly
 
@@ -780,7 +798,9 @@ dedicated-server runs are in [`scripts/pace/`](scripts/pace/).
 21. ✅ (0.5) Windows (MSVC, wheels); metadata stored in the engine; LlamaIndex and Haystack integrations; indexes that grow in place; example notebooks; a contributing guide and a regression gate in CI
 22. ✅ (0.5) Modern and out-of-distribution datasets from VIBE on two CPUs (round 8), and `check_queries` for query shift; `requantize` for drift in the 8-bit codes
 23. ✅ (0.5) Retrieval evaluation (`epzero.ir`): TREC runs, trec_eval-exact measures, BEIR, English stemming; released as 0.5.0 with a download page on the site
-24. 0.5.1: the Gold's low-recall gap (round 9); then an ann-benchmarks and VIBE submission (adapters in `ann-benchmarks/` and `vibe/`); ARM servers
+24. ✅ (0.6) Growing-index link maintenance (`extra_backlinks`, `refine_links(first=...)`), opt-in 4-bit codes (`code_bits=4`), measured direction/walk selection (`measure_nav`, `check_walk`), deeper re-rank at k = 100, F16C 16-bit builds, and clear input validation; released as 0.6.0
+25. ✅ (1.0 on `main`) Python 1.0 compatibility contract, atomic generation-based `Collection` snapshots with live-only v2 metadata, compaction (`--shrink-capacity`) and `epzero-collection` CLI; engine/SIMD hot-path optimizations (+7–19% QPS on local interleaved A/B runs), concurrency/durability/cluster bug fixes, native filtered BM25/hybrid search, live growth with `RecallGuard` attached, and zero-duplicate-vector framework adapters
+26. Next: publish `v1.0.0` wheels/sdist to PyPI after multi-OS CI, run `1.0.0` VIBE validation on PACE and submit the upstream VIBE PR, and close the remaining `k = 100` text-embedding gap against Glass's 4-bit walk
 
 ## License
 

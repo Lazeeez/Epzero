@@ -13,16 +13,16 @@
     },
     {
       kicker: "Keeps itself accurate",
-      since: "0.5",
+      since: "1.0",
       title: "Fixes in place, not rebuilds",
-      text: "health() says when an index has drifted from its calibration, and recalibrate, requantize and in-place growth fix it without starting over. check_queries spots queries unlike the data.",
+      text: "health() says when an index has drifted, and recalibrate, requantize and live growth run in place—even with RecallGuard attached. Collection snapshots save atomically with the epzero-collection CLI.",
       figure: "Text-to-image recall 0.74–0.80 → 0.945–0.960, recalibrated",
     },
     {
       kicker: "Plugs in",
-      since: "0.5",
+      since: "1.0",
       title: "LangChain, LlamaIndex, Haystack",
-      text: "A vector store for each framework, passing its own test suite, with metadata filters and hybrid keyword search run in the engine. epzero.ir scores retrieval as trec_eval does.",
+      text: "A vector store for each framework, passing its own test suite with zero duplicate vector copies, direct native persistence, and C++ filtered hybrid search. epzero.ir scores retrieval as trec_eval does.",
       figure: "Hybrid nDCG@10 0.713 on BEIR SciFact",
     },
   ];
@@ -42,7 +42,7 @@
     <div class="grid">
       {#each tiles as tile, i (tile.kicker)}
         <article class="card tile" use:reveal={i * 0.08} use:spotlight>
-          <span class="kicker">{tile.kicker} <em class:next={tile.since === "0.5"}>{tile.since}</em></span>
+          <span class="kicker">{tile.kicker} <em class:next={tile.since === "1.0"}>{tile.since}</em></span>
           <h3>{tile.title}</h3>
           <p>{tile.text}</p>
           <p class="figure num">{tile.figure}</p>

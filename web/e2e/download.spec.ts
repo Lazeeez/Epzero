@@ -17,7 +17,7 @@ test("download page: reached from the header, code for every workflow, copyable"
 
   // The code tabs: by click and by arrow keys.
   const tabs = page.getByRole("tab");
-  await expect(tabs).toHaveCount(9);
+  await expect(tabs).toHaveCount(10);
   await expect(page.getByRole("tabpanel")).toContainText("epzero.build(vectors");
   await page.getByRole("tab", { name: /Keep it accurate/ }).click();
   await expect(page.getByRole("tabpanel")).toContainText("index.requantize()");
@@ -29,6 +29,8 @@ test("download page: reached from the header, code for every workflow, copyable"
   await expect(page.getByRole("tabpanel")).toContainText("meta.select(");
   await page.getByRole("tab", { name: /Evaluate retrieval/ }).click();
   await expect(page.getByRole("tabpanel")).toContainText("ir.evaluate(run, qrels)");
+  await page.getByRole("tab", { name: /Local CLI/ }).click();
+  await expect(page.getByRole("tabpanel")).toContainText("epzero-collection build");
 
   // Copying the install command (Chromium grants clipboard access to tests).
   if (browserName === "chromium") {

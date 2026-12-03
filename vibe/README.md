@@ -7,8 +7,10 @@ in its format: the adapter (`module.py`), the parameter grid (`config.yml`) and 
 
 The adapter builds each index with `epzero.build`, so Epzero configures itself for each dataset, and
 VIBE sweeps the beam width. On out-of-distribution datasets VIBE passes sample queries (`fit_ood`), and
-Epzero calibrates its search on them rather than on rows of the data. Builds use one thread, as VIBE
-requires.
+Epzero calibrates its search on them and runs `check_walk=True` so cross-modal query shift (e.g. text
+searching images) automatically drops principal-direction traversal when full-dimension 8-bit codes are
+faster or more accurate. `query()` passes contiguous float32 vectors directly without per-query slicing
+or mask-copy overhead. Builds and queries use one thread, as VIBE requires.
 
 ## Running it
 

@@ -23,7 +23,7 @@ Epzero makes recall observable and controllable, with three parts:
 ## Using it
 
 ```python
-import epzero as epzero
+import epzero
 
 index = epzero.Index(dim=768, max_elements=1_000_000)
 index.add(vectors, threads=16)
@@ -53,13 +53,19 @@ unaffected, but it is CPU). The monitor can instead compare against a far wider 
 the estimate is off by at most 0.0005. At 1% sampling that is about 10% of the search CPU
 (`reference_ef` in `RecallMonitor::Options` and `epzero.RecallGuard`).
 
-**Sampling that never slows search.** The monitor takes every *n*-th query (systematic sampling: a
-lock-free counter, no random number generator on the search path), copies it, and queues it for
-its own thread. The queue is bounded; when it's full, samples are dropped rather than waited for.
+**Sampling that never slows search.** The guard dispatches traffic across five fixed selectivity
+segments in a lock-free array (zero mutex or map lookup on the search path), takes every *n*-th
+query via systematic sampling (a lock-free counter, no RNG), and hands a shared reference to any
+compiled `SearchFilter` (zero-copy) to its background thread. The queue is bounded; when it's full,
+samples are dropped rather than waited for. In Python, the background worker coordinates through the
+index's shared reader lock (`RecallMonitor::Options::index_lock`), so `Index.add()` and
+`Index.reserve()` can grow an index safely while a `RecallGuard` is attached.
 
-**An honest interval.** Recall over a window of sampled queries is reported with a Wilson score
-interval (one observation per query). Unlike a normal-approximation interval, it stays meaningful
-near 1, where recall lives: when every sample is perfect, it still says how sure that is.
+**An honest interval.** Recall over a window of sampled queries is reported with an
+empirical-variance Wilson-corrected interval (one continuous `[0, 1]` observation per query). Unlike
+a plain normal-approximation interval, it stays meaningful near 0 and 1, where recall lives: when
+every sample is perfect, it still says how sure that is, while reflecting actual per-query recall
+variance rather than treating continuous recall@k as a 0/1 coin flip.
 
 **A control rule that reacts to recall, not to uncertainty.** The guard widens the beam (×1.5) as
 soon as the *measured* recall falls below the target, and narrows it (×7/8) only when the

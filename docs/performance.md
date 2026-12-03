@@ -1117,6 +1117,53 @@ Glass. A connectivity repair for GloVe was ruled out first: its base layer is co
 nodes unreachable, effectively no true neighbours among them), and recall keeps rising with effort (0.984 at
 `ef` 3200), so its 0.94 at `ef` 800 is a limit of effort, not of reach.
 
+## 1.0.0 search hot-path and SIMD optimizations (December 2026)
+
+A focused pass over the C++ search loop, SIMD kernels, and memory layout addressed per-query
+allocation overhead, branch-heavy dispatch, rerank prefetching, and outlier projection latency:
+
+- **4-way unrolled SIMD accumulators** (`distance_avx2.cpp`, `distance_avxvnni.cpp`,
+  `distance_avx512.cpp`, `distance_avx512vnni.cpp`, `distance_f16c.cpp`): widened L2, IP, SQ8
+  integer, SQ4 integer, and F16C inner loops from 2 to 4 accumulators to saturate dual FMA/VNNI
+  pipelines.
+- **Zero-branch specialized `search_layer` dispatch:** hoisted the 7 per-neighbor scoring branches
+  (`rabitq`, `adc`, `iweights`, `four_bit`, `outliers`, `l2`, `trace`) out of the inner neighbor
+  loop into a single per-query dispatch.
+- **8-byte inline stack `Beam` + branchless binary search:** packed the `expanded` flag into bit
+  31 of `id` (8 bytes/item instead of 12, 8 items per cache line), kept `ef <= 255` and
+  `max_links0 <= 128` on the stack with compact `Scorer` stack buffers (`<= 512` dims so MSVC
+  frames stay below Windows' 4 KiB `__chkstk` probe threshold — an earlier 512-item inline beam
+  plus 1600-float `Scorer` stack buffer triggered `__chkstk` and cost 5–9% at `ef=32`, caught by
+  the A/B run and fixed), and replaced the branchy binary search in `Beam::insert()` with a
+  branchless `cmov` `upper_bound`.
+- **Transposed PCA outlier basis (`nav_basis_t_`) + single-pass outlier selection:** replaced up
+  to 2,048 scattered strided reads across `nav_basis_` per outlier query with 8 contiguous column
+  FMAs, and combined top-`(k+1)` outlier detection into one pass in both `project_query()` and
+  `Scorer`.
+- **Sliding-window multi-line rerank prefetch + max-heap `rerank_z` + `partial_sort`:** replaced
+  all-at-once single-line rerank prefetching (which overflowed CPU MSHRs at `k=100`) with a
+  4-ahead, up-to-4-line sliding window; replaced O(k) sorted-vector insertion in `rerank_z` with an
+  inline max-heap; and switched final candidate ordering to `std::partial_sort` of the top `k`.
+- **Word-level `VisitedList` + sharded `VisitedPool`, striped writer locks, and `TombstoneBeam`:**
+  only records visited words on their first 0→nonzero transition, shards the pool across 8
+  cache-line-padded mutexes, replaces `max_elements` per-node mutexes with 8,192 padded lock
+  stripes (saving 400–800 MB at 10M capacity), and replaces the multi-heap tombstone fallback with
+  a contiguous sorted `TombstoneBeam`.
+
+**Local interleaved A/B results** (same saved indexes loaded in alternating subprocesses, 3 rounds,
+median QPS, 1 search thread, Intel i5-13420H AVX2+VNNI on Windows MSVC 19.44; synthetic low-rank
+clustered vectors; exact result parity verified across all 18 points — dedicated PACE server
+re-runs pending):
+
+| Workload | `ef` | Baseline QPS | 1.0.0 QPS | Gain |
+|---|---|---|---|---|
+| 128-D L2 float (`k=10`, 50k) | 32 / 64 / 128 | 21,207 / 12,112 / 6,484 | 23,293 / 13,123 / 6,957 | +9.8% / +8.4% / +7.3% |
+| 128-D L2 SQ8 (`k=10`, 50k) | 32 / 64 / 128 | 41,748 / 25,293 / 12,699 | 42,923 / 25,123 / 13,880 | +2.8% / −0.7% / +9.3% |
+| 128-D L2 SQ8 (`k=100`, 50k) | 100 / 200 / 400 | 15,007 / 7,655 / 3,967 | 15,078 / 8,455 / 4,553 | +0.5% / +10.5% / +14.8% |
+| 768-D Cosine `nav` + outliers (`k=10`, 30k) | 32 / 64 / 128 | 38,248 / 25,255 / 16,534 | 42,698 / 28,495 / 18,571 | +11.6% / +12.8% / +12.3% |
+| 768-D Cosine `nav` + outliers (`k=100`, 30k) | 100 / 200 / 400 | 16,910 / 9,174 / 5,738 | 18,877 / 10,318 / 6,428 | +11.6% / +12.5% / +12.0% |
+| 768-D L2 SQ4 (`k=100`, 30k) | 100 / 200 / 400 | 7,963 / 4,210 / 2,505 | 8,725 / 4,765 / 2,819 | +9.6% / +13.2% / +12.5% |
+
 ## Next levers
 
 1. **Graph-parameter tuning** (M, efConstruction) for the best

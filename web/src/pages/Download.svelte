@@ -4,9 +4,33 @@
   import { router } from "../lib/router.svelte";
   import { spotlight } from "../lib/spotlight";
 
-  // What 0.6 added, and what 0.4 and 0.5 already did. Each with the figure that backs it.
-  const NEW = "0.6";
+  // What 1.0 adds, and what 0.4–0.6 already did. Each with the figure that backs it.
+  const NEW = "1.0";
   const features = [
+    {
+      title: "Atomic collections & CLI",
+      since: "1.0",
+      text: "epzero.ir.Collection saves vectors, text and IDs as atomic generation snapshots with live-only v2 metadata, compaction (--shrink-capacity) and the epzero-collection CLI.",
+      figure: "epzero-collection build · upsert · query · compact · prune",
+    },
+    {
+      title: "Faster search & 4-way SIMD",
+      since: "1.0",
+      text: "4-way unrolled AVX2/VNNI/AVX-512/F16C kernels, zero-branch search dispatch, an 8-byte branchless Beam, transposed outlier projection and sliding-window rerank prefetch.",
+      figure: "+7–19% QPS on local interleaved A/B runs, identical results",
+    },
+    {
+      title: "Filtered hybrid & live guard",
+      since: "1.0",
+      text: "Native C++ filters on TextIndex.search and hybrid_search, live add()/reserve() while RecallGuard is attached, striped writer locks and contiguous TombstoneBeam.",
+      figure: "Zero post-filter over-fetching in BM25 and hybrid",
+    },
+    {
+      title: "Lean framework adapters",
+      since: "1.0",
+      text: "LangChain, LlamaIndex and Haystack stores read vectors straight from the engine (no duplicate Python vector arrays) and load native index.epzero directly.",
+      figure: "Direct native persistence, no load-time graph rebuild",
+    },
     {
       title: "Fair to new data",
       since: "0.6",
@@ -70,7 +94,7 @@
     {
       title: "LangChain, LlamaIndex, Haystack",
       since: "0.5",
-      text: "A vector store for each, with filters run in the engine. LlamaIndex and Haystack are new in 0.5.",
+      text: "A vector store for each, with filters run in the engine.",
       figure: "Each passes its framework's own test suite",
     },
     {
@@ -145,10 +169,12 @@ labels, distances = index.search(queries, k=10, filter=index.filter(allowed))`,
     {
       id: "hybrid",
       name: "Hybrid search",
-      note: "Keyword search beside the vectors, merged by reciprocal rank fusion, for the exact terms embeddings blur.",
+      since: "1.0",
+      note: "Keyword search beside the vectors, merged by reciprocal rank fusion, with optional native C++ metadata filters on both sides.",
       code: `text = epzero.TextIndex()              # BM25, English words stemmed
 text.add(None, documents)              # labels 0..n-1, matching the index
-labels, scores = epzero.hybrid_search(index, text, query_vector, "error E-1042 at checkout", k=10)`,
+labels, scores = epzero.hybrid_search(index, text, query_vector, "error E-1042 at checkout", k=10)
+labels, scores = epzero.hybrid_search(index, text, query_vector, "error E-1042", k=10, filter=allowed)`,
     },
     {
       id: "ir",
@@ -206,6 +232,18 @@ pipeline.add_component("retriever", EpzeroEmbeddingRetriever(document_store=stor
 pipeline.run({"retriever": {"query_embedding": embedding,
                             "filters": {"field": "meta.lang", "operator": "==", "value": "en"}}})`,
     },
+    {
+      id: "cli",
+      name: "Local CLI",
+      since: "1.0",
+      note: "Manage durable local collections from the shell with atomic generation snapshots, tombstone compaction and optional local Sentence Transformers embedding.",
+      code: `epzero-collection build ./documents documents.jsonl --metric cosine
+epzero-collection query ./documents --vector '[1,0]' --k 5
+epzero-collection query ./documents --mode keyword --text 'saving documents' --k 5
+epzero-collection upsert ./documents updates.jsonl
+epzero-collection compact ./documents --shrink-capacity --threads 1
+epzero-collection prune ./documents --keep 2 --apply`,
+    },
   ];
 
   // BEIR, all-MiniLM-L6-v2 embeddings, scored with epzero.ir (examples/04_retrieval_evaluation.ipynb).
@@ -254,7 +292,7 @@ pipeline.run({"retriever": {"query_embedding": embedding,
       </button>
     </div>
     <p class="release">
-      <span class="tag next">0.6.0</span> on PyPI now, for Linux, macOS and Windows. The <span class="tag next">0.6</span> tags mark what it added.
+      <span class="tag next">1.0</span> on main (0.6.0 on PyPI until v1.0.0 is tagged), for Linux, macOS and Windows. The <span class="tag next">1.0</span> tags mark what it adds.
     </p>
   </header>
 

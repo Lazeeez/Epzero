@@ -6,20 +6,20 @@ Status checked 3 December 2026. The public package is still 0.6.0 Beta. A releas
 
 Target 1.0 is the embedded Python vector-search library and local collection CLI. The distributed cluster, browser demonstration and research-only algorithms are separate experimental surfaces. A library release does not certify a managed database service, cluster consistency under every failure, or a latency SLA.
 
-The existing collection PR adds atomic generation publication, stable document IDs, compaction, local ingestion and migration coverage. Its exact commit passed 20 wheel builds and the source suite, plus 10 PR checks. The final 1.0 source and artifacts must pass their own release run before publishing.
+The existing collection PR (`3ead9888`) and stable contract PR (`fdc7ea7f`) have been merged onto `main`, followed by engine/SIMD optimizations, concurrency/durability/cluster bug fixes, and adapter cleanups (`9961d521`). On Windows (MSVC 19.44, Python 3.11), `9961d521` passed 134/134 C++ tests, 272/272 full E2E Python tests (including LangChain, LlamaIndex, Haystack, `pytrec_eval`, Windows symlinks, and sdist tests), 6/6 upstream VIBE adapter tests, and `verify_sdist.py --tag v1.0.0`. The final multi-OS GitHub Actions CI run on `main` must pass before tagging `v1.0.0` and publishing to PyPI.
 
 ## Work remaining
 
 | Deliverable | Current evidence | Completion condition |
 | --- | --- | --- |
-| Product changes | PR #1; all checks green | Reviewed final release source includes the changes. |
-| Public API and persistence contract | Existing implementation and compatibility tests | Publish supported surface, deprecation rules, migration steps and concurrency limits. |
-| Stable metadata | Public 0.6.0 is Beta | Final 1.0 candidate passes gates; published package has Production/Stable classifier and matching version/tag. |
-| Distribution validation | Development candidate passed 20 wheels; source suite 260/260 | Repeat on final candidate, inspect package metadata/license and install CLI examples. |
-| Benchmark disclosures | Local README/PyPI-description/website edits; Svelte check clean | Deploy descriptions that distinguish maintainer-run, submitted, accepted and independently executed evidence. |
-| VIBE adapter | 0.6.0 pin; six tests against current upstream runner | Linux/container validation and reproducible public-dataset run; reviewed upstream contribution. |
-| Public performance evidence | Historical maintainer runs only | Publish raw run outputs, versions, configuration, hardware and failures; label who ran them. |
-| General availability | Not published | Matching release tag, artifacts, changelog, migration guide and live documentation. |
+| Product changes | Merged to `main` (`9961d521`); 134 C++ + 272 E2E Python + 6 VIBE tests green on Windows | Multi-OS GitHub Actions CI green on `main` (Linux, macOS, Windows, sanitizers, Go cluster). |
+| Public API and persistence contract | Published on `main` (`docs/python-1.0-contract.md`) with migration and compatibility tests | Publish matching release notes and contract with `v1.0.0`. |
+| Stable metadata | `pyproject.toml` on `main` is `1.0.0` (`Production/Stable`); PyPI still holds `0.6.0` Beta | Tag `v1.0.0` after final CI passes so release workflow publishes `1.0.0`. |
+| Distribution validation | `epzero-1.0.0.tar.gz` passed `verify_sdist.py --tag v1.0.0` (108 members) | Verify final 20 wheels + sdist from `v1.0.0` release workflow and retain artifact hashes. |
+| Benchmark disclosures | Updated across README, PyPI README, BENCHMARKS.md, and website (`epzero.dev`) | Deploy updated website with `v1.0.0` distinguishing maintainer-run, submitted, and independent evidence. |
+| VIBE adapter | `0.6.0` pin; `check_walk=True` on OOD + zero-copy `query()`; 6/6 upstream runner tests green | Update pin to `epzero==1.0.0` after PyPI upload, run Singularity validation on PACE, and submit upstream PR. |
+| Public performance evidence | Maintainer PACE runs (0.5/0.6) + local Windows A/B runs (1.0.0) | Publish reproducible PACE `1.0.0` run outputs, versions, configuration, hardware and failures; label who ran them. |
+| General availability | Ready for tag after `main` CI | Matching `v1.0.0` tag, PyPI release, changelog, migration guide and deployed website. |
 
 ## Public benchmark priorities
 

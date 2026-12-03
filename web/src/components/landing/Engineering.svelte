@@ -78,8 +78,8 @@
         <span class="kicker">Concurrency</span>
         <h3>Lock-free reads</h3>
         <p>
-          Neighbour slots are atomics with release/acquire ordering, so a search never waits behind an
-          insert. Verified with ThreadSanitizer under concurrent load.
+          Neighbour slots and node publication use release/acquire atomics, so searches never wait behind inserts.
+          Concurrent writers use 8,192 padded striped locks; verified with ThreadSanitizer.
         </p>
       </article>
 
@@ -87,8 +87,8 @@
         <span class="kicker">Durability</span>
         <h3>Crash-safe write-ahead log</h3>
         <p>
-          CRC32C-framed records, group commit, atomic checkpoints via rename, and recovery that truncates a torn tail. Deletes are
-          tombstones, compacted on rebuild.
+          CRC32C-framed records, group commit, atomic checkpoints and collection generation snapshots, and torn-tail
+          recovery. Deleted nodes stay fast via a contiguous TombstoneBeam until compaction.
         </p>
       </article>
 
@@ -96,9 +96,9 @@
         <span class="kicker">SIMD</span>
         <h3>One kernel, four ISAs</h3>
         <div class="chips">
-          <span>AVX-512</span><span>AVX2 + FMA</span><span>NEON</span><span>WASM SIMD128</span>
+          <span>AVX-512</span><span>AVX2 + FMA/VNNI</span><span>NEON</span><span>WASM SIMD128</span>
         </div>
-        <p class="small">Selected at runtime by CPU detection. The build you're running uses SIMD128.</p>
+        <p class="small">4-way unrolled kernels selected at runtime by CPU detection. The build you're running uses SIMD128.</p>
       </article>
 
       <article class="card tile wide cluster" use:reveal use:spotlight>

@@ -10,7 +10,7 @@ test("benchmarks page: interactive charts, and the lab runs on this device", asy
 
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("benchmarks");
-  await expect(page.getByRole("heading", { level: 1 })).toContainText("Faster than hnswlib and FAISS");
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("Epzero performance measurements");
   await expect(page.locator(".stats dd").first()).toHaveText(/^1\.\d\d×$/);
 
   // Against the field: switching datasets re-ranks the bars, fastest first.
@@ -23,7 +23,7 @@ test("benchmarks page: interactive charts, and the lab runs on this device", asy
   await expect(field.locator(".row.epzero")).toHaveCount(2);
 
   // Hovering a point compares the libraries at the same ef.
-  const chart = page.getByRole("img", { name: /Recall versus queries per second on SIFT1M/ });
+  const chart = page.getByRole("img", { name: /recall versus queries per second on SIFT1M/i });
   await chart.scrollIntoViewIfNeeded();
   const box = (await chart.boundingBox())!;
   await page.mouse.move(box.x + box.width * 0.55, box.y + box.height * 0.5);

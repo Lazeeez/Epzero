@@ -20,8 +20,9 @@ The [Python 1.0 contract](https://github.com/Lazeeez/Epzero/blob/main/docs/pytho
   confidence interval and moves the search effort to hold a target; `explain()` says why any given
   item was not returned. With `per_query=True` each query also stops as soon as its answer settles,
   so easy queries cost less and hard ones search further.
-- **Hybrid search:** `TextIndex` (BM25 keyword search, with English stemming) and `hybrid_search()`,
-  which merges it with vector search by reciprocal rank fusion.
+- **Hybrid search:** `TextIndex` (BM25 keyword search, with English stemming and native `filter=`
+  support) and `hybrid_search(..., filter=...)`, which merges it with vector search by reciprocal
+  rank fusion.
 - **Retrieval evaluation:** `epzero.ir` keeps documents under string ids, runs dense, keyword and
   hybrid retrieval, writes TREC run files and scores them against relevance judgements exactly as
   trec_eval does. On BEIR with all-MiniLM-L6-v2, hybrid reaches nDCG@10 0.713 on SciFact and 0.354 on
@@ -31,7 +32,8 @@ The [Python 1.0 contract](https://github.com/Lazeeez/Epzero/blob/main/docs/pytho
   the top k.
 - **Stays accurate as data changes:** `health()` says when an index needs recalibrating,
   requantizing, compacting or rebuilding, and each fix runs in place.
-- **LangChain, LlamaIndex and Haystack** stores, each passing its framework's own test suite.
+- **LangChain, LlamaIndex and Haystack** stores, each passing its framework's own test suite,
+  reading vectors directly from the engine and persisting native index files directly.
 
 ```bash
 pip install epzero                 # the engine
@@ -145,10 +147,11 @@ index.tune_prefetch(vectors[:500])
 index.save("vectors.epzero")
 index = epzero.Index.load("vectors.epzero")
 
-# Hybrid: keyword search on the same labels, merged with the vector search.
+# Hybrid: keyword search on the same labels, merged with the vector search (optional native filter).
 text = epzero.TextIndex()
 text.add(None, documents)                            # labels 0..n-1, matching the index
 labels, scores = epzero.hybrid_search(index, text, query_vector, "error E-1042 at checkout", k=10)
+labels, scores = epzero.hybrid_search(index, text, query_vector, "error E-1042", k=10, filter=allowed_labels)
 ```
 
 ## LangChain
@@ -168,8 +171,10 @@ store = EpzeroVectorStore.load_local("./store", OpenAIEmbeddings())
 ```
 
 Metadata filters are a dict of required values (a list means "any of"), or a callable on the
-metadata. They are compiled into an Epzero filter, so the engine chooses how to search the allowed
-documents instead of over-fetching and discarding. The store passes LangChain's standard
+metadata. They are compiled into an Epzero filter, so both similarity search and `hybrid_search()`
+filter natively in C++ instead of over-fetching and discarding. Vectors stay in the engine (no
+duplicate Python vector array), and `save_local()`/`load_local()` persist native `index.epzero`,
+`keywords.epzero` and `metadata.epzero` directly. The store passes LangChain's standard
 vector-store test suite.
 
 ## LlamaIndex
@@ -185,7 +190,9 @@ store.persist("./epzero-store")        # EpzeroVectorStore.from_persist_path("./
 ```
 
 Metadata filters (`==`, `!=`, `>`, `>=`, `<`, `<=`, `in`, `nin`, combined with AND or OR) run in the
-engine, as do `doc_ids` and `node_ids`; `delete_ref_doc` removes a document's nodes.
+engine, as do `doc_ids` and `node_ids`; `delete_ref_doc` removes a document's nodes. Vectors stay
+in the engine and `persist()`/`from_persist_path()` save and load `index.epzero` directly without
+rebuilding HNSW on load.
 
 ## Haystack
 
@@ -306,9 +313,9 @@ The collection does not persist or enforce encoder identity, so retain the model
 with your application. [Sentence Transformers API](https://www.sbert.net/docs/package_reference/sentence_transformer/model.html).
 
 `embed` batches text and vectors, retaining an ID set to reject duplicates. It refuses an
-existing output file and publishes only after encoding succeeds; the output directory must exist
-on a filesystem supporting hard links. Collection `build` still loads the vector JSONL into
-memory. The Python API `epzero.ingest.encode_jsonl(input, output, encode)` accepts any callable
+existing output file and publishes atomically only after encoding succeeds (via hard link on
+POSIX and atomic no-overwrite rename on Windows). Collection `build` still loads the vector JSONL
+into memory. The Python API `epzero.ingest.encode_jsonl(input, output, encode)` accepts any callable
 that returns a finite, nonzero vector for each supplied text, without requiring this optional model
 dependency. Embedding quality and source-document chunking remain application choices.
 

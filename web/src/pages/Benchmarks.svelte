@@ -278,8 +278,10 @@
       Faster on text embeddings on both CPUs, and 1.8–3.5× where text searches images, which Glass's graph can't search past recall 0.91–0.94.
       Builds were faster everywhere, by up to 4.9×. Glass also walks on 4-bit codes, and that mode is faster still on text embeddings: against
       the faster of its two modes (round 14, the older Intel Xeon), Epzero keeps 1.8–2.4× where text searches images and 1.0–1.8× on most text
-      embeddings at recall 0.98–0.99, but is 0.64–0.96× at 0.90–0.95, and slower on most of them at 100 neighbours. That gap is what the next
-      rounds work on.
+      embeddings at recall 0.98–0.99, but is 0.64–0.96× at 0.90–0.95, and slower on most of them at 100 neighbours. On main (1.0), hot-path
+      work—4-way unrolled SIMD accumulators, zero-branch search dispatch, an 8-byte branchless Beam, transposed outlier projection and
+      sliding-window rerank prefetch—adds +7–19% QPS with identical results on local interleaved A/B runs; dedicated server re-runs against Glass
+      SQ4 are pending.
     </p>
 
     <div class="card panel calib" use:reveal use:spotlight>
