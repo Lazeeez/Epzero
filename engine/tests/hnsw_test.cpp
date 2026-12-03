@@ -1124,5 +1124,121 @@ TEST(Hnsw, LoadRejectsGarbage) {
   std::filesystem::remove(path);
 }
 
+TEST_F(HnswTest, ConcurrentInsertWithExactSearchAndGetVector) {
+  HnswIndex index(params_for(Metric::L2));
+  std::atomic<std::size_t> next{0};
+  std::atomic<bool> done{false};
+  std::atomic<bool> bad_vector{false};
+  std::vector<std::thread> writers;
+  for (int t = 0; t < 8; ++t) {
+    writers.emplace_back([&] {
+      for (std::size_t i = next++; i < kBase; i = next++) index.add(i, data_.base.row(i));
+    });
+  }
+  std::thread reader([&] {
+    std::vector<float> buf(kDim);
+    while (!done) {
+      const auto hits = index.exact_search(data_.queries.row(0), kK);
+      for (const auto& h : hits) {
+        if (index.get_vector(h.label, buf.data())) {
+          const float* expected = data_.base.row(static_cast<std::size_t>(h.label));
+          for (std::size_t d = 0; d < kDim; ++d) {
+            if (buf[d] != expected[d]) bad_vector.store(true);
+          }
+        }
+      }
+    }
+  });
+  for (auto& w : writers) w.join();
+  done = true;
+  reader.join();
+  EXPECT_FALSE(bad_vector.load());
+  EXPECT_EQ(index.size(), kBase);
+}
+
+TEST(Hnsw, FilterExactStrategyIsExactOnQuantizedNavIndex) {
+  constexpr std::size_t n = 1500, dim = 64, k = 10;
+  auto data = make_clustered(n, 30, dim, 12, 42);
+  HnswParams p{.dim = dim, .metric = Metric::L2, .max_elements = n, .M = 16, .ef_construction = 100,
+               .quantization = Quantization::SQ8, .keep_vectors = true, .nav_dim = 16};
+  HnswIndex index(p);
+  index.train(data.base.data.data(), n);
+  for (std::size_t i = 0; i < n; ++i) index.add(i, data.base.row(i));
+
+  std::vector<std::uint64_t> allowed;
+  for (std::size_t i = 0; i < n; i += 25) allowed.push_back(i);  // 60 allowed vectors
+  const SearchFilter filter = index.make_filter(allowed.data(), allowed.size());
+
+  for (std::size_t q = 0; q < data.queries.n; ++q) {
+    SearchStats stats;
+    const auto got = index.search(data.queries.row(q), k,
+                                  {.ef = 32, .stats = &stats, .filter = &filter, .strategy = FilterStrategy::Exact});
+    const auto truth = index.exact_search(data.queries.row(q), k, &filter);
+    EXPECT_EQ(stats.strategy, FilterStrategy::Exact);
+    ASSERT_EQ(got.size(), truth.size());
+    for (std::size_t i = 0; i < truth.size(); ++i) {
+      EXPECT_EQ(got[i].label, truth[i].label);
+      EXPECT_NEAR(got[i].distance, truth[i].distance, 1e-5f);
+    }
+  }
+}
+
+TEST(Hnsw, FilteredRaBitQSearchUsesBoundedScoringAndRecalls) {
+  constexpr std::size_t n = 2000, dim = 64, k = 10;
+  auto data = make_clustered(n, 40, dim, 16, 77);
+  HnswParams p{.dim = dim, .metric = Metric::L2, .max_elements = n, .M = 16, .ef_construction = 120,
+               .quantization = Quantization::RaBitQ, .keep_vectors = true};
+  HnswIndex index(p);
+  index.train(data.base.data.data(), n);
+  for (std::size_t i = 0; i < n; ++i) index.add(i, data.base.row(i));
+
+  std::vector<std::uint64_t> allowed;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (i % 3 == 0) allowed.push_back(i);  // ~33% selectivity (uses Inline/TwoHop graph walk)
+  }
+  const SearchFilter filter = index.make_filter(allowed.data(), allowed.size());
+  std::size_t hits = 0, total = 0, full_evals = 0;
+  for (std::size_t q = 0; q < data.queries.n; ++q) {
+    SearchStats stats;
+    const auto got = index.search(data.queries.row(q), k,
+                                  {.ef = 96, .stats = &stats, .filter = &filter, .strategy = FilterStrategy::Inline});
+    const auto truth = index.exact_search(data.queries.row(q), k, &filter);
+    full_evals += stats.full_distance_computations;
+    for (const auto& r : got) {
+      for (const auto& t : truth) {
+        if (r.label == t.label) ++hits;
+      }
+    }
+    total += truth.size();
+  }
+  EXPECT_GT(full_evals, 0u);
+  EXPECT_GE(static_cast<double>(hits) / static_cast<double>(total), 0.90);
+}
+
+TEST_F(HnswTest, TombstoneBeamHandlesDeletionsAndPatience) {
+  HnswIndex index(params_for(Metric::L2));
+  for (std::size_t i = 0; i < kBase; ++i) index.add(i, data_.base.row(i));
+  for (std::size_t i = 0; i < kBase; ++i) {
+    if (i % 5 < 2) EXPECT_TRUE(index.remove(i));  // delete 40%
+  }
+  std::size_t hits = 0, hits_patience = 0, total = 0;
+  for (std::size_t q = 0; q < 50; ++q) {
+    const auto truth = index.exact_search(data_.queries.row(q), kK);
+    const auto got = index.search(data_.queries.row(q), kK, {.ef = 80});
+    const auto got_p = index.search(data_.queries.row(q), kK, {.ef = 80, .patience = 24});
+    for (const auto& r : got) {
+      EXPECT_TRUE(index.contains(r.label));
+      for (const auto& t : truth) if (r.label == t.label) ++hits;
+    }
+    for (const auto& r : got_p) {
+      EXPECT_TRUE(index.contains(r.label));
+      for (const auto& t : truth) if (r.label == t.label) ++hits_patience;
+    }
+    total += truth.size();
+  }
+  EXPECT_GE(static_cast<double>(hits) / static_cast<double>(total), 0.94);
+  EXPECT_GE(static_cast<double>(hits_patience) / static_cast<double>(total), 0.90);
+}
+
 }  // namespace
 }  // namespace epzero

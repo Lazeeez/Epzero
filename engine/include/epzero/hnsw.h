@@ -335,7 +335,7 @@ class HnswIndex {
   // differences are noise). Machine-specific, so not saved with the index: tune after loading.
   // Measured: +17% on GloVe-100 at full precision, nothing on GIST1M with SQ8. Returns the setting.
   std::pair<std::size_t, std::size_t> tune_prefetch(const float* queries, std::size_t n, std::size_t k = 10,
-                                                    std::size_t ef = 64);
+                                                    std::size_t ef = 64, std::size_t rerank = 0, float rerank_z = 0.0f);
 
   // The stored vector of `label` (dim floats, normalized for cosine; decoded from the codes if the full
   // vectors aren't kept). Returns false if the label isn't live.
@@ -408,6 +408,8 @@ class HnswIndex {
   void fit_code_ranges(std::size_t n, const std::function<bool(std::size_t, float*)>& row, std::size_t threads);
   void decode(id_t id, float* out) const noexcept;
   bool is_deleted(id_t id) const noexcept;
+  bool is_ready(id_t id) const noexcept;
+  std::mutex& node_lock(id_t id) const noexcept { return node_locks_[id & (kLockStripes - 1)].mu; }
 
   // Layout of a neighbor list: [count, id_0, id_1, ..., id_{capacity-1}].
   id_t* links_of(id_t id, int layer) noexcept;
@@ -481,10 +483,12 @@ class HnswIndex {
   std::vector<float> nav_basis_;  // nav_dim: the directions, nav_dim rows of dim floats
   DistanceFn dot_ = nullptr;      // nav_dim: 1 - dot, to project a vector
   // nav_dim, for queries: nav_basis_ rounded to int8, one row at a time, with each row's scale and
-  // sum. Not saved: rebuilt from nav_basis_.
+  // sum, plus a transposed float copy (dim x nav_dim) so outlier coordinates accumulate contiguously.
+  // Not saved: rebuilt from nav_basis_.
   std::vector<std::int8_t> nav_ibasis_;
   std::vector<float> nav_iscale_;
   std::vector<std::int64_t> nav_isum_;
+  std::vector<float> nav_basis_t_;
   std::unique_ptr<float[], AlignedFree> full_;
   std::unique_ptr<std::uint16_t[], AlignedFree> half_;  // instead of full_, with half_vectors
   HalfDistanceFn dist_half_ = nullptr;
@@ -500,9 +504,16 @@ class HnswIndex {
   std::vector<std::int8_t> levels_;
   std::vector<std::uint64_t> labels_;
   std::unique_ptr<std::uint8_t[]> deleted_;  // tombstones, accessed atomically
+  std::unique_ptr<std::uint8_t[]> ready_;    // set after vector/codes/label are written, accessed atomically
   std::atomic<std::size_t> deleted_count_{0};
 
-  std::unique_ptr<std::mutex[]> node_locks_;
+  // Striped per-node writer locks (cache-line padded to avoid false sharing): a thread never holds
+  // two node locks at once, so striping cannot deadlock and saves 40-80 bytes per capacity slot.
+  static constexpr std::size_t kLockStripes = 8192;
+  struct alignas(64) PaddedMutex {
+    std::mutex mu;
+  };
+  mutable std::unique_ptr<PaddedMutex[]> node_locks_;
   std::mutex entry_lock_;
   std::atomic<std::uint64_t> entry_{kEmpty};
   std::atomic<std::size_t> count_{0};

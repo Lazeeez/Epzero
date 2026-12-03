@@ -27,15 +27,18 @@ class Epzero(BaseANN):
         self.ef = 10
         self.learn_count = 0
         self.index = None
+        self._search = None
 
     def fit(self, X):
         self._fit(X, None)
 
     def _fit(self, X, learn):
         X = np.ascontiguousarray(X, dtype=np.float32)
-        # VIBE builds every index on a single thread.
+        # VIBE builds every index on a single thread. On OOD datasets, check_walk verifies that
+        # principal-direction traversal still helps under query shift (e.g. text-to-image CLIP).
         self.index = epzero.build(X, metric=self.metric, M=self.M, ef_construction=self.efConstruction,
-                                  threads=1, seed=42, queries=learn)
+                                  threads=1, seed=42, queries=learn, check_walk=learn is not None)
+        self._search = self.index.search
         self.learn_count = 0 if learn is None else len(learn)
 
     def fit_ood(self, X_train, X_learn, X_learn_neighbors):
@@ -47,8 +50,12 @@ class Epzero(BaseANN):
         self.ef = ef
 
     def query(self, v, n):
-        labels, _ = self.index.search(np.ascontiguousarray(v[None, :], dtype=np.float32), k=n, ef=max(self.ef, n), threads=1)
-        return labels[0][labels[0] >= 0]
+        if not (isinstance(v, np.ndarray) and v.dtype == np.float32 and v.flags.c_contiguous):
+            v = np.ascontiguousarray(v, dtype=np.float32)
+        ef = self.ef if self.ef >= n else n
+        labels, _ = self._search(v, n, ef, None, 1)
+        row = labels[0]
+        return row if len(row) == 0 or row[-1] >= 0 else row[row >= 0]
 
     def get_additional(self):
         # HDF5 attributes accept scalar strings. The stored plan's threads field is a

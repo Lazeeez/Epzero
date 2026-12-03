@@ -1,5 +1,7 @@
 # Epzero in ann-benchmarks
 
+Upstream now states that ANN-Benchmarks is no longer actively maintained and directs new submissions to VIBE. Keep this adapter for historical reproducibility; use [VIBE](../vibe/README.md) for the active public submission. Checked 2 December 2026.
+
 [ann-benchmarks](https://github.com/erikbern/ann-benchmarks) is the standard comparison of
 approximate nearest-neighbour libraries. `epzero/` is Epzero's entry in its format: a Dockerfile that
 installs a pinned `epzero` from PyPI, the parameter grid (`config.yml`: M 16 and 32, each swept over

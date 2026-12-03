@@ -171,5 +171,32 @@ TEST(Hybrid, KeywordMatchesRescueWhatTheVectorMisses) {
   EXPECT_EQ(labels_of(plain), labels_of(nearest));
 }
 
+TEST(Hybrid, SearchFilteredAndHybridFilteredRestrictNatively) {
+  const std::size_t dim = 16, n = 500;
+  auto data = make_clustered(n, 1, dim, 10, 11);
+  HnswIndex vectors({.dim = dim, .metric = Metric::L2, .max_elements = n});
+  TextIndex text;
+  for (std::size_t i = 0; i < n; ++i) {
+    vectors.add(i, data.base.row(i));
+    // Every doc contains "billing", but only labels 490..499 are allowed by the narrow filter.
+    text.add(i, i >= 490 ? "billing alert error rareterm" : "billing billing billing");
+  }
+  const std::vector<std::uint64_t> allowed = {490, 492, 495, 498};
+  const auto kw = text.search_filtered("billing", 10, allowed.data(), allowed.size());
+  ASSERT_EQ(kw.size(), allowed.size());
+  for (const auto& r : kw) {
+    EXPECT_NE(std::find(allowed.begin(), allowed.end(), r.label), allowed.end());
+  }
+  EXPECT_TRUE(text.search_filtered("billing", 10, allowed.data(), 0).empty());
+
+  const SearchFilter filter = vectors.make_filter(allowed.data(), allowed.size());
+  const auto hits = hybrid_search(vectors, text, data.queries.row(0), "billing", 10,
+                                  {.filter = &filter, .allowed_labels = allowed.data(), .allowed_count = allowed.size()});
+  ASSERT_EQ(hits.size(), allowed.size());
+  for (const auto& r : hits) {
+    EXPECT_NE(std::find(allowed.begin(), allowed.end(), r.label), allowed.end());
+  }
+}
+
 }  // namespace
 }  // namespace epzero

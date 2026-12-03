@@ -53,6 +53,9 @@ class TextIndex {
   // The k best matches for `query`, best first. SearchResult::distance is the negated BM25 score,
   // so smaller is better, as everywhere else. Documents sharing no term with the query are omitted.
   std::vector<SearchResult> search(std::string_view query, std::size_t k) const;
+  // Same, restricted to documents whose label appears in `allowed_labels[0..allowed_count)`.
+  std::vector<SearchResult> search_filtered(std::string_view query, std::size_t k,
+                                            const std::uint64_t* allowed_labels, std::size_t allowed_count) const;
 
   std::size_t size() const;
   bool contains(std::uint64_t label) const;
@@ -114,6 +117,9 @@ struct HybridOptions {
   double rrf_k = 60.0;            // the fusion's rank offset (60 is the paper's default)
   double vector_weight = 1.0;
   double text_weight = 1.0;
+  const SearchFilter* filter = nullptr;          // optional filter for the vector search
+  const std::uint64_t* allowed_labels = nullptr; // optional allowed labels for the keyword search
+  std::size_t allowed_count = 0;
 };
 
 // The k best labels for a query given both as a vector and as text: a vector search and a keyword

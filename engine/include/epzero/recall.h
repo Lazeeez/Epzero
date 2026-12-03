@@ -9,6 +9,7 @@
 // interval per traffic segment. RecallGuard closes the loop: it searches each segment at the
 // smallest beam width whose measured recall stays above a target.
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -19,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -46,6 +48,9 @@ class RecallMonitor {
     // ef 1024 is 31x cheaper than a scan with recall 0.9995: the estimate is off by at most the
     // reference's own misses, in either direction.
     std::size_t reference_ef = 0;
+    // Optional shared_mutex held (shared) by the background worker during exact checks, allowing
+    // callers to grow/reserve the index safely under an exclusive lock while a monitor is attached.
+    std::shared_mutex* index_lock = nullptr;
   };
 
   explicit RecallMonitor(const HnswIndex& index) : RecallMonitor(index, Options{}) {}
@@ -58,6 +63,9 @@ class RecallMonitor {
   // monitor's own thread; the caller never waits (a full queue drops the sample instead).
   void observe(const float* query, std::size_t k, const std::vector<SearchResult>& results,
                const SearchFilter* filter = nullptr, const std::string& segment = "all");
+  // Zero-copy filter overload: retains a shared reference instead of deep-copying SearchFilter.
+  void observe(const float* query, std::size_t k, const std::vector<SearchResult>& results,
+               std::shared_ptr<const SearchFilter> filter, const std::string& segment = "all");
 
   RecallEstimate estimate(const std::string& segment = "all") const;
   std::vector<std::pair<std::string, RecallEstimate>> segments() const;
@@ -77,7 +85,7 @@ class RecallMonitor {
     std::vector<float> query;
     std::size_t k;
     std::vector<std::uint64_t> returned;
-    std::optional<SearchFilter> filter;
+    std::shared_ptr<const SearchFilter> filter;
     std::string segment;
   };
   void run();
@@ -128,6 +136,8 @@ class RecallGuard {
 
   std::vector<SearchResult> search(const float* query, std::size_t k, const SearchFilter* filter = nullptr,
                                    SearchStats* stats = nullptr);
+  std::vector<SearchResult> search(const float* query, std::size_t k, std::shared_ptr<const SearchFilter> filter,
+                                   SearchStats* stats = nullptr);
 
   struct Segment {
     std::string name;
@@ -143,18 +153,20 @@ class RecallGuard {
   static std::string segment_of(const SearchFilter* filter);
 
  private:
+  static constexpr std::size_t kNumSegments = 5;
+  static std::size_t segment_index(const SearchFilter* filter) noexcept;
+  static const char* segment_name(std::size_t idx) noexcept;
+
   struct State {
-    std::atomic<std::size_t> ef;
+    std::atomic<std::size_t> ef{64};
     std::atomic<std::size_t> changes{0};
-    explicit State(std::size_t initial) : ef(initial) {}
+    std::atomic<bool> active{false};
   };
-  State& state(const std::string& segment);
   void adjust(const std::string& segment);
 
   const HnswIndex& index_;
   Options options_;
-  mutable std::mutex states_lock_;
-  std::map<std::string, std::unique_ptr<State>> states_;
+  std::array<State, kNumSegments> states_;
   // Last, so it is destroyed first: its thread calls adjust(), which uses the members above.
   RecallMonitor monitor_;
 };

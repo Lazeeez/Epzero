@@ -90,10 +90,19 @@ const float* rows_of(const FloatArray& data, std::size_t dim, std::size_t& n) {
   // Branch-free over the exponent bits, so it vectorizes: a search pays for it, not just a build. Only a
   // NaN or an infinity has every exponent bit set.
   std::uint32_t any = 0;
-  for (std::size_t i = 0; i < n * dim; ++i) {
-    std::uint32_t bits;
-    std::memcpy(&bits, values + i, sizeof bits);
-    any |= static_cast<std::uint32_t>((bits & 0x7f800000u) == 0x7f800000u);
+  const std::size_t total = n * dim;
+  auto scan_finite = [&] {
+    for (std::size_t i = 0; i < total; ++i) {
+      std::uint32_t bits;
+      std::memcpy(&bits, values + i, sizeof bits);
+      any |= static_cast<std::uint32_t>((bits & 0x7f800000u) == 0x7f800000u);
+    }
+  };
+  if (total >= 4096) {
+    py::gil_scoped_release release;
+    scan_finite();
+  } else {
+    scan_finite();
   }
   if (any == 0) return values;
   for (std::size_t i = 0; i < n * dim; ++i) {
@@ -265,6 +274,7 @@ class Index {
     std::size_t n;
     const float* rows = rows_of(data, index_->params().dim, n);
     py::gil_scoped_release release;
+    std::unique_lock exclusive(sync_->lock);
     index_->train(rows, n);
   }
 
@@ -274,16 +284,17 @@ class Index {
     const std::size_t dim = index_->params().dim;
     std::size_t n;
     const float* rows = rows_of(data, dim, n);
-    const auto ids = labels_of(labels, n, index_->size());
+    const std::size_t first = [this] {
+      std::shared_lock lock(sync_->lock);
+      return index_->size();
+    }();
+    const auto ids = labels_of(labels, n, first);
     py::gil_scoped_release release;
     {
       std::unique_lock growing(sync_->lock);
       const std::size_t needed = index_->size() + n;
       const std::size_t capacity = index_->params().max_elements;
       if (needed > capacity) {
-        if (sync_->guards.load() > 0) {
-          throw std::length_error("the index is full; with a RecallGuard attached, grow it first with reserve()");
-        }
         index_->reserve(std::max(needed, 2 * capacity));
       }
     }
@@ -294,28 +305,28 @@ class Index {
   void reserve(std::size_t capacity) {
     py::gil_scoped_release release;
     std::unique_lock growing(sync_->lock);
-    if (capacity > index_->params().max_elements && sync_->guards.load() > 0) {
-      throw std::length_error("reserve() moves the index's memory: detach the RecallGuard first");
-    }
     index_->reserve(capacity);
   }
-  std::size_t capacity() const { return index_->params().max_elements; }
+  std::size_t capacity() const {
+    std::shared_lock lock(sync_->lock);
+    return index_->params().max_elements;
+  }
 
-  // Searches hold this shared; growing the index takes it alone (its memory moves).
+  // Searches and background RecallGuard checks hold this shared; growing or mutating structure takes it alone.
   std::shared_lock<std::shared_mutex> reading() const { return std::shared_lock(sync_->lock); }
-  void attach_guard() const { ++sync_->guards; }
-  void detach_guard() const { --sync_->guards; }
+  std::shared_mutex& sync_lock() const { return sync_->lock; }
 
-  bool remove(std::uint64_t label) { return index_->remove(label); }
+  bool remove(std::uint64_t label) {
+    std::shared_lock lock(sync_->lock);
+    return index_->remove(label);
+  }
 
   // `filter` is None, an epzero.Filter from filter(), or a sequence of allowed labels (compiled
   // for this call; build an epzero.Filter once to reuse it across calls).
-  // A filter argument: None, an epzero.Filter, or a sequence of labels compiled into `storage`.
-  const epzero::SearchFilter* resolve_filter(const py::object& filter, epzero::SearchFilter& storage) const {
+  std::shared_ptr<const epzero::SearchFilter> resolve_filter(const py::object& filter) const {
     if (filter.is_none()) return nullptr;
-    if (py::isinstance<epzero::SearchFilter>(filter)) return filter.cast<const epzero::SearchFilter*>();
-    storage = make_filter(filter.cast<LabelArray>());
-    return &storage;
+    if (py::isinstance<epzero::SearchFilter>(filter)) return filter.cast<std::shared_ptr<epzero::SearchFilter>>();
+    return make_filter(filter.cast<LabelArray>());
   }
 
   // Settings left as None come from the index's profile (see IndexProfile): a hand-built index has
@@ -323,27 +334,33 @@ class Index {
   py::tuple search(const FloatArray& queries, const py::object& k_arg, const py::object& ef_arg,
                    const py::object& rerank_arg, std::size_t threads, const py::object& filter,
                    const std::string& strategy, std::size_t patience, const py::object& rerank_z_arg) const {
-    const epzero::IndexProfile& p = index_->profile();
+    const epzero::IndexProfile p = [this] {
+      const auto lock = reading();
+      return index_->profile();
+    }();
     const std::size_t k = k_arg.is_none() ? p.k : count_arg(k_arg, "k");
     // The profile's beam was calibrated for its k; a larger k needs at least k candidates.
     const std::size_t ef = ef_arg.is_none() ? std::max(p.ef, k) : count_arg(ef_arg, "ef");
     const std::size_t rerank = rerank_arg.is_none() ? p.rerank : count_arg(rerank_arg, "rerank");
     const float rerank_z = rerank_z_arg.is_none() ? p.rerank_z : rerank_z_arg.cast<float>();
     const epzero::FilterStrategy chosen = parse_strategy(strategy);
-    epzero::SearchFilter compiled;
-    const epzero::SearchFilter* active = resolve_filter(filter, compiled);
+    const auto active = resolve_filter(filter);
     return batch_search(queries, index_->params().dim, k, threads, [&](const float* q, std::size_t kk) {
       const auto lock = reading();
-      return index_->search(q, kk, {.ef = ef, .patience = patience, .rerank = rerank, .rerank_z = rerank_z, .filter = active, .strategy = chosen});
+      return index_->search(q, kk, {.ef = ef, .patience = patience, .rerank = rerank, .rerank_z = rerank_z, .filter = active.get(), .strategy = chosen});
     });
   }
 
   // Prefetch settings: depth None means every neighbor up front (the default).
   py::object prefetch() const {
+    const auto lock = reading();
     const auto [depth, lines] = index_->prefetch_settings();
     return prefetch_object(depth, lines);
   }
-  py::dict profile() const { return profile_dict(index_->profile()); }
+  py::dict profile() const {
+    const auto lock = reading();
+    return profile_dict(index_->profile());
+  }
 
   py::dict recalibrate(const FloatArray& queries, const py::object& recall, std::size_t threads) {
     std::size_t n;
@@ -352,6 +369,7 @@ class Index {
     std::pair<std::size_t, float> result;
     {
       py::gil_scoped_release release;
+      std::unique_lock exclusive(sync_->lock);
       result = epzero::recalibrate(*index_, rows, n, target, threads);
     }
     py::dict out;
@@ -364,6 +382,7 @@ class Index {
     epzero::IndexHealth h;
     {
       py::gil_scoped_release release;
+      const auto lock = reading();
       h = epzero::check_health(*index_, threads);
     }
     py::dict out;
@@ -396,13 +415,20 @@ class Index {
   }
 
   py::array_t<float> get_vector(std::uint64_t label) const {
+    const auto lock = reading();
     py::array_t<float> out(static_cast<py::ssize_t>(index_->params().dim));
     if (!index_->get_vector(label, out.mutable_data())) throw py::key_error("label " + std::to_string(label) + " is not in the index");
     return out;
   }
-  py::dict params() const { return params_dict(index_->params()); }
+  py::dict params() const {
+    const auto lock = reading();
+    return params_dict(index_->params());
+  }
   void set_prefetch(const py::object& depth, std::size_t lines) {
-    index_->set_prefetch(depth.is_none() ? std::numeric_limits<std::size_t>::max() : depth.cast<std::size_t>(), lines);
+    const std::size_t d = depth.is_none() ? std::numeric_limits<std::size_t>::max() : depth.cast<std::size_t>();
+    py::gil_scoped_release release;
+    std::unique_lock exclusive(sync_->lock);
+    index_->set_prefetch(d, lines);
   }
   // Refits the 8-bit code ranges on the live vectors; `refine` then reconnects the graph on the new codes.
   py::dict requantize(bool refine, std::size_t threads) {
@@ -429,13 +455,19 @@ class Index {
 
   std::size_t refine_links(std::size_t threads, std::size_t ef, std::size_t first, bool around) {
     py::gil_scoped_release release;
+    std::unique_lock exclusive(sync_->lock);
     return index_->refine_links(threads, ef, false, first, around);
   }
 
-  void set_extra_backlinks(std::size_t count) { index_->set_extra_backlinks(count); }
+  void set_extra_backlinks(std::size_t count) {
+    py::gil_scoped_release release;
+    std::unique_lock exclusive(sync_->lock);
+    index_->set_extra_backlinks(count);
+  }
 
   std::size_t fill_free_links(std::size_t threads) {
     py::gil_scoped_release release;
+    std::unique_lock exclusive(sync_->lock);
     return index_->fill_free_links(threads);
   }
 
@@ -444,18 +476,19 @@ class Index {
     const float* rows = rows_of(queries, index_->params().dim, n);
     {
       py::gil_scoped_release release;
-      index_->tune_prefetch(rows, n, k, ef);
+      std::unique_lock exclusive(sync_->lock);
+      const auto p = index_->profile();
+      index_->tune_prefetch(rows, n, k, ef, p.rerank, p.rerank_z);
     }
     return prefetch();
   }
 
   // Exact answers by a full scan, the ground truth recall is measured against.
   py::tuple exact_search(const FloatArray& queries, std::size_t k, std::size_t threads, const py::object& filter) const {
-    epzero::SearchFilter compiled;
-    const epzero::SearchFilter* active = resolve_filter(filter, compiled);
+    const auto active = resolve_filter(filter);
     return batch_search(queries, index_->params().dim, k, threads, [&](const float* q, std::size_t kk) {
       const auto lock = reading();
-      return index_->exact_search(q, kk, active);
+      return index_->exact_search(q, kk, active.get());
     });
   }
 
@@ -464,14 +497,17 @@ class Index {
     std::size_t n;
     const float* row = rows_of(query, index_->params().dim, n);
     if (n != 1) throw std::invalid_argument("explain takes exactly one query");
-    epzero::SearchFilter compiled;
-    const epzero::SearchFilter* active = resolve_filter(filter, compiled);
-    const epzero::IndexProfile& p = index_->profile();
+    const auto active = resolve_filter(filter);
+    const epzero::IndexProfile p = [this] {
+      const auto lock = reading();
+      return index_->profile();
+    }();
     const std::size_t ef = ef_arg.is_none() ? std::max(p.ef, k) : ef_arg.cast<std::size_t>();  // needs the GIL
     epzero::MissExplanation why;
     {
       py::gil_scoped_release release;
-      why = index_->explain(row, k, label, {.ef = ef, .rerank = p.rerank, .rerank_z = p.rerank_z, .filter = active});
+      const auto lock = reading();
+      why = index_->explain(row, k, label, {.ef = ef, .rerank = p.rerank, .rerank_z = p.rerank_z, .filter = active.get()});
     }
     py::dict out;
     out["cause"] = std::string(epzero::to_string(why.cause));
@@ -483,7 +519,7 @@ class Index {
     return out;
   }
 
-  epzero::SearchFilter make_filter(const LabelArray& labels) const {
+  std::shared_ptr<epzero::SearchFilter> make_filter(const LabelArray& labels) const {
     if (labels.ndim() != 1) throw std::invalid_argument("filter labels must be a 1-D sequence");
     std::vector<std::uint64_t> allowed(static_cast<std::size_t>(labels.shape(0)));
     for (std::size_t i = 0; i < allowed.size(); ++i) {
@@ -491,7 +527,8 @@ class Index {
       allowed[i] = static_cast<std::uint64_t>(labels.data()[i]);
     }
     py::gil_scoped_release release;
-    return index_->make_filter(allowed.data(), allowed.size());
+    const auto lock = reading();
+    return std::make_shared<epzero::SearchFilter>(index_->make_filter(allowed.data(), allowed.size()));
   }
 
   // One query with its full traversal, for the visualizer and debugging.
@@ -501,10 +538,17 @@ class Index {
     if (n != 1) throw std::invalid_argument("trace takes exactly one query");
     epzero::SearchTrace trace;
     epzero::SearchStats stats;
-    const epzero::IndexProfile& p = index_->profile();
+    const epzero::IndexProfile p = [this] {
+      const auto lock = reading();
+      return index_->profile();
+    }();
     const std::size_t ef = ef_arg.is_none() ? std::max(p.ef, k) : ef_arg.cast<std::size_t>();
-    const auto results =
-        index_->search(row, k, {.ef = ef, .rerank = p.rerank, .rerank_z = p.rerank_z, .stats = &stats, .trace = &trace});
+    std::vector<epzero::SearchResult> results;
+    {
+      py::gil_scoped_release release;
+      const auto lock = reading();
+      results = index_->search(row, k, {.ef = ef, .rerank = p.rerank, .rerank_z = p.rerank_z, .stats = &stats, .trace = &trace});
+    }
 
     py::list events;
     for (const auto& e : trace.events) {
@@ -524,11 +568,13 @@ class Index {
 
   Index compact(std::size_t threads, bool shrink_capacity) const {
     py::gil_scoped_release release;
+    const auto lock = reading();
     return Index(index_->compacted(threads, shrink_capacity));
   }
 
   void save(const std::filesystem::path& path) const {
     py::gil_scoped_release release;
+    const auto lock = reading();
     index_->save(path.string());
   }
 
@@ -544,7 +590,6 @@ class Index {
   // Behind a pointer, so the wrapper stays movable (it's returned by value).
   struct Sync {
     std::shared_mutex lock;
-    std::atomic<int> guards{0};
   };
   std::unique_ptr<Sync> sync_ = std::make_unique<Sync>();
 };
@@ -574,24 +619,14 @@ class Guard {
                              .initial_ef = initial_ef_arg.is_none() ? index.raw().profile().ef : initial_ef_arg.cast<std::size_t>(),
                              .min_ef = min_ef, .max_ef = max_ef,
                              .min_samples = min_samples, .margin = margin, .per_query = per_query,
-                             .monitor = {.sample_rate = sample_rate, .window = window, .reference_ef = reference_ef}}) {
-    // Its background checks search the index on their own thread, which the index's lock can't cover:
-    // while a guard is attached, the index refuses to grow.
-    index_.attach_guard();
-  }
-  ~Guard() { index_.detach_guard(); }
+                             .monitor = {.sample_rate = sample_rate, .window = window, .reference_ef = reference_ef,
+                                         .index_lock = &index.sync_lock()}}) {}
+  ~Guard() = default;
   Guard(const Guard&) = delete;
   Guard& operator=(const Guard&) = delete;
 
   py::tuple search(const FloatArray& queries, std::size_t k, std::size_t threads, const py::object& filter) {
-    epzero::SearchFilter compiled;
-    const epzero::SearchFilter* active = nullptr;
-    if (py::isinstance<epzero::SearchFilter>(filter)) {
-      active = filter.cast<const epzero::SearchFilter*>();
-    } else if (!filter.is_none()) {
-      compiled = index_.make_filter(filter.cast<LabelArray>());
-      active = &compiled;
-    }
+    const auto active = index_.resolve_filter(filter);
     return batch_search(queries, index_.raw().params().dim, k, threads,
                         [&](const float* q, std::size_t kk) {
                           const auto lock = index_.reading();
@@ -775,7 +810,23 @@ class TextIndex {
     for (std::size_t i = 0; i < texts.size(); ++i) index_.add(ids[i], texts[i]);
   }
   bool remove(std::uint64_t label) { return index_.remove(label); }
-  py::tuple search(const std::string& query, std::size_t k) const {
+  py::tuple search(const std::string& query, std::size_t k, const py::object& filter) const {
+    if (!filter.is_none()) {
+      const auto arr = filter.cast<LabelArray>();
+      if (arr.ndim() != 1) throw std::invalid_argument("filter labels must be a 1-D sequence");
+      std::vector<std::uint64_t> allowed(static_cast<std::size_t>(arr.shape(0)));
+      for (std::size_t i = 0; i < allowed.size(); ++i) {
+        if (arr.data()[i] < 0) throw std::invalid_argument("labels must be non-negative");
+        allowed[i] = static_cast<std::uint64_t>(arr.data()[i]);
+      }
+      if (allowed.empty()) return ranked({});
+      std::vector<epzero::SearchResult> results;
+      {
+        py::gil_scoped_release release;
+        results = index_.search_filtered(query, k, allowed.data(), allowed.size());
+      }
+      return ranked(results);
+    }
     std::vector<epzero::SearchResult> results;
     {
       py::gil_scoped_release release;
@@ -783,8 +834,14 @@ class TextIndex {
     }
     return ranked(results);
   }
-  void save(const std::filesystem::path& path) const { index_.save(path.string()); }
-  static TextIndex load(const std::filesystem::path& path) { return TextIndex(epzero::TextIndex::load(path.string())); }
+  void save(const std::filesystem::path& path) const {
+    py::gil_scoped_release release;
+    index_.save(path.string());
+  }
+  static TextIndex load(const std::filesystem::path& path) {
+    py::gil_scoped_release release;
+    return TextIndex(epzero::TextIndex::load(path.string()));
+  }
   TextIndex compact() const {
     py::gil_scoped_release release;
     return TextIndex(index_.compacted());
@@ -954,8 +1011,8 @@ PYBIND11_MODULE(_core, m) {
       py::arg("recall"), py::arg("threads"), py::arg("capacity"), py::arg("seed"), py::arg("queries"),
       py::arg("fixed"));
 
-  py::class_<epzero::SearchFilter>(m, "Filter",
-                                 "The labels a search may return, compiled by Index.filter() for reuse across queries.")
+  py::class_<epzero::SearchFilter, std::shared_ptr<epzero::SearchFilter>>(
+      m, "Filter", "The labels a search may return, compiled by Index.filter() for reuse across queries.")
       .def_property_readonly("allowed", &epzero::SearchFilter::allowed, "How many live vectors pass.")
       .def_property_readonly("selectivity", &epzero::SearchFilter::selectivity, "The share of live vectors that pass.")
       .def("__repr__", [](const epzero::SearchFilter& f) {
@@ -1049,12 +1106,13 @@ PYBIND11_MODULE(_core, m) {
            "A new index without deleted vectors; optionally release reserved capacity.")
       .def("save", &Index::save, py::arg("path"))
       .def_static("load", &Index::load, py::arg("path"))
-      .def("level", [](const Index& self, std::uint64_t label) { return self.raw().level_of(label); })
-      .def("neighbors", [](const Index& self, std::uint64_t label, int layer) { return self.raw().neighbors_of(label, layer); },
+      .def("level", [](const Index& self, std::uint64_t label) { const auto lock = self.reading(); return self.raw().level_of(label); })
+      .def("neighbors", [](const Index& self, std::uint64_t label, int layer) { const auto lock = self.reading(); return self.raw().neighbors_of(label, layer); },
            py::arg("label"), py::arg("layer") = 0)
-      .def("__contains__", [](const Index& self, std::uint64_t label) { return self.raw().contains(label); })
-      .def("__len__", [](const Index& self) { return self.raw().live_count(); })
+      .def("__contains__", [](const Index& self, std::uint64_t label) { const auto lock = self.reading(); return self.raw().contains(label); })
+      .def("__len__", [](const Index& self) { const auto lock = self.reading(); return self.raw().live_count(); })
       .def("__repr__", [](const Index& self) {
+        const auto lock = self.reading();
         const auto& index = self.raw();
         const auto& p = index.params();
         const auto& profile = index.profile();
@@ -1068,9 +1126,9 @@ PYBIND11_MODULE(_core, m) {
         return out + ", capacity " + grouped(p.max_elements) + ">";
       })
       .def_property_readonly("dim", [](const Index& self) { return self.raw().params().dim; })
-      .def_property_readonly("max_level", [](const Index& self) { return self.raw().max_level(); })
-      .def_property_readonly("deleted_count", [](const Index& self) { return self.raw().deleted_count(); })
-      .def_property_readonly("memory_bytes", [](const Index& self) { return self.raw().memory_bytes(); })
+      .def_property_readonly("max_level", [](const Index& self) { const auto lock = self.reading(); return self.raw().max_level(); })
+      .def_property_readonly("deleted_count", [](const Index& self) { const auto lock = self.reading(); return self.raw().deleted_count(); })
+      .def_property_readonly("memory_bytes", [](const Index& self) { const auto lock = self.reading(); return self.raw().memory_bytes(); })
       .def_property_readonly("simd", [](const Index& self) { return std::string(epzero::to_string(self.raw().simd_level())); });
 
   py::class_<Guard>(m, "RecallGuard",
@@ -1119,8 +1177,9 @@ PYBIND11_MODULE(_core, m) {
       .def("add", &TextIndex::add, py::arg("labels"), py::arg("texts"),
            "Index `texts` under `labels` (None: 0..n-1), replacing any text a label had.")
       .def("remove", &TextIndex::remove, py::arg("label"), "Forget a label; returns False if it is absent.")
-      .def("search", &TextIndex::search, py::arg("query"), py::arg("k") = 10,
-           "Returns (labels, scores), best first, by BM25 score. Texts sharing no word with the query are omitted.")
+      .def("search", &TextIndex::search, py::arg("query"), py::arg("k") = 10, py::arg("filter") = py::none(),
+           "Returns (labels, scores), best first, by BM25 score. Texts sharing no word with the query are omitted.\n"
+           "With `filter` (a 1-D sequence of allowed labels), only those labels are scored.")
       .def("save", &TextIndex::save, py::arg("path"))
       .def_static("load", &TextIndex::load, py::arg("path"))
       .def("compact", &TextIndex::compact, "A new text index with only live documents, terms and postings.")
@@ -1136,23 +1195,49 @@ PYBIND11_MODULE(_core, m) {
   m.def(
       "hybrid_search",
       [](const Index& index, const TextIndex& text, const FloatArray& vector, const std::string& query, std::size_t k,
-         std::size_t ef, std::size_t candidates, double rrf_k, double vector_weight, double text_weight) {
+         std::size_t ef, std::size_t candidates, double rrf_k, double vector_weight, double text_weight,
+         const py::object& filter) {
         std::size_t n;
         const float* row = rows_of(vector, index.raw().params().dim, n);
         if (n != 1) throw std::invalid_argument("hybrid_search takes one query vector");
+        std::vector<std::uint64_t> allowed;
+        const bool has_filter = !filter.is_none();
+        if (has_filter) {
+          if (py::isinstance<epzero::SearchFilter>(filter)) {
+            throw std::invalid_argument("hybrid_search filter must be a 1-D sequence of allowed labels");
+          }
+          const auto arr = filter.cast<LabelArray>();
+          if (arr.ndim() != 1) throw std::invalid_argument("filter labels must be a 1-D sequence");
+          allowed.resize(static_cast<std::size_t>(arr.shape(0)));
+          for (std::size_t i = 0; i < allowed.size(); ++i) {
+            if (arr.data()[i] < 0) throw std::invalid_argument("labels must be non-negative");
+            allowed[i] = static_cast<std::uint64_t>(arr.data()[i]);
+          }
+          if (allowed.empty()) return ranked({});
+        }
         std::vector<epzero::SearchResult> results;
         {
           py::gil_scoped_release release;
-          results = epzero::hybrid_search(index.raw(), text.raw(), row, query, k,
-                                        {.ef = ef, .candidates = candidates, .rrf_k = rrf_k,
-                                         .vector_weight = vector_weight, .text_weight = text_weight});
+          const auto lock = index.reading();
+          epzero::SearchFilter compiled;
+          epzero::HybridOptions opts{.ef = ef, .candidates = candidates, .rrf_k = rrf_k,
+                                     .vector_weight = vector_weight, .text_weight = text_weight};
+          if (has_filter) {
+            compiled = index.raw().make_filter(allowed.data(), allowed.size());
+            opts.filter = &compiled;
+            opts.allowed_labels = allowed.data();
+            opts.allowed_count = allowed.size();
+          }
+          results = epzero::hybrid_search(index.raw(), text.raw(), row, query, k, opts);
         }
         return ranked(results);
       },
       py::arg("index"), py::arg("text_index"), py::arg("vector"), py::arg("text"), py::arg("k") = 10, py::arg("ef") = 0,
       py::arg("candidates") = 50, py::arg("rrf_k") = 60.0, py::arg("vector_weight") = 1.0, py::arg("text_weight") = 1.0,
+      py::arg("filter") = py::none(),
       "The k best labels for a query given as a vector and as text: a vector search and a keyword search,\n"
-      "each contributing `candidates` results, merged by reciprocal rank fusion. Returns (labels, scores).");
+      "each contributing `candidates` results, merged by reciprocal rank fusion. With `filter` (a 1-D sequence\n"
+      "of allowed labels), both retrievers restrict to those labels natively. Returns (labels, scores).");
   m.def(
       "fuse_rankings",
       [](const std::vector<std::vector<std::int64_t>>& rankings, std::size_t k, double rrf_k,

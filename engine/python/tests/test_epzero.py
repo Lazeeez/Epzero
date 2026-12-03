@@ -316,19 +316,37 @@ def test_growth_waits_for_searches_on_other_threads(data):
     assert not errors and len(index) == len(base)
 
 
-def test_growth_refuses_while_a_guard_is_attached(data):
-    base, _ = data
+def test_growth_works_while_a_guard_is_attached(data):
+    base, queries = data
     index = epzero.Index(dim=24, max_elements=100)
     index.add(base[:100])
-    guard = epzero.RecallGuard(index)
-    with pytest.raises(ValueError, match="RecallGuard"):
-        index.add(base[100:110], labels=np.arange(100, 110))
-    del guard
-    import gc
+    guard = epzero.RecallGuard(index, sample_rate=1.0)
+    guard.search(queries[:20], k=5)
+    index.add(base[100:250], labels=np.arange(100, 250))
+    index.reserve(512)
+    guard.search(queries[:20], k=5)
+    guard.drain()
+    assert len(index) == 250 and index.capacity >= 512
 
-    gc.collect()
-    index.add(base[100:110], labels=np.arange(100, 110))
-    assert len(index) == 110
+
+def test_text_and_hybrid_native_filtering():
+    rng = np.random.default_rng(13)
+    vecs = rng.standard_normal((300, 16)).astype(np.float32)
+    index = epzero.Index(dim=16, metric="l2", max_elements=300)
+    index.add(vecs)
+    text = epzero.TextIndex()
+    texts = ["billing alert" if i >= 295 else "billing billing billing" for i in range(300)]
+    text.add(None, texts)
+    allowed = np.array([295, 297, 299], dtype=np.int64)
+    kw_labels, kw_scores = text.search("billing", k=10, filter=allowed)
+    assert set(kw_labels.tolist()) == {295, 297, 299}
+    assert len(kw_scores) == 3
+    empty_l, empty_s = text.search("billing", k=10, filter=np.array([], dtype=np.int64))
+    assert len(empty_l) == 0 and len(empty_s) == 0
+    hyb_labels, _ = epzero.hybrid_search(index, text, vecs[0], "billing", k=10, filter=allowed)
+    assert set(hyb_labels.tolist()) == {295, 297, 299}
+    empty_hl, _ = epzero.hybrid_search(index, text, vecs[0], "billing", k=10, filter=np.array([], dtype=np.int64))
+    assert len(empty_hl) == 0
 
 
 def test_reprs_and_error_messages(data, tmp_path):

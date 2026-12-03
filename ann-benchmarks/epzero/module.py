@@ -28,14 +28,19 @@ class Epzero(BaseANN):
         X = np.ascontiguousarray(X, dtype=np.float32)
         self.index = epzero.build(X, metric=self.metric, M=self.M, ef_construction=self.ef_construction,
                                   threads=os.cpu_count() or 1)
+        self._search = self.index.search
 
     def set_query_arguments(self, ef):
         self.ef = ef
         self.name = f"epzero(M={self.M}, efC={self.ef_construction}, ef={ef})"
 
     def query(self, v, n):
-        labels, _ = self.index.search(np.ascontiguousarray(v[None, :], dtype=np.float32), k=n, ef=max(self.ef, n))
-        return labels[0][labels[0] >= 0]
+        if not (isinstance(v, np.ndarray) and v.dtype == np.float32 and v.flags.c_contiguous):
+            v = np.ascontiguousarray(v, dtype=np.float32)
+        ef = self.ef if self.ef >= n else n
+        labels, _ = self._search(v, n, ef, None, 1)
+        row = labels[0]
+        return row if len(row) == 0 or row[-1] >= 0 else row[row >= 0]
 
     def batch_query(self, X, n):
         X = np.ascontiguousarray(X, dtype=np.float32)

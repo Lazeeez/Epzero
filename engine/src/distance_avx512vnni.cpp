@@ -13,7 +13,15 @@ namespace epzero::kernels {
 std::int32_t sq8_int_dot_avx512vnni(const std::int8_t* w, const std::uint8_t* codes, std::size_t dim) noexcept {
   __m512i acc0 = _mm512_setzero_si512();
   __m512i acc1 = _mm512_setzero_si512();
+  __m512i acc2 = _mm512_setzero_si512();
+  __m512i acc3 = _mm512_setzero_si512();
   std::size_t i = 0;
+  for (; i + 256 <= dim; i += 256) {
+    acc0 = _mm512_dpbusd_epi32(acc0, _mm512_loadu_si512(codes + i), _mm512_loadu_si512(w + i));
+    acc1 = _mm512_dpbusd_epi32(acc1, _mm512_loadu_si512(codes + i + 64), _mm512_loadu_si512(w + i + 64));
+    acc2 = _mm512_dpbusd_epi32(acc2, _mm512_loadu_si512(codes + i + 128), _mm512_loadu_si512(w + i + 128));
+    acc3 = _mm512_dpbusd_epi32(acc3, _mm512_loadu_si512(codes + i + 192), _mm512_loadu_si512(w + i + 192));
+  }
   for (; i + 128 <= dim; i += 128) {
     acc0 = _mm512_dpbusd_epi32(acc0, _mm512_loadu_si512(codes + i), _mm512_loadu_si512(w + i));
     acc1 = _mm512_dpbusd_epi32(acc1, _mm512_loadu_si512(codes + i + 64), _mm512_loadu_si512(w + i + 64));
@@ -26,7 +34,7 @@ std::int32_t sq8_int_dot_avx512vnni(const std::int8_t* w, const std::uint8_t* co
     const __mmask64 m = (dim - i) >= 64 ? ~__mmask64{0} : ((__mmask64{1} << (dim - i)) - 1);
     acc1 = _mm512_dpbusd_epi32(acc1, _mm512_maskz_loadu_epi8(m, codes + i), _mm512_maskz_loadu_epi8(m, w + i));
   }
-  return _mm512_reduce_add_epi32(_mm512_add_epi32(acc0, acc1));
+  return _mm512_reduce_add_epi32(_mm512_add_epi32(_mm512_add_epi32(acc0, acc1), _mm512_add_epi32(acc2, acc3)));
 }
 
 // 4-bit codes (src/sq4.h), 128 per iteration: one 64-byte load is two 64-code blocks, whose low nibbles

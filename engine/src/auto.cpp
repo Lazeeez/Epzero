@@ -519,8 +519,12 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
 
   if (plan.tune) {
     const std::size_t queries = std::max(kMinTuneQueries, kTuneQueries * kTuneEf / std::max(kTuneEf, profile.ef));
-    const std::vector<float> rows = gather(data, dim, sample_rows(n, queries, options.seed + 2));
-    const auto [depth, lines] = index->tune_prefetch(rows.data(), rows.size() / dim, profile.k, profile.ef);
+    const std::vector<float> rows =
+        own_queries ? std::vector<float>{} : gather(data, dim, sample_rows(n, queries, options.seed + 2));
+    const float* tune_queries = own_queries ? options.queries : rows.data();
+    const std::size_t tune_count = own_queries ? std::min(options.query_count, queries) : rows.size() / dim;
+    const auto [depth, lines] =
+        index->tune_prefetch(tune_queries, tune_count, profile.k, profile.ef, profile.rerank, profile.rerank_z);
     profile.prefetch_depth = depth;
     profile.prefetch_lines = lines;
   } else {

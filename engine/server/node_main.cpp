@@ -89,14 +89,20 @@ class Shard {
 
   std::mutex mu;                      // writes, role changes and forwarding, in log order
   std::condition_variable caught_up;  // signalled when a catch-up finishes
-  bool catching_up = false;
-  bool confirmed = false;             // the router has (re)assigned us since start
-  bool in_sync = false;               // primary: forwarding to replica; replica: caught up
+  std::atomic<bool> catching_up{false};
+  std::atomic<bool> confirmed{false}; // the router has (re)assigned us since start
+  std::atomic<bool> in_sync{false};   // primary: forwarding to replica; replica: caught up
   std::unique_ptr<pb::Node::Stub> peer_stub;
 
-  const Assignment& assignment() const { return assignment_; }
+  Assignment assignment() const {
+    std::lock_guard lock(assignment_mu_);
+    return assignment_;
+  }
   void set_assignment(const Assignment& a) {
-    assignment_ = a;
+    {
+      std::lock_guard lock(assignment_mu_);
+      assignment_ = a;
+    }
     const fs::path temp = dir_ / "ASSIGNMENT.tmp";
     {
       std::ofstream out(temp, std::ios::trunc);
@@ -109,6 +115,7 @@ class Shard {
   std::uint32_t id_;
   fs::path dir_;
   std::unique_ptr<epzero::Database> db_;
+  mutable std::mutex assignment_mu_;
   Assignment assignment_;
 };
 
@@ -187,7 +194,7 @@ class NodeService final : public pb::Node::Service {
     std::unique_lock lock(s->mu);
     // A forward can race with our own catch-up; wait for it rather than report a gap.
     s->caught_up.wait_for(lock, std::chrono::seconds(20), [&] { return !s->catching_up; });
-    const Assignment& a = s->assignment();
+    const Assignment a = s->assignment();
     if (a.role != pb::ROLE_REPLICA || req->epoch() != a.epoch) {
       return {StatusCode::FAILED_PRECONDITION, "not a replica in this epoch"};
     }
@@ -209,7 +216,7 @@ class NodeService final : public pb::Node::Service {
     Shard* s = shard(req->shard(), false);
     if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
     std::unique_lock lock(s->mu);
-    const Assignment& a = s->assignment();
+    const Assignment a = s->assignment();
     if (a.role != pb::ROLE_PRIMARY || req->epoch() != a.epoch || req->replica_address() != a.peer) {
       return {StatusCode::FAILED_PRECONDITION, "not this replica's primary in this epoch"};
     }
@@ -255,16 +262,15 @@ class NodeService final : public pb::Node::Service {
     reply->set_simd(std::string(epzero::to_string(epzero::active_simd_level())));
     std::shared_lock lock(shards_mu_);
     for (const auto& [id, s] : shards_) {
-      std::unique_lock shard_lock(s->mu, std::try_to_lock);  // never block health checks on a write
       auto* out = reply->add_shards();
       out->set_shard(id);
       const Assignment a = s->assignment();
-      out->set_role(s->confirmed ? a.role : pb::ROLE_UNSPECIFIED);
+      out->set_role(s->confirmed.load(std::memory_order_acquire) ? a.role : pb::ROLE_UNSPECIFIED);
       out->set_epoch(a.epoch);
       out->set_peer(a.peer);
       out->set_lsn(s->db().last_lsn());
       out->set_vectors(s->db().size());
-      out->set_in_sync(s->in_sync && !s->catching_up);
+      out->set_in_sync(s->in_sync.load(std::memory_order_acquire) && !s->catching_up.load(std::memory_order_acquire));
     }
     return grpc::Status::OK;
   }
@@ -286,7 +292,10 @@ class NodeService final : public pb::Node::Service {
   }
 
   std::unique_ptr<pb::Node::Stub> stub(const std::string& address) {
-    return pb::Node::NewStub(grpc::CreateChannel(address, grpc::InsecureChannelCredentials()));
+    grpc::ChannelArguments args;
+    args.SetMaxReceiveMessageSize(256 << 20);  // match server limit so >4 MiB snapshot Fetch succeeds
+    args.SetMaxSendMessageSize(256 << 20);
+    return pb::Node::NewStub(grpc::CreateCustomChannel(address, grpc::InsecureChannelCredentials(), args));
   }
 
   Shard* shard(std::uint32_t id, bool create) {
@@ -302,7 +311,7 @@ class NodeService final : public pb::Node::Service {
   }
 
   grpc::Status check_primary(Shard& s, std::uint64_t epoch) {
-    const Assignment& a = s.assignment();
+    const Assignment a = s.assignment();
     if (!s.confirmed || a.role != pb::ROLE_PRIMARY) return {StatusCode::FAILED_PRECONDITION, "not the primary"};
     if (epoch != a.epoch) return {StatusCode::FAILED_PRECONDITION, "stale epoch"};
     return grpc::Status::OK;
@@ -412,6 +421,10 @@ Config parse(int argc, char** argv) {
   return c;
 }
 
+std::atomic<bool> g_stop{false};
+
+void handle_signal(int) { g_stop.store(true, std::memory_order_release); }
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -425,9 +438,17 @@ int main(int argc, char** argv) try {
   builder.RegisterService(&service);
   auto server = builder.BuildAndStart();
   if (!server) throw std::runtime_error("cannot listen on " + config.listen);
+  std::signal(SIGINT, handle_signal);
+  std::signal(SIGTERM, handle_signal);
+  std::thread shutdown_watcher([&] {
+    while (!g_stop.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    server->Shutdown(std::chrono::system_clock::now() + std::chrono::seconds(5));
+  });
   std::cerr << config.name << " listening on " << config.listen << " (simd " << epzero::to_string(epzero::active_simd_level())
             << ")\n";
   server->Wait();
+  g_stop.store(true, std::memory_order_release);
+  if (shutdown_watcher.joinable()) shutdown_watcher.join();
   return 0;
 } catch (const std::exception& e) {
   std::cerr << "epzero-node: " << e.what() << '\n';

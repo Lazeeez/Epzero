@@ -59,7 +59,6 @@ class EpzeroVectorStore(BasePydanticVectorStore):
     _dim: int = PrivateAttr(default=0)
     _capacity: int = PrivateAttr(default=1024)
     _next: int = PrivateAttr(default=0)
-    _vectors: np.ndarray = PrivateAttr(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
     _nodes: dict[int, dict[str, Any]] = PrivateAttr(default_factory=dict)  # label -> node_to_metadata_dict
     _labels: dict[str, int] = PrivateAttr(default_factory=dict)  # node id -> label
 
@@ -84,7 +83,6 @@ class EpzeroVectorStore(BasePydanticVectorStore):
         vectors = np.asarray([node.get_embedding() for node in nodes], dtype=np.float32)
         if self._index is None:
             self._dim = vectors.shape[1]
-            self._vectors = np.zeros((self._capacity, self._dim), dtype=np.float32)
             self._index = self._new_index(self._capacity)
         elif vectors.shape[1] != self._dim:
             raise ValueError(f"expected {self._dim}-dimensional embeddings, got {vectors.shape[1]}")
@@ -92,7 +90,6 @@ class EpzeroVectorStore(BasePydanticVectorStore):
         first = self._next
         self._grow(first + len(nodes))
         labels = np.arange(first, first + len(nodes), dtype=np.int64)
-        self._vectors[first:first + len(nodes)] = vectors
         for label, node in zip(labels.tolist(), nodes):
             self._nodes[label] = node_to_metadata_dict(node, remove_text=False, flat_metadata=False)
             self._labels[node.node_id] = label
@@ -172,7 +169,8 @@ class EpzeroVectorStore(BasePydanticVectorStore):
 
     def _node(self, label: int) -> BaseNode:
         node = metadata_dict_to_node(self._nodes[label])
-        node.embedding = self._vectors[label].tolist()
+        if self._index is not None:
+            node.embedding = self._index.get_vector(label).tolist()
         return node
 
     def _select(self, filters: MetadataFilters) -> np.ndarray:
@@ -207,19 +205,18 @@ class EpzeroVectorStore(BasePydanticVectorStore):
             return
         while self._capacity < needed:
             self._capacity *= 2
-        vectors = np.zeros((self._capacity, self._dim), dtype=np.float32)
-        vectors[: self._next] = self._vectors[: self._next]
-        self._vectors = vectors
         self._index.reserve(self._capacity)  # copies the nodes and keeps the graph
 
     def persist(self, persist_path: str, fs: Any = None) -> None:
         """Saves the store in the folder `persist_path`."""
         os.makedirs(persist_path, exist_ok=True)
-        np.save(os.path.join(persist_path, "vectors.npy"), self._vectors[: self._next])
+        if self._index is not None:
+            self._index.save(os.path.join(persist_path, "index.epzero"))
         self._meta.save(os.path.join(persist_path, "metadata.epzero"))
         with open(os.path.join(persist_path, "store.json"), "w", encoding="utf-8") as f:
             json.dump({"metric": self.metric, "M": self.M, "ef_construction": self.ef_construction, "ef": self.ef,
-                       "dim": self._dim, "next": self._next, "nodes": {str(k): v for k, v in self._nodes.items()}}, f)
+                       "dim": self._dim, "capacity": self._capacity, "next": self._next,
+                       "nodes": {str(k): v for k, v in self._nodes.items()}}, f)
 
     @classmethod
     def from_persist_path(cls, persist_path: str, fs: Any = None) -> EpzeroVectorStore:
@@ -231,13 +228,16 @@ class EpzeroVectorStore(BasePydanticVectorStore):
         store._next = state["next"]
         if state["dim"]:
             store._dim = state["dim"]
-            vectors = np.load(os.path.join(persist_path, "vectors.npy"))
-            store._capacity = max(1024, 1 << max(0, store._next - 1).bit_length())
-            store._vectors = np.zeros((store._capacity, store._dim), dtype=np.float32)
-            store._vectors[: len(vectors)] = vectors
-            store._index = store._new_index(store._capacity)
-            live = np.array(sorted(store._nodes), dtype=np.int64)
-            if len(live):
-                store._index.add(store._vectors[live], live)
+            index_path = os.path.join(persist_path, "index.epzero")
+            if os.path.exists(index_path):
+                store._index = Index.load(index_path)
+                store._capacity = store._index.capacity
+            else:
+                vectors = np.load(os.path.join(persist_path, "vectors.npy"))
+                store._capacity = max(1024, 1 << max(0, store._next - 1).bit_length())
+                store._index = store._new_index(store._capacity)
+                live = np.array(sorted(store._nodes), dtype=np.int64)
+                if len(live):
+                    store._index.add(vectors[live], live)
             store._labels = {store._meta.get(label)["__node_id"]: label for label in store._nodes}
         return store

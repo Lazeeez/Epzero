@@ -59,7 +59,6 @@ class EpzeroDocumentStore:
         self._index: Index | None = None
         self._dim = 0
         self._capacity = 1024
-        self._vectors = np.zeros((0, 0), dtype=np.float32)
 
     # ---- DocumentStore protocol ----
 
@@ -162,12 +161,10 @@ class EpzeroDocumentStore:
         vector = np.asarray(document.embedding, dtype=np.float32)
         if self._index is None:
             self._dim = len(vector)
-            self._vectors = np.zeros((self._capacity, self._dim), dtype=np.float32)
             self._index = self._new_index(self._capacity)
         elif len(vector) != self._dim:
             raise ValueError(f"expected {self._dim}-dimensional embeddings, got {len(vector)}")
         self._grow(label + 1)
-        self._vectors[label] = vector
         self._index.add(vector[None, :], np.array([label], dtype=np.int64))
 
     def _remove(self, document_id: str) -> None:
@@ -188,9 +185,6 @@ class EpzeroDocumentStore:
             return
         while self._capacity < needed:
             self._capacity *= 2
-        vectors = np.zeros((self._capacity, self._dim), dtype=np.float32)
-        vectors[: len(self._vectors)] = self._vectors
-        self._vectors = vectors
         self._index.reserve(self._capacity)  # copies the nodes and keeps the graph
 
     def _select(self, filters: dict[str, Any]) -> list[int]:

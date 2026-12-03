@@ -8,8 +8,8 @@
     store.hybrid_search("error E-1042 on checkout", k=4)   # keywords + vectors
     retriever = store.as_retriever(search_kwargs={"k": 8})
 
-Documents, their metadata and their vectors live in memory beside the index; save_local() and
-load_local() persist all of it to a folder. Metadata filters (a dict of required values, a list
+Documents and their metadata live in memory beside the index (vectors stay in the engine);
+save_local() and load_local() persist all of it to a folder. Metadata filters (a dict of required
 meaning "any of", or a callable) are compiled into an Epzero filter, so the engine picks its filtered
 search strategy instead of over-fetching and discarding. Every text is also indexed for keyword
 search (BM25), which hybrid_search() merges with the vector search.
@@ -46,7 +46,7 @@ class EpzeroVectorStore(VectorStore):
         metric: "cosine" (default), "ip" (inner product) or "l2".
         M, ef_construction: graph parameters (links per node, build beam width).
         ef: search beam width; higher is more accurate and slower.
-        capacity: initial number of vectors the index can hold; it grows (by rebuilding) as needed.
+        capacity: initial number of vectors the index can hold; it grows in place as needed.
     """
 
     def __init__(
@@ -69,7 +69,6 @@ class EpzeroVectorStore(VectorStore):
         self._capacity = max(16, capacity)
         self._index: Index | None = None
         self._dim = 0
-        self._vectors = np.zeros((0, 0), dtype=np.float32)  # row = label
         self._ids: list[str | None] = []  # label -> id (None once deleted)
         self._labels: dict[str, int] = {}  # id -> label
         self._texts: list[str] = []
@@ -116,15 +115,13 @@ class EpzeroVectorStore(VectorStore):
             raise ValueError("metadatas and ids must match texts in length")
         if self._index is None:
             self._dim = vectors.shape[1]
-            self._vectors = np.zeros((0, self._dim), dtype=np.float32)
             self._index = self._new_index(self._capacity)
         elif vectors.shape[1] != self._dim:
             raise ValueError(f"expected {self._dim}-dimensional vectors, got {vectors.shape[1]}")
         self.delete([i for i in ids if i in self._labels])
         first = len(self._ids)
         self._ensure_capacity(first + len(texts))
-        labels = np.arange(first, first + len(texts), dtype=np.uint64)
-        self._append_vectors(vectors, first)
+        labels = np.arange(first, first + len(texts), dtype=np.int64)
         self._ids.extend(ids)
         self._labels.update({id_: int(label) for id_, label in zip(ids, labels)})
         self._texts.extend(texts)
@@ -132,7 +129,7 @@ class EpzeroVectorStore(VectorStore):
         for label, metadata in zip(labels, metadatas):
             self._index_metadata(int(label), metadata)
         self._index.add(vectors, labels)
-        self._keywords.add(labels.astype(np.int64), list(texts))
+        self._keywords.add(labels, list(texts))
         return list(ids)
 
     def delete(self, ids: list[str] | None = None, **kwargs: Any) -> bool | None:
@@ -197,7 +194,8 @@ class EpzeroVectorStore(VectorStore):
         if not hits:
             return []
         labels = [label for label, _ in hits]
-        chosen = maximal_marginal_relevance(query, self._vectors[labels], lambda_mult=lambda_mult, k=k)
+        embeddings = np.vstack([self._index.get_vector(label) for label in labels])
+        chosen = maximal_marginal_relevance(query, embeddings, lambda_mult=lambda_mult, k=k)
         return [self._document(labels[i]) for i in chosen]
 
     def hybrid_search(
@@ -218,13 +216,18 @@ class EpzeroVectorStore(VectorStore):
         RunnableLambda(lambda q: store.hybrid_search(q, k=8))."""
         if not self._labels or k <= 0:
             return []
-        vector_hits = self._search(
-            np.asarray(self._embedding.embed_query(query), dtype=np.float32), fetch_k, filter, kwargs.get("ef", self.ef)
+        allowed = None if filter is None else self._allowed(filter)
+        if allowed is not None and not allowed:
+            return []
+        vector_hits = self._search_with_allowed(
+            np.asarray(self._embedding.embed_query(query), dtype=np.float32), fetch_k, allowed, kwargs.get("ef", self.ef)
         )
-        allowed = None if filter is None else set(self._allowed(filter))
-        # With a filter, look further down the keyword ranking so enough allowed matches remain.
-        keyword_labels, _ = self._keywords.search(query, k=fetch_k if allowed is None else 4 * fetch_k)
-        keyword_hits = [int(label) for label in keyword_labels if allowed is None or int(label) in allowed][:fetch_k]
+        keyword_labels, _ = (
+            self._keywords.search(query, k=fetch_k)
+            if allowed is None
+            else self._keywords.search(query, k=fetch_k, filter=np.asarray(allowed, dtype=np.int64))
+        )
+        keyword_hits = [int(label) for label in keyword_labels]
         labels, _ = fuse_rankings(
             [[label for label, _ in vector_hits], keyword_hits], k=k, rrf_k=rrf_k, weights=[vector_weight, text_weight]
         )
@@ -255,11 +258,12 @@ class EpzeroVectorStore(VectorStore):
     # ---- Persistence ----
 
     def save_local(self, folder: str) -> None:
-        """Writes the index, the vectors and the documents to `folder`."""
+        """Writes the index, keyword/metadata indexes and documents to `folder`."""
         os.makedirs(folder, exist_ok=True)
         if self._index is not None:
             self._index.save(os.path.join(folder, "index.epzero"))
-        np.save(os.path.join(folder, "vectors.npy"), self._vectors)
+        self._keywords.save(os.path.join(folder, "keywords.epzero"))
+        self._meta.save(os.path.join(folder, "metadata.epzero"))
         state = {
             "format": 1,
             "metric": self.metric,
@@ -271,6 +275,7 @@ class EpzeroVectorStore(VectorStore):
             "ids": self._ids,
             "texts": self._texts,
             "metadatas": self._metadatas,
+            "meta_kinds": {k: sorted(v) for k, v in self._meta_kinds.items()},
         }
         with open(os.path.join(folder, "store.json"), "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False)
@@ -289,39 +294,29 @@ class EpzeroVectorStore(VectorStore):
         store._labels = {id_: label for label, id_ in enumerate(store._ids) if id_ is not None}
         store._texts = state["texts"]
         store._metadatas = state["metadatas"]
-        for label in store._labels.values():
-            store._index_metadata(label, store._metadatas[label])
-        store._vectors = np.load(os.path.join(folder, "vectors.npy"))
+        meta_path = os.path.join(folder, "metadata.epzero")
+        if os.path.exists(meta_path) and "meta_kinds" in state:
+            store._meta = Metadata.load(meta_path)
+            store._meta_kinds = {k: set(v) for k, v in state["meta_kinds"].items()}
+        else:
+            for label in store._labels.values():
+                store._index_metadata(label, store._metadatas[label])
         index_path = os.path.join(folder, "index.epzero")
         if os.path.exists(index_path):
             store._index = Index.load(index_path)
-        live = sorted(store._labels.values())
-        if live:
-            store._keywords.add(np.array(live, dtype=np.int64), [store._texts[label] for label in live])
+        keywords_path = os.path.join(folder, "keywords.epzero")
+        if os.path.exists(keywords_path):
+            store._keywords = TextIndex.load(keywords_path)
+        else:
+            live = sorted(store._labels.values())
+            if live:
+                store._keywords.add(np.array(live, dtype=np.int64), [store._texts[label] for label in live])
         return store
 
     # ---- Internals ----
 
     def __len__(self) -> int:
         return len(self._labels)
-
-    # The vectors, row = label, in a buffer that doubles as it fills: appending batch by batch with
-    # np.concatenate copied every stored vector on each add, quadratic in the size of the store.
-    @property
-    def _vectors(self) -> np.ndarray:
-        return self._store[: len(self._ids)]
-
-    @_vectors.setter
-    def _vectors(self, value: np.ndarray) -> None:
-        self._store = np.ascontiguousarray(value, dtype=np.float32)
-
-    def _append_vectors(self, vectors: np.ndarray, first: int) -> None:
-        needed = first + len(vectors)
-        if needed > len(self._store):
-            grown = np.zeros((max(needed, 2 * len(self._store), 16), self._dim), dtype=np.float32)
-            grown[:first] = self._store[:first]
-            self._store = grown
-        self._store[first:needed] = vectors
 
     def _new_index(self, capacity: int) -> Index:
         return Index(dim=self._dim, metric=self.metric, max_elements=capacity, M=self.M, ef_construction=self.ef_construction)
@@ -390,13 +385,18 @@ class EpzeroVectorStore(VectorStore):
         return [label for label in self._labels.values() if test(self._metadatas[label])]
 
     def _search(self, query: np.ndarray, k: int, filter: MetadataFilter | None, ef: int) -> list[tuple[int, float]]:
+        allowed = None if filter is None else self._allowed(filter)
+        return self._search_with_allowed(query, k, allowed, ef)
+
+    def _search_with_allowed(
+        self, query: np.ndarray, k: int, allowed: list[int] | None, ef: int
+    ) -> list[tuple[int, float]]:
         if self._index is None or not self._labels or k <= 0:
             return []
         if query.shape != (self._dim,):
             raise ValueError(f"expected a {self._dim}-dimensional query")
         kwargs: dict[str, Any] = {}
-        if filter is not None:
-            allowed = self._allowed(filter)
+        if allowed is not None:
             if not allowed:
                 return []
             kwargs["filter"] = allowed

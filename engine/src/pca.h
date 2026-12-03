@@ -107,7 +107,8 @@ std::vector<double> covariance(RowFn row, std::size_t n, std::size_t dim, std::s
     for (std::size_t d = 0; d < dim; ++d) mean[d] += v[d];
   }
   for (double& m : mean) m /= static_cast<double>(sample);
-  std::vector<float> centred_mean(mean.begin(), mean.end());
+  std::vector<float> centred_mean(dim);
+  for (std::size_t d = 0; d < dim; ++d) centred_mean[d] = static_cast<float>(mean[d]);
   parallel_for(0, sample, threads, [&](std::size_t i) {
     float* v = x.data() + i * dim;
     for (std::size_t d = 0; d < dim; ++d) v[d] -= centred_mean[d];
@@ -171,7 +172,9 @@ template <typename RowFn>
 std::vector<float> top_directions(RowFn row, std::size_t n, std::size_t dim, std::size_t k, std::uint64_t seed,
                                   std::size_t threads = 0) {
   const auto q = subspace(covariance(row, n, dim, kMaxSample, threads), dim, k, seed, threads);
-  return std::vector<float>(q.begin(), q.end());
+  std::vector<float> out(q.size());
+  for (std::size_t i = 0; i < q.size(); ++i) out[i] = static_cast<float>(q[i]);
+  return out;
 }
 
 // How much of the variance the top directions hold: `held[i]` is the share held by the top i + 1 of

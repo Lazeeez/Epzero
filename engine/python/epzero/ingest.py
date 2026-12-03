@@ -85,7 +85,12 @@ def encode_jsonl(source, output, encode, *, batch_size=32):
             target.flush()
             os.fsync(target.fileno())
         # An atomic no-overwrite publication: a racing writer cannot be silently replaced.
-        os.link(temporary, output)
+        # On Windows os.rename() already refuses to overwrite an existing destination and avoids
+        # hard-link restrictions (CreateHardLinkW can fail with WinError 5 in restricted environments).
+        if os.name == "nt":
+            os.rename(temporary, output)
+        else:
+            os.link(temporary, output)
     finally:
         Path(temporary).unlink(missing_ok=True)
     return {"documents": count, "dimensions": dimension, "output": str(output)}

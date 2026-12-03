@@ -80,6 +80,10 @@ def test_hybrid_search_finds_keywords_the_embedding_misses(store):
 def test_save_and_load(store, tmp_path):
     store.delete([store.similarity_search(TEXTS[1], k=1)[0].id])
     store.save_local(str(tmp_path))
+    assert (tmp_path / "index.epzero").exists()
+    assert (tmp_path / "keywords.epzero").exists()
+    assert (tmp_path / "metadata.epzero").exists()
+    assert not (tmp_path / "vectors.npy").exists()
     loaded = EpzeroVectorStore.load_local(str(tmp_path), DeterministicFakeEmbedding(size=32))
     assert len(loaded) == len(store)
     for i in (0, 2, 33):

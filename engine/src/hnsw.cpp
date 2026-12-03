@@ -12,6 +12,7 @@
 #include <queue>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 
 #if defined(__linux__) && !defined(__EMSCRIPTEN__)
 #include <sys/mman.h>
@@ -129,36 +130,49 @@ void* allocate_block(std::size_t bytes) {
 class Beam {
  public:
   static constexpr std::size_t kRejected = std::numeric_limits<std::size_t>::max();
+  static constexpr std::uint32_t kExpandedBit = 0x80000000u;
+  static constexpr std::uint32_t kIdMask = 0x7fffffffu;
+  static constexpr std::size_t kInlineCap = 256;
+
+  // 8 bytes per item (expanded packed in bit 31 of id): 8 items per cache line and 33% smaller memmove.
   struct Item {
     float distance;
-    std::uint32_t id;
-    bool expanded;
+    std::uint32_t tagged_id;
+    std::uint32_t id() const noexcept { return tagged_id & kIdMask; }
+    bool expanded() const noexcept { return (tagged_id & kExpandedBit) != 0; }
+    void mark_expanded() noexcept { tagged_id |= kExpandedBit; }
   };
 
-  explicit Beam(std::size_t capacity) : items_(std::max<std::size_t>(capacity, 1) + 1), capacity_(std::max<std::size_t>(capacity, 1)) {}
+  explicit Beam(std::size_t capacity) : capacity_(std::max<std::size_t>(capacity, 1)) {
+    if (capacity_ + 1 <= kInlineCap) {
+      data_ = inline_items_;
+    } else {
+      heap_items_.resize(capacity_ + 1);
+      data_ = heap_items_.data();
+    }
+  }
 
   bool full() const noexcept { return size_ == capacity_; }
   std::size_t size() const noexcept { return size_; }
-  const Item& operator[](std::size_t i) const noexcept { return items_[i]; }
+  const Item& operator[](std::size_t i) const noexcept { return data_[i]; }
   // Distances at least this far can't enter (infinite while there is room).
-  float bound() const noexcept { return full() ? items_[size_ - 1].distance : std::numeric_limits<float>::infinity(); }
+  float bound() const noexcept { return full() ? data_[size_ - 1].distance : std::numeric_limits<float>::infinity(); }
 
   // Inserts `id` unless the beam is full and `distance` is no better than its worst; returns the
   // position it took, or kRejected. Equal distances keep the earlier-found node first.
   std::size_t insert(float distance, std::uint32_t id) noexcept {
-    if (full() && distance >= items_[size_ - 1].distance) return kRejected;
+    if (full() && distance >= data_[size_ - 1].distance) return kRejected;
+    // Branchless upper_bound: compiles to cmov, avoiding unpredictable branch mispredictions on every beam insert.
     std::size_t lo = 0;
-    for (std::size_t n = size_; n > 0;) {
-      const std::size_t half = n / 2;
-      if (items_[lo + half].distance <= distance) {
-        lo += half + 1;
-        n -= half + 1;
-      } else {
-        n = half;
-      }
+    std::size_t len = size_;
+    while (len > 1) {
+      const std::size_t half = len >> 1;
+      lo += (data_[lo + half].distance <= distance) ? half : 0;
+      len -= half;
     }
-    std::memmove(&items_[lo + 1], &items_[lo], (size_ - lo) * sizeof(Item));  // the last falls off when full
-    items_[lo] = {distance, id, false};
+    if (len == 1 && data_[lo].distance <= distance) ++lo;
+    std::memmove(&data_[lo + 1], &data_[lo], (size_ - lo) * sizeof(Item));  // the last falls off when full
+    data_[lo] = {distance, id};
     if (size_ < capacity_) ++size_;
     if (lo < cursor_) cursor_ = lo;
     return lo;
@@ -167,17 +181,98 @@ class Beam {
   bool has_next() const noexcept { return cursor_ < size_; }
   // The closest node not yet expanded, now marked expanded.
   std::uint32_t next() noexcept {
-    Item& item = items_[cursor_];
-    item.expanded = true;
-    while (cursor_ < size_ && items_[cursor_].expanded) ++cursor_;
-    return item.id;
+    Item& item = data_[cursor_];
+    const std::uint32_t id = item.id();
+    item.mark_expanded();
+    while (cursor_ < size_ && data_[cursor_].expanded()) ++cursor_;
+    return id;
   }
-  float next_distance() const noexcept { return items_[cursor_].distance; }
+  float next_distance() const noexcept { return data_[cursor_].distance; }
 
  private:
-  std::vector<Item> items_;  // one spare slot: an insert into a full beam shifts the last into it
+  Item inline_items_[kInlineCap];
+  std::vector<Item> heap_items_;
+  Item* data_ = nullptr;
   std::size_t capacity_;
   std::size_t size_ = 0;
+  std::size_t cursor_ = 0;
+};
+
+// Beam for indexes with tombstones: keeps deleted nodes in the sorted array so they still route
+// searches, while bounding the beam by `capacity` live nodes. Eliminates the dual-heap fallback
+// that otherwise slowed every search as soon as a single vector was deleted.
+class TombstoneBeam {
+ public:
+  static constexpr std::size_t kRejected = std::numeric_limits<std::size_t>::max();
+  struct Item {
+    float distance;
+    std::uint32_t id;
+    bool expanded;
+    bool deleted;
+  };
+
+  explicit TombstoneBeam(std::size_t capacity) : capacity_(std::max<std::size_t>(capacity, 1)) {
+    items_.reserve(capacity_ + 32);
+  }
+
+  bool live_full() const noexcept { return live_ >= capacity_; }
+  std::size_t live_size() const noexcept { return live_; }
+  const std::vector<Item>& items() const noexcept { return items_; }
+  float bound() const noexcept {
+    return live_ >= capacity_ ? items_.back().distance : std::numeric_limits<float>::infinity();
+  }
+
+  // Returns kRejected if outside the beam; otherwise, for live nodes when check_k > 0, returns
+  // whether the node landed in the best `check_k` live positions (< check_k if yes).
+  std::size_t insert(float distance, std::uint32_t id, bool deleted, std::size_t check_k = 0) {
+    if (live_ >= capacity_ && distance >= items_.back().distance) return kRejected;
+    std::size_t lo = 0;
+    for (std::size_t n = items_.size(); n > 0;) {
+      const std::size_t half = n / 2;
+      if (items_[lo + half].distance <= distance) {
+        lo += half + 1;
+        n -= half + 1;
+      } else {
+        n = half;
+      }
+    }
+    items_.insert(items_.begin() + static_cast<std::ptrdiff_t>(lo), {distance, id, false, deleted});
+    if (lo < cursor_) cursor_ = lo;
+    if (!deleted) {
+      ++live_;
+      while (live_ > capacity_) {
+        if (!items_.back().deleted) --live_;
+        items_.pop_back();
+      }
+      if (live_ == capacity_) {
+        while (!items_.empty() && items_.back().deleted) items_.pop_back();
+      }
+      if (cursor_ > items_.size()) cursor_ = items_.size();
+      while (cursor_ < items_.size() && items_[cursor_].expanded) ++cursor_;
+      if (check_k > 0) {
+        std::size_t live_before = 0;
+        for (std::size_t i = 0; i < lo; ++i) {
+          if (!items_[i].deleted && ++live_before >= check_k) return check_k;
+        }
+        return live_before;
+      }
+    }
+    return check_k;
+  }
+
+  bool has_next() const noexcept { return cursor_ < items_.size(); }
+  std::pair<std::uint32_t, bool> next() noexcept {
+    Item& item = items_[cursor_];
+    item.expanded = true;
+    const std::pair<std::uint32_t, bool> out{item.id, item.deleted};
+    while (cursor_ < items_.size() && items_[cursor_].expanded) ++cursor_;
+    return out;
+  }
+
+ private:
+  std::vector<Item> items_;
+  std::size_t capacity_;
+  std::size_t live_ = 0;
   std::size_t cursor_ = 0;
 };
 
@@ -344,66 +439,87 @@ class HnswIndex::Scorer {
     }
     if (index.params_.nav_dim != 0) {
       dim = index.params_.nav_dim;
-      projected_.resize(dim);
-      index.project_query(query, projected_.data());
-      query = projected_.data();
+      float* proj_ptr = proj_buf_;
+      if (dim > kInlineProj) {
+        projected_.resize(dim);
+        proj_ptr = projected_.data();
+      }
+      index.project_query(query, proj_ptr);
+      query = proj_ptr;
     }
-    weights_.resize(dim);
+    w_dim_ = dim;
+    four_bit_ = index.four_bit();
+    const bool use_int = index.sq8_int_dot_ != nullptr || four_bit_;
+    float w_stack[kInlineDim];
+    float* w_ptr = nullptr;
+    if (!use_int) {
+      weights_.resize(dim);
+      w_ptr = weights_.data();
+    } else if (dim <= kInlineDim) {
+      w_ptr = w_stack;
+    } else {
+      weights_.resize(dim);
+      w_ptr = weights_.data();
+    }
     float c = 0.0f;
     float qq = 0.0f;
     for (std::size_t i = 0; i < dim; ++i) {
-      weights_[i] = query[i] * index.sq8_scale_[i];
+      w_ptr[i] = query[i] * index.sq8_scale_[i];
       c += query[i] * index.sq8_min_[i];
       qq += query[i] * query[i];
     }
     base_ = l2_ ? qq - 2.0f * c : 1.0f - c;
-    four_bit_ = index.four_bit();
-    if (index.sq8_int_dot_ == nullptr && !four_bit_) return;  // 4-bit codes have only integer kernels
-    // Integer kernel: the weights rounded to int8 on one scale per query, against distances the
-    // beam only needs to rank (the final candidates are re-scored exactly). The scale follows the
-    // largest weight, so a few outlier dimensions would leave every other weight with one or two
-    // levels: OpenAI embeddings have such dimensions, and a query's largest weight there is ~300x
-    // its median (measured: 15% error, recall capped at 0.93). The largest weights (up to 8, one
-    // dimension in twelve on small vectors) are therefore kept exact, in float, and only the rest
-    // are rounded: error 0.3% on those embeddings. They cost a few float operations per node, so
-    // they are split off only when they dominate: when the largest weight is over 4x the largest
-    // of the rest. That is every query on OpenAI and CLIP embeddings (ratio ~60 and ~7), and
-    // almost none on SIFT, GIST or GloVe (median 1.3-2), whose plain rounding is already accurate.
+    if (!use_int) return;  // float SQ8 kernel
+    // Integer kernel: single-pass top-(outliers + 1) selection to detect whether dominant outlier
+    // weights exceed kOutlierRatio x rest_largest without a second pass over `dim`.
     outliers_ = std::min<std::size_t>({kMaxOutliers, dim / 12, dim});
-    std::array<std::uint32_t, kMaxOutliers> top{};
-    for (std::size_t i = 0, n = 0; outliers_ > 0 && i < dim; ++i) {
-      // Keep the indices of the `outliers_` largest |w| (insertion into a tiny sorted list).
-      const float a = std::abs(weights_[i]);
-      if (n < outliers_) {
-        top[n++] = static_cast<std::uint32_t>(i);
-      } else if (a > std::abs(weights_[top[outliers_ - 1]])) {
-        top[outliers_ - 1] = static_cast<std::uint32_t>(i);
+    const std::size_t track = std::min(dim, outliers_ + 1);
+    std::array<std::uint32_t, kMaxOutliers + 1> top{};
+    std::array<float, kMaxOutliers + 1> top_abs{};
+    std::size_t tracked = 0;
+    for (std::size_t i = 0; track > 0 && i < dim; ++i) {
+      const float a = std::abs(w_ptr[i]);
+      if (tracked < track) {
+        top[tracked] = static_cast<std::uint32_t>(i);
+        top_abs[tracked] = a;
+        ++tracked;
+      } else if (a > top_abs[track - 1]) {
+        top[track - 1] = static_cast<std::uint32_t>(i);
+        top_abs[track - 1] = a;
       } else {
         continue;
       }
-      for (std::size_t j = n - 1; j > 0 && std::abs(weights_[top[j]]) > std::abs(weights_[top[j - 1]]); --j) std::swap(top[j], top[j - 1]);
+      for (std::size_t j = tracked - 1; j > 0 && top_abs[j] > top_abs[j - 1]; --j) {
+        std::swap(top[j], top[j - 1]);
+        std::swap(top_abs[j], top_abs[j - 1]);
+      }
     }
-    // The largest |w| outside the top `outliers_`: zero those slots for the pass, then restore them.
-    std::array<float, kMaxOutliers> kept{};
-    for (std::size_t j = 0; j < outliers_; ++j) std::swap(kept[j], weights_[top[j]]);
-    float largest = 0.0f;
-    for (std::size_t i = 0; i < dim; ++i) largest = std::max(largest, std::abs(weights_[i]));
-    if (outliers_ > 0 && std::abs(kept[0]) <= kOutlierRatio * largest) {
-      for (std::size_t j = 0; j < outliers_; ++j) std::swap(kept[j], weights_[top[j]]);
-      largest = std::abs(weights_[top[0]]);
+    float largest = (outliers_ < tracked) ? top_abs[outliers_] : 0.0f;
+    if (outliers_ > 0 && top_abs[0] <= kOutlierRatio * largest) {
+      largest = top_abs[0];
       outliers_ = 0;
+    } else if (outliers_ == 0 && tracked > 0) {
+      largest = top_abs[0];
     }
     // Unused slots keep weight 0 (dimension 0), so scoring always runs all kMaxOutliers slots.
     for (std::size_t j = 0; j < outliers_; ++j) {
       outlier_dims_[j] = top[j];
-      outlier_weights_[j] = kept[j];
+      outlier_weights_[j] = w_ptr[top[j]];
     }
     w_scale_ = largest > 0.0f ? largest / static_cast<float>(four_bit_ ? kSq4IntWeightMax : kSq8IntWeightMax) : 1.0f;
     const float inv = 1.0f / w_scale_;
     // 4-bit kernels run whole 32-code blocks: the padding codes are 0 and so are their weights.
-    iweights_.assign(four_bit_ ? sq4::padded(dim) : dim, 0);
-    for (std::size_t i = 0; i < dim; ++i) iweights_[i] = static_cast<std::int8_t>(std::lrint(weights_[i] * inv));  // outliers: 0
-    for (std::size_t j = 0; j < outliers_; ++j) weights_[top[j]] = kept[j];
+    iw_dim_ = four_bit_ ? sq4::padded(dim) : dim;
+    if (iw_dim_ <= kInlineDim) {
+      iw_ptr_ = iw_buf_;
+    } else {
+      iweights_.resize(iw_dim_);
+      iw_ptr_ = iweights_.data();
+    }
+    for (std::size_t i = 0; i < dim; ++i) iw_ptr_[i] = static_cast<std::int8_t>(std::lrint(w_ptr[i] * inv));
+    for (std::size_t i = dim; i < iw_dim_; ++i) iw_ptr_[i] = 0;
+    for (std::size_t j = 0; j < outliers_; ++j) iw_ptr_[top[j]] = 0;  // scored exact in float
+    int_kernel_ = four_bit_ ? index.sq4_int_dot_ : index.sq8_int_dot_;
   }
 
   float operator()(id_t id) const noexcept {
@@ -419,27 +535,46 @@ class HnswIndex::Scorer {
     if (adc_) {
       const std::uint8_t* codes = index_.codes_of(id);
       float dot;
-      if (iweights_.empty()) {
-        dot = index_.sq8_dot_(weights_.data(), codes, weights_.size());
+      if (iw_ptr_ == nullptr) {
+        dot = index_.sq8_dot_(weights_.data(), codes, w_dim_);
       } else {
-        const Sq8IntDotFn kernel = four_bit_ ? index_.sq4_int_dot_ : index_.sq8_int_dot_;
-        dot = w_scale_ * static_cast<float>(kernel(iweights_.data(), codes, iweights_.size()));
+        dot = w_scale_ * static_cast<float>(int_kernel_(iw_ptr_, codes, iw_dim_));
         if (outliers_ != 0) {
-          // A fixed count with independent sums: unrolled, without a chain of dependent adds.
-          float part[4] = {};
-          if (four_bit_) {
-            for (std::size_t j = 0; j < kMaxOutliers; ++j) {
-              part[j % 4] += outlier_weights_[j] * static_cast<float>(sq4::get(codes, outlier_dims_[j], weights_.size()));
-            }
-          } else {
-            for (std::size_t j = 0; j < kMaxOutliers; ++j) part[j % 4] += outlier_weights_[j] * static_cast<float>(codes[outlier_dims_[j]]);
-          }
-          dot += (part[0] + part[1]) + (part[2] + part[3]);
+          dot += outlier_dot(codes);
         }
       }
       return l2_ ? base_ + index_.code_norm(id) - 2.0f * dot : base_ - dot;
     }
     return full(id);
+  }
+
+  // Hot-path specialized accessors (resolved once per query outside search_layer's inner loop).
+  bool is_fast_full_float() const noexcept { return !adc_ && !half_full_; }
+  bool is_fast_int() const noexcept { return adc_ && rbq_words_ == 0 && iw_ptr_ != nullptr; }
+  bool is_l2() const noexcept { return l2_; }
+  bool has_outliers() const noexcept { return outliers_ != 0; }
+  bool is_four_bit() const noexcept { return four_bit_; }
+  const float* query_ptr() const noexcept { return query_; }
+  const std::byte* full_base() const noexcept { return full_base_; }
+  std::size_t full_stride() const noexcept { return full_stride_; }
+  std::size_t full_dim() const noexcept { return dim_; }
+  const std::int8_t* iw_ptr() const noexcept { return iw_ptr_; }
+  std::size_t iw_dim() const noexcept { return iw_dim_; }
+  Sq8IntDotFn int_kernel() const noexcept { return int_kernel_; }
+  float w_scale() const noexcept { return w_scale_; }
+  float base() const noexcept { return base_; }
+
+  float outlier_dot(const std::uint8_t* codes) const noexcept {
+    // A fixed count with independent sums: unrolled, without a chain of dependent adds.
+    float part[4] = {};
+    if (four_bit_) {
+      for (std::size_t j = 0; j < kMaxOutliers; ++j) {
+        part[j % 4] += outlier_weights_[j] * static_cast<float>(sq4::get(codes, outlier_dims_[j], w_dim_));
+      }
+    } else {
+      for (std::size_t j = 0; j < kMaxOutliers; ++j) part[j % 4] += outlier_weights_[j] * static_cast<float>(codes[outlier_dims_[j]]);
+    }
+    return (part[0] + part[1]) + (part[2] + part[3]);
   }
 
   // The distance of `id` if it could matter, given that only distances below `bound` do. RaBitQ:
@@ -486,9 +621,17 @@ class HnswIndex::Scorer {
   bool four_bit_ = false;
   bool l2_ = false;
   float base_ = 0.0f;
-  std::vector<float> projected_;  // nav_dim: the query in the walk's directions
-  std::vector<float> weights_;
-  std::vector<std::int8_t> iweights_;  // integer SQ8 (empty: the float kernel)
+  static constexpr std::size_t kInlineProj = 512;
+  static constexpr std::size_t kInlineDim = 512;
+  float proj_buf_[kInlineProj];
+  alignas(64) std::int8_t iw_buf_[kInlineDim];
+  std::vector<float> projected_;  // nav_dim > kInlineProj fallback
+  std::vector<float> weights_;    // float SQ8 or dim > kInlineDim fallback
+  std::vector<std::int8_t> iweights_;  // integer SQ8 dim > kInlineDim fallback
+  std::int8_t* iw_ptr_ = nullptr;
+  std::size_t w_dim_ = 0;
+  std::size_t iw_dim_ = 0;
+  Sq8IntDotFn int_kernel_ = nullptr;
   float w_scale_ = 1.0f;
   // Integer SQ8: the largest weights, kept exact (their int8 slots are 0).
   static constexpr std::size_t kMaxOutliers = 8;
@@ -530,8 +673,8 @@ HnswIndex::HnswIndex(const HnswParams& params)
       rng_(params.seed) {
   if (params_.dim == 0) throw std::invalid_argument("dim must be > 0");
   if (params_.max_elements == 0) throw std::invalid_argument("max_elements must be > 0");
-  if (params_.max_elements >= std::numeric_limits<id_t>::max()) {
-    throw std::invalid_argument("max_elements must fit in 32-bit node ids");
+  if (params_.max_elements >= Beam::kExpandedBit) {
+    throw std::invalid_argument("max_elements must fit in 31-bit node ids");
   }
   if (params_.M < 2) throw std::invalid_argument("M must be >= 2");
   if (rabitq() && !params_.keep_vectors) throw std::invalid_argument("RaBitQ keeps the full vectors to re-rank");
@@ -570,7 +713,8 @@ HnswIndex::HnswIndex(const HnswParams& params)
   levels_.resize(params_.max_elements, 0);
   labels_.resize(params_.max_elements, 0);
   deleted_ = std::make_unique<std::uint8_t[]>(params_.max_elements);
-  node_locks_ = std::make_unique<std::mutex[]>(params_.max_elements);
+  ready_ = std::make_unique<std::uint8_t[]>(params_.max_elements);
+  node_locks_ = std::make_unique<PaddedMutex[]>(kLockStripes);
   visited_pool_ = std::make_unique<detail::VisitedPool>(params_.max_elements);
   label_to_id_.reserve(params_.max_elements);
 }
@@ -611,6 +755,10 @@ const HnswIndex::id_t* HnswIndex::links_of(id_t id, int layer) const noexcept {
 
 bool HnswIndex::is_deleted(id_t id) const noexcept {
   return platform::load_acquire(deleted_[id]) != 0;
+}
+
+bool HnswIndex::is_ready(id_t id) const noexcept {
+  return platform::load_acquire(ready_[id]) != 0;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -702,7 +850,7 @@ double HnswIndex::code_error(std::size_t sample, std::size_t threads) const {
     std::size_t block_counted = 0;
     for (std::size_t p = block * kBlock; p < std::min(picks, (block + 1) * kBlock); ++p) {
       const auto id = static_cast<id_t>(p * step);
-      if (is_deleted(id)) continue;
+      if (!is_ready(id) || is_deleted(id)) continue;
       const float* v = full_floats(id, scratch);
       if (params_.nav_dim != 0) {
         project(v, walked.data());
@@ -797,10 +945,14 @@ void HnswIndex::prepare_query_projection() {
   nav_ibasis_.resize(params_.nav_dim * dim);
   nav_iscale_.resize(params_.nav_dim);
   nav_isum_.resize(params_.nav_dim);
+  nav_basis_t_.resize(dim * params_.nav_dim);
   for (std::size_t r = 0; r < params_.nav_dim; ++r) {
     const float* row = nav_basis_.data() + r * dim;
     float largest = 0.0f;
-    for (std::size_t d = 0; d < dim; ++d) largest = std::max(largest, std::abs(row[d]));
+    for (std::size_t d = 0; d < dim; ++d) {
+      largest = std::max(largest, std::abs(row[d]));
+      nav_basis_t_[d * params_.nav_dim + r] = row[d];
+    }
     const float scale = largest > 0.0f ? static_cast<float>(kSq8IntWeightMax) / largest : 1.0f;
     std::int64_t sum = 0;
     for (std::size_t d = 0; d < dim; ++d) {
@@ -819,16 +971,61 @@ void HnswIndex::project_query(const float* query, float* out) const {
     return;
   }
   const std::size_t dim = params_.dim;
-  float largest = 0.0f;
-  for (std::size_t d = 0; d < dim; ++d) largest = std::max(largest, std::abs(query[d]));
+  const std::size_t nav = params_.nav_dim;
+  // Single-pass top-(outliers + 1) selection (same rule as Scorer) so dominant query outliers
+  // don't crush remaining coordinates when quantized to uint8.
+  constexpr std::size_t kMaxOutliers = 8;
+  constexpr float kOutlierRatio = 4.0f;
+  std::size_t outliers = std::min<std::size_t>({kMaxOutliers, dim / 12, dim});
+  const std::size_t track = std::min(dim, outliers + 1);
+  std::array<std::uint32_t, kMaxOutliers + 1> top{};
+  std::array<float, kMaxOutliers + 1> top_abs{};
+  std::size_t tracked = 0;
+  for (std::size_t i = 0; track > 0 && i < dim; ++i) {
+    const float a = std::abs(query[i]);
+    if (tracked < track) {
+      top[tracked] = static_cast<std::uint32_t>(i);
+      top_abs[tracked] = a;
+      ++tracked;
+    } else if (a > top_abs[track - 1]) {
+      top[track - 1] = static_cast<std::uint32_t>(i);
+      top_abs[track - 1] = a;
+    } else {
+      continue;
+    }
+    for (std::size_t j = tracked - 1; j > 0 && top_abs[j] > top_abs[j - 1]; --j) {
+      std::swap(top[j], top[j - 1]);
+      std::swap(top_abs[j], top_abs[j - 1]);
+    }
+  }
+  float largest = (outliers < tracked) ? top_abs[outliers] : 0.0f;
+  if (outliers > 0 && top_abs[0] <= kOutlierRatio * largest) {
+    largest = top_abs[0];
+    outliers = 0;
+  } else if (outliers == 0 && tracked > 0) {
+    largest = top_abs[0];
+  }
   const float to_code = largest > 0.0f ? 127.0f / largest : 1.0f;
-  thread_local std::vector<std::uint8_t> codes;
-  codes.resize(dim);
+  constexpr std::size_t kStackDim = 2048;
+  alignas(64) std::uint8_t stack_codes[kStackDim];
+  thread_local std::vector<std::uint8_t> heap_codes;
+  std::uint8_t* codes = stack_codes;
+  if (dim > kStackDim) {
+    heap_codes.resize(dim);
+    codes = heap_codes.data();
+  }
   for (std::size_t d = 0; d < dim; ++d) codes[d] = static_cast<std::uint8_t>(std::lrint(query[d] * to_code) + 128);
+  for (std::size_t j = 0; j < outliers; ++j) codes[top[j]] = 128;  // zeroed in the integer dot; added exact below
   const float from_code = 1.0f / to_code;
-  for (std::size_t r = 0; r < params_.nav_dim; ++r) {
-    const std::int64_t dot = sq8_int_dot_(nav_ibasis_.data() + r * dim, codes.data(), dim) - 128 * nav_isum_[r];
+  for (std::size_t r = 0; r < nav; ++r) {
+    const std::int64_t dot = sq8_int_dot_(nav_ibasis_.data() + r * dim, codes, dim) - 128 * nav_isum_[r];
     out[r] = static_cast<float>(dot) * nav_iscale_[r] * from_code;
+  }
+  // Contiguous column accumulation over transposed nav_basis_t_ avoids scattered strided reads across nav_basis_.
+  for (std::size_t j = 0; j < outliers; ++j) {
+    const float qv = query[top[j]];
+    const float* col = nav_basis_t_.data() + static_cast<std::size_t>(top[j]) * nav;
+    for (std::size_t r = 0; r < nav; ++r) out[r] += col[r] * qv;
   }
 }
 
@@ -968,7 +1165,7 @@ void HnswIndex::set_prefetch(std::size_t depth, std::size_t lines) noexcept {
 }
 
 std::pair<std::size_t, std::size_t> HnswIndex::tune_prefetch(const float* queries, std::size_t n, std::size_t k,
-                                                             std::size_t ef) {
+                                                             std::size_t ef, std::size_t rerank, float rerank_z) {
   constexpr std::size_t kAll = std::numeric_limits<std::size_t>::max();
   if (n == 0 || size() == 0) return prefetch_settings();
   // What one scored node reads: its codes (quantized) or its full vector.
@@ -983,9 +1180,10 @@ std::pair<std::size_t, std::size_t> HnswIndex::tune_prefetch(const float* querie
       if (std::find(grid.begin(), grid.end(), setting) == grid.end()) grid.push_back(setting);
     }
   }
+  const SearchOptions search_opts{.ef = ef, .rerank = rerank, .rerank_z = rerank_z};
   const auto time_pass = [&] {
     const auto start = std::chrono::steady_clock::now();
-    for (std::size_t q = 0; q < n; ++q) search(queries + q * params_.dim, k, {.ef = ef});
+    for (std::size_t q = 0; q < n; ++q) search(queries + q * params_.dim, k, search_opts);
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   };
   time_pass();  // warm the caches
@@ -1018,55 +1216,157 @@ std::vector<HnswIndex::Candidate> HnswIndex::search_layer(const Scorer& scorer, 
   auto visited = visited_pool_->acquire();
   Beam beam(ef);
 
-  bool exact = true;
-  const float entry_dist = scorer.bounded(entry, kInfinity, exact);
-  ++stats.distance_computations;
-  stats.full_distance_computations += exact;
-  visited->test_and_set(entry);
-  beam.insert(entry_dist, entry);
+  constexpr std::size_t kStackBatch = 128;
+  id_t stack_batch[kStackBatch];
+  std::vector<id_t> heap_batch;
+  id_t* batch = stack_batch;
+  if (max_links0_ > kStackBatch) {
+    heap_batch.resize(max_links0_);
+    batch = heap_batch.data();
+  }
 
-  // Patience: how many expansions in a row have left the best k unchanged (an insert into the
-  // first k places changes them).
-  std::size_t unchanged = 0;
-  std::vector<id_t> batch(max_links0_);  // one node's unvisited neighbors (layer 0's lists are the longest)
+  const std::size_t pref_depth = prefetch_depth_;
+  const std::size_t pref_lines = prefetch_lines_;
+  const bool use_patience = patience > 0;
 
-  // Expand the closest unexpanded node until every node in the beam has been expanded, which is
-  // when the closest remaining candidate is farther than the beam's worst.
-  while (beam.has_next()) {
-    if (patience > 0 && unchanged >= patience) break;
-    const id_t current = beam.next();
-    bool improved = false;
+  // Specialized zero-branch inner loop (dispatched once per query when not tracing and not RaBitQ).
+  const auto run_fast = [&](auto&& score_fn, auto&& addr_fn) {
+    const float entry_dist = score_fn(entry);
+    ++stats.distance_computations;
+    ++stats.full_distance_computations;
+    visited->test_and_set(entry);
+    beam.insert(entry_dist, entry);
 
-    const id_t* links = links_of(current, layer);
-    const id_t count = load_link(links[0]);
-    ++stats.nodes_expanded;
+    std::size_t unchanged = 0;
+    while (beam.has_next()) {
+      if (use_patience && unchanged >= patience) break;
+      const id_t current = beam.next();
+      bool improved = false;
 
-    // Visited neighbors are dropped first and the rest prefetched, as in search_layer_tombstones.
-    std::size_t pending = 0;
-    for (id_t i = 0; i < count; ++i) {
-      const id_t neighbor = load_link(links[1 + i]);
-      if (visited->test_and_set(neighbor)) continue;
-      batch[pending++] = neighbor;
-      if (pending <= prefetch_depth_) prefetch_lines(scorer.address(neighbor), prefetch_lines_);
-    }
+      const id_t* links = links_of(current, layer);
+      const id_t count = load_link(links[0]);
+      ++stats.nodes_expanded;
 
-    for (std::size_t j = 0; j < pending; ++j) {
-      if (pending - j > prefetch_depth_) prefetch_lines(scorer.address(batch[j + prefetch_depth_]), prefetch_lines_);
-      const id_t neighbor = batch[j];
-      const float d = scorer.bounded(neighbor, beam.bound(), exact);
-      ++stats.distance_computations;
-      stats.full_distance_computations += exact;
-      const std::size_t at = beam.insert(d, neighbor);
-      if (trace != nullptr) {
-        trace->events.push_back({static_cast<std::uint32_t>(layer), labels_[current], labels_[neighbor], d, at != Beam::kRejected});
+      std::size_t pending = 0;
+      for (id_t i = 0; i < count; ++i) {
+        const id_t neighbor = load_link(links[1 + i]);
+        if (visited->test_and_set(neighbor)) continue;
+        batch[pending++] = neighbor;
+        if (pending <= pref_depth) prefetch_lines(addr_fn(neighbor), pref_lines);
       }
-      improved |= at < k;
+
+      stats.distance_computations += pending;
+      stats.full_distance_computations += pending;
+      for (std::size_t j = 0; j < pending; ++j) {
+        if (pending - j > pref_depth) prefetch_lines(addr_fn(batch[j + pref_depth]), pref_lines);
+        const id_t neighbor = batch[j];
+        const float d = score_fn(neighbor);
+        const std::size_t at = beam.insert(d, neighbor);
+        if (use_patience) improved |= at < k;
+      }
+      if (use_patience) unchanged = improved ? 0 : unchanged + 1;
     }
-    unchanged = improved ? 0 : unchanged + 1;
+  };
+
+  if (trace == nullptr && scorer.is_fast_full_float()) {
+    const DistanceFn dist = dist_;
+    const float* q = scorer.query_ptr();
+    const std::byte* base = scorer.full_base();
+    const std::size_t stride = scorer.full_stride();
+    const std::size_t dim = scorer.full_dim();
+    run_fast(
+        [=](id_t id) noexcept { return dist(q, reinterpret_cast<const float*>(base + static_cast<std::size_t>(id) * stride), dim); },
+        [=](id_t id) noexcept -> const void* { return base + static_cast<std::size_t>(id) * stride; });
+  } else if (trace == nullptr && scorer.is_fast_int()) {
+    const std::byte* l0 = level0_.get();
+    const std::size_t stride = node_stride_;
+    const std::int8_t* iw = scorer.iw_ptr();
+    const std::size_t iw_dim = scorer.iw_dim();
+    const Sq8IntDotFn kernel = scorer.int_kernel();
+    const float w_scale = scorer.w_scale();
+    const float base_val = scorer.base();
+    const auto addr = [=](id_t id) noexcept -> const void* { return l0 + static_cast<std::size_t>(id) * stride; };
+    if (!scorer.has_outliers()) {
+      if (scorer.is_l2()) {
+        run_fast(
+            [=](id_t id) noexcept {
+              const std::byte* rec = l0 + static_cast<std::size_t>(id) * stride;
+              const float dot = w_scale * static_cast<float>(kernel(iw, reinterpret_cast<const std::uint8_t*>(rec + sizeof(float)), iw_dim));
+              return base_val + *reinterpret_cast<const float*>(rec) - 2.0f * dot;
+            },
+            addr);
+      } else {
+        run_fast(
+            [=](id_t id) noexcept {
+              const std::byte* rec = l0 + static_cast<std::size_t>(id) * stride;
+              const float dot = w_scale * static_cast<float>(kernel(iw, reinterpret_cast<const std::uint8_t*>(rec + sizeof(float)), iw_dim));
+              return base_val - dot;
+            },
+            addr);
+      }
+    } else if (scorer.is_l2()) {
+      run_fast(
+          [&, l0, stride, iw, iw_dim, kernel, w_scale, base_val](id_t id) noexcept {
+            const std::byte* rec = l0 + static_cast<std::size_t>(id) * stride;
+            const auto* codes = reinterpret_cast<const std::uint8_t*>(rec + sizeof(float));
+            const float dot = w_scale * static_cast<float>(kernel(iw, codes, iw_dim)) + scorer.outlier_dot(codes);
+            return base_val + *reinterpret_cast<const float*>(rec) - 2.0f * dot;
+          },
+          addr);
+    } else {
+      run_fast(
+          [&, l0, stride, iw, iw_dim, kernel, w_scale, base_val](id_t id) noexcept {
+            const std::byte* rec = l0 + static_cast<std::size_t>(id) * stride;
+            const auto* codes = reinterpret_cast<const std::uint8_t*>(rec + sizeof(float));
+            const float dot = w_scale * static_cast<float>(kernel(iw, codes, iw_dim)) + scorer.outlier_dot(codes);
+            return base_val - dot;
+          },
+          addr);
+    }
+  } else {
+    bool exact = true;
+    const float entry_dist = scorer.bounded(entry, kInfinity, exact);
+    ++stats.distance_computations;
+    stats.full_distance_computations += exact;
+    visited->test_and_set(entry);
+    beam.insert(entry_dist, entry);
+
+    std::size_t unchanged = 0;
+    while (beam.has_next()) {
+      if (use_patience && unchanged >= patience) break;
+      const id_t current = beam.next();
+      bool improved = false;
+
+      const id_t* links = links_of(current, layer);
+      const id_t count = load_link(links[0]);
+      ++stats.nodes_expanded;
+
+      std::size_t pending = 0;
+      for (id_t i = 0; i < count; ++i) {
+        const id_t neighbor = load_link(links[1 + i]);
+        if (visited->test_and_set(neighbor)) continue;
+        batch[pending++] = neighbor;
+        if (pending <= pref_depth) prefetch_lines(scorer.address(neighbor), pref_lines);
+      }
+
+      for (std::size_t j = 0; j < pending; ++j) {
+        if (pending - j > pref_depth) prefetch_lines(scorer.address(batch[j + pref_depth]), pref_lines);
+        const id_t neighbor = batch[j];
+        const float d = scorer.bounded(neighbor, beam.bound(), exact);
+        ++stats.distance_computations;
+        stats.full_distance_computations += exact;
+        const std::size_t at = beam.insert(d, neighbor);
+        if (trace != nullptr) {
+          trace->events.push_back({static_cast<std::uint32_t>(layer), labels_[current], labels_[neighbor], d, at != Beam::kRejected});
+        }
+        improved |= at < k;
+      }
+      unchanged = improved ? 0 : unchanged + 1;
+    }
   }
 
   std::vector<Candidate> result(beam.size());
-  for (std::size_t i = 0; i < result.size(); ++i) result[i] = {beam[i].distance, beam[i].id};
+  for (std::size_t i = 0; i < result.size(); ++i) result[i] = {beam[i].distance, beam[i].id()};
   return result;  // closest first
 }
 
@@ -1074,9 +1374,7 @@ std::vector<HnswIndex::Candidate> HnswIndex::search_layer_tombstones(const Score
                                                                      int layer, SearchStats& stats, SearchTrace* trace,
                                                                      std::size_t k, std::size_t patience) const {
   auto visited = visited_pool_->acquire();
-  std::priority_queue<Candidate, std::vector<Candidate>, CloserFirst> candidates;  // closest on top
-  std::priority_queue<Candidate, std::vector<Candidate>, FartherFirst> best;       // farthest on top
-  const bool has_deletions = true;
+  TombstoneBeam beam(ef);
   constexpr float kInfinity = std::numeric_limits<float>::infinity();
 
   bool exact = true;
@@ -1084,45 +1382,27 @@ std::vector<HnswIndex::Candidate> HnswIndex::search_layer_tombstones(const Score
   ++stats.distance_computations;
   stats.full_distance_computations += exact;
   visited->test_and_set(entry);
-  candidates.push({entry_dist, entry});
-  if (!has_deletions || !is_deleted(entry)) best.push({entry_dist, entry});
-  float bound = best.empty() ? kInfinity : best.top().distance;
+  beam.insert(entry_dist, entry, is_deleted(entry));
 
-  // Patience: the best k so far (a small heap beside the beam), and how many expansions in a row
-  // have left them unchanged.
-  std::priority_queue<Candidate, std::vector<Candidate>, FartherFirst> top;
-  float kth = kInfinity;
   std::size_t unchanged = 0;
-  const auto offer_top = [&](float d, id_t id) {
-    if (top.size() == k && d >= kth) return false;
-    top.push({d, id});
-    if (top.size() > k) top.pop();
-    kth = top.size() == k ? top.top().distance : kInfinity;
-    return true;
-  };
-  if (patience > 0 && !best.empty()) offer_top(entry_dist, entry);
+  constexpr std::size_t kStackBatch = 128;
+  id_t stack_batch[kStackBatch];
+  std::vector<id_t> heap_batch;
+  id_t* batch = stack_batch;
+  if (max_links0_ > kStackBatch) {
+    heap_batch.resize(max_links0_);
+    batch = heap_batch.data();
+  }
 
-  // Scratch space for one node's unvisited neighbors; the largest list is layer 0's.
-  std::vector<id_t> batch(max_links0_);
-
-  while (!candidates.empty()) {
-    const Candidate current = candidates.top();
-    // Every remaining candidate is farther than the worst result we keep: the beam has converged.
-    if (current.distance > bound && (best.size() >= ef || !has_deletions)) break;
-    // Or the answer has settled: the best k survived `patience` expansions in a row.
+  while (beam.has_next()) {
     if (patience > 0 && unchanged >= patience) break;
-    candidates.pop();
+    const auto [current, current_deleted] = beam.next();
     bool improved = false;
 
-    const id_t* links = links_of(current.id, layer);
+    const id_t* links = links_of(current, layer);
     const id_t count = load_link(links[0]);
     ++stats.nodes_expanded;
 
-    // Filter out visited neighbors first and prefetch the survivors' vectors, so their cache
-    // misses overlap instead of being paid one after another inside the distance loop.
-    // Measured on SIFT1M: +12-18% QPS. By default every survivor's first line is prefetched up
-    // front (the hardware stream prefetcher follows once the kernel reads); set_prefetch() can
-    // instead keep a window of `depth` survivors ahead of the one being scored, `lines` lines each.
     std::size_t pending = 0;
     for (id_t i = 0; i < count; ++i) {
       const id_t neighbor = load_link(links[1 + i]);
@@ -1131,39 +1411,33 @@ std::vector<HnswIndex::Candidate> HnswIndex::search_layer_tombstones(const Score
       if (pending <= prefetch_depth_) prefetch_lines(scorer.address(neighbor), prefetch_lines_);
     }
 
+    const std::size_t check_k = patience > 0 ? k : 0;
     for (std::size_t j = 0; j < pending; ++j) {
       if (pending - j > prefetch_depth_) prefetch_lines(scorer.address(batch[j + prefetch_depth_]), prefetch_lines_);
       const id_t neighbor = batch[j];
-      const float d = scorer.bounded(neighbor, best.size() < ef ? kInfinity : bound, exact);
+      const float d = scorer.bounded(neighbor, beam.bound(), exact);
       ++stats.distance_computations;
       stats.full_distance_computations += exact;
-      const bool accepted = best.size() < ef || d < bound;
+      const std::size_t at = beam.insert(d, neighbor, is_deleted(neighbor), check_k);
       if (trace != nullptr) {
-        trace->events.push_back({static_cast<std::uint32_t>(layer), labels_[current.id], labels_[neighbor], d, accepted});
+        trace->events.push_back(
+            {static_cast<std::uint32_t>(layer), labels_[current], labels_[neighbor], d, at != TombstoneBeam::kRejected});
       }
-      if (accepted) {
-        candidates.push({d, neighbor});
-        if (!has_deletions || !is_deleted(neighbor)) {
-          best.push({d, neighbor});
-          if (best.size() > ef) best.pop();
-          if (patience > 0) improved |= offer_top(d, neighbor);
-        }
-        bound = best.empty() ? kInfinity : best.top().distance;
-      }
+      if (patience > 0 && at < k) improved = true;
     }
     // Expanding a tombstone only routes through it (it can never improve the answer), so it doesn't
     // count against patience: otherwise a walk through a churned region would stop too soon.
     if (improved) {
       unchanged = 0;
-    } else if (!has_deletions || !is_deleted(current.id)) {
+    } else if (!current_deleted) {
       ++unchanged;
     }
   }
 
-  std::vector<Candidate> result(best.size());
-  for (std::size_t i = result.size(); i-- > 0;) {
-    result[i] = best.top();
-    best.pop();
+  std::vector<Candidate> result;
+  result.reserve(beam.live_size());
+  for (const auto& item : beam.items()) {
+    if (!item.deleted) result.push_back({item.distance, item.id});
   }
   return result;  // closest first
 }
@@ -1178,8 +1452,10 @@ std::vector<HnswIndex::Candidate> HnswIndex::search_layer_filtered(const Scorer&
   const auto keepable = [&](id_t id) { return filter.allows(id) && (!has_deletions || !is_deleted(id)); };
   constexpr float kInfinity = std::numeric_limits<float>::infinity();
 
-  const float entry_dist = scorer(entry);
+  bool exact = true;
+  const float entry_dist = scorer.bounded(entry, kInfinity, exact);
   ++stats.distance_computations;
+  stats.full_distance_computations += exact;
   visited->test_and_set(entry);
   candidates.push({entry_dist, entry});
   if (keepable(entry)) best.push({entry_dist, entry});
@@ -1212,7 +1488,7 @@ std::vector<HnswIndex::Candidate> HnswIndex::search_layer_filtered(const Scorer&
       }
       if (visited->test_and_set(neighbor)) continue;
       batch[pending++] = neighbor;
-      prefetch(scorer.address(neighbor));
+      if (pending <= prefetch_depth_) prefetch_lines(scorer.address(neighbor), prefetch_lines_);
     }
     // A filtered-out neighbor is never scored, but its neighbors are reachable through it. Without
     // this, a walk restricted to a small allowed set breaks into islands.
@@ -1225,14 +1501,16 @@ std::vector<HnswIndex::Candidate> HnswIndex::search_layer_filtered(const Scorer&
         const id_t neighbor = load_link(via_links[1 + i]);
         if (!filter.allows(neighbor) || visited->test_and_set(neighbor)) continue;
         batch[pending++] = neighbor;
-        prefetch(scorer.address(neighbor));
+        if (pending <= prefetch_depth_) prefetch_lines(scorer.address(neighbor), prefetch_lines_);
       }
     }
 
     for (std::size_t j = 0; j < pending; ++j) {
+      if (pending - j > prefetch_depth_) prefetch_lines(scorer.address(batch[j + prefetch_depth_]), prefetch_lines_);
       const id_t neighbor = batch[j];
-      const float d = scorer(neighbor);
+      const float d = scorer.bounded(neighbor, best.size() < ef ? kInfinity : bound, exact);
       ++stats.distance_computations;
+      stats.full_distance_computations += exact;
       const bool accepted = best.size() < ef || d < bound;
       if (trace != nullptr) {
         trace->events.push_back({0, labels_[current.id], labels_[neighbor], d, accepted});
@@ -1266,7 +1544,7 @@ std::vector<HnswIndex::Candidate> HnswIndex::scan_allowed(const Scorer& scorer, 
   for (std::size_t i = 0; i < ids.size(); ++i) {
     if (i + kAhead < ids.size()) prefetch(scorer.address(ids[i + kAhead]));
     const id_t id = ids[i];
-    if (has_deletions && is_deleted(id)) continue;
+    if (!is_ready(id) || (has_deletions && is_deleted(id))) continue;
     const float d = scorer(id);
     ++stats.distance_computations;
     if (best.size() < keep) {
@@ -1286,17 +1564,24 @@ std::vector<HnswIndex::Candidate> HnswIndex::scan_allowed(const Scorer& scorer, 
 
 std::vector<SearchResult> HnswIndex::exact_search(const float* query, std::size_t k, const SearchFilter* filter) const {
   if (k == 0) return {};
+  constexpr std::size_t kInlineNorm = 1600;
+  float norm_buf[kInlineNorm];
   std::vector<float> normalized;
   if (params_.metric == Metric::Cosine) {
-    normalized.assign(query, query + params_.dim);
-    normalize(normalized.data(), params_.dim);
-    query = normalized.data();
+    float* dst = norm_buf;
+    if (params_.dim > kInlineNorm) {
+      normalized.resize(params_.dim);
+      dst = normalized.data();
+    }
+    std::memcpy(dst, query, params_.dim * sizeof(float));
+    normalize(dst, params_.dim);
+    query = dst;
   }
   const Scorer scorer(*this, query, /*adc=*/!has_full_vectors());
   const bool has_deletions = deleted_count_.load(std::memory_order_relaxed) > 0;
   std::priority_queue<Candidate, std::vector<Candidate>, FartherFirst> best;  // farthest on top
   const auto consider = [&](id_t id) {
-    if (has_deletions && is_deleted(id)) return;
+    if (!is_ready(id) || (has_deletions && is_deleted(id))) return;
     const float d = scorer(id);
     if (best.size() < k) {
       best.push({d, id});
@@ -1432,7 +1717,7 @@ SearchFilter HnswIndex::make_filter(const std::function<bool(std::uint64_t label
   std::vector<id_t> ids;
   const id_t n = static_cast<id_t>(size());
   for (id_t id = 0; id < n; ++id) {
-    if (!is_deleted(id) && allow(labels_[id])) ids.push_back(id);
+    if (is_ready(id) && !is_deleted(id) && allow(labels_[id])) ids.push_back(id);
   }
   return filter_from_ids(std::move(ids));
 }
@@ -1485,7 +1770,7 @@ void HnswIndex::connect(id_t id, const std::vector<Candidate>& neighbors, int la
   // (it can reach us from a layer above), so merge with what is there instead of overwriting.
   std::vector<id_t> existing;
   {
-    std::lock_guard lock(node_locks_[id]);
+    std::lock_guard lock(node_lock(id));
     copy_links(id, layer, existing);
     std::vector<Candidate> merged = neighbors;
     for (const id_t e : existing) {
@@ -1497,7 +1782,7 @@ void HnswIndex::connect(id_t id, const std::vector<Candidate>& neighbors, int la
 
   // Reverse links, one neighbor lock at a time.
   for (const Candidate& neighbor : neighbors) {
-    std::lock_guard lock(node_locks_[neighbor.id]);
+    std::lock_guard lock(node_lock(neighbor.id));
     copy_links(neighbor.id, layer, existing);
     if (std::find(existing.begin(), existing.end(), id) != existing.end()) continue;  // refine_links revisits
     if (existing.size() < capacity) {
@@ -1526,7 +1811,7 @@ void HnswIndex::add_extra_backlinks(id_t id, const std::vector<Candidate>& candi
   for (const Candidate& candidate : candidates) {
     if (given == params_.extra_backlinks) break;
     if (std::any_of(chosen.begin(), chosen.end(), [&](const Candidate& c) { return c.id == candidate.id; })) continue;
-    std::lock_guard lock(node_locks_[candidate.id]);
+    std::lock_guard lock(node_lock(candidate.id));
     copy_links(candidate.id, 0, existing);
     if (std::find(existing.begin(), existing.end(), id) != existing.end()) continue;
     if (existing.size() < capacity) {
@@ -1594,6 +1879,8 @@ void HnswIndex::add(std::uint64_t label, const float* vector) {
   const int level = random_level();
   levels_[id] = static_cast<std::int8_t>(level);
   if (level > 0) upper_links_[id] = std::make_unique<id_t[]>(static_cast<std::size_t>(level) * (1 + params_.M));
+  // Mark the slot initialized before publishing it to exact_search(), get_vector() or the graph.
+  platform::store_release(ready_[id], std::uint8_t{1});
 
   std::uint64_t entry = entry_.load(std::memory_order_acquire);
   if (entry == kEmpty) {
@@ -1644,7 +1931,7 @@ void HnswIndex::add(std::uint64_t label, const float* vector) {
 
 void HnswIndex::reserve(std::size_t max_elements) {
   if (max_elements <= params_.max_elements) return;
-  if (max_elements >= std::numeric_limits<id_t>::max()) throw std::invalid_argument("max_elements must fit in 32-bit node ids");
+  if (max_elements >= Beam::kExpandedBit) throw std::invalid_argument("max_elements must fit in 31-bit node ids");
   const std::size_t used = size();
   // Each block is allocated zeroed (an unused node has no links) and the used part copied over.
   std::unique_ptr<std::byte[], AlignedFree> level0(static_cast<std::byte*>(allocate_block(node_stride_ * max_elements)));
@@ -1667,7 +1954,9 @@ void HnswIndex::reserve(std::size_t max_elements) {
   auto deleted = std::make_unique<std::uint8_t[]>(max_elements);
   std::memcpy(deleted.get(), deleted_.get(), used);
   deleted_ = std::move(deleted);
-  node_locks_ = std::make_unique<std::mutex[]>(max_elements);
+  auto ready = std::make_unique<std::uint8_t[]>(max_elements);
+  std::memcpy(ready.get(), ready_.get(), used);
+  ready_ = std::move(ready);
   visited_pool_ = std::make_unique<detail::VisitedPool>(max_elements);
   label_to_id_.reserve(max_elements);
   params_.max_elements = max_elements;
@@ -1691,11 +1980,18 @@ std::vector<SearchResult> HnswIndex::search(const float* query, std::size_t k, c
   const std::uint64_t entry = entry_.load(std::memory_order_acquire);
   if (k == 0 || entry == kEmpty) return {};
 
+  constexpr std::size_t kInlineNorm = 1600;
+  float norm_buf[kInlineNorm];
   std::vector<float> normalized;
   if (params_.metric == Metric::Cosine) {
-    normalized.assign(query, query + params_.dim);
-    normalize(normalized.data(), params_.dim);
-    query = normalized.data();
+    float* dst = norm_buf;
+    if (params_.dim > kInlineNorm) {
+      normalized.resize(params_.dim);
+      dst = normalized.data();
+    }
+    std::memcpy(dst, query, params_.dim * sizeof(float));
+    normalize(dst, params_.dim);
+    query = dst;
   }
 
   const id_t entry_point = static_cast<id_t>(entry & 0xffffffffu);
@@ -1711,6 +2007,7 @@ std::vector<SearchResult> HnswIndex::search(const float* query, std::size_t k, c
   const Scorer scorer(*this, query, /*adc=*/quantized() && !walk_full_);
   const std::size_t ef = std::max(options.ef, k);
   std::vector<Candidate> candidates;
+  bool scanned_exact = false;
   if (options.filter == nullptr) {
     const id_t start = greedy_descend(scorer, entry_point, top_level, 0, stats, trace);
     candidates = search_layer(scorer, start, ef, 0, stats, trace, false, k, options.patience);
@@ -1726,55 +2023,90 @@ std::vector<SearchResult> HnswIndex::search(const float* query, std::size_t k, c
         strategy = FilterStrategy::Exact;
       }
     }
-    // An exact scan needs only the k best, unless quantized distances are re-ranked below.
-    if (strategy == FilterStrategy::Exact) candidates = scan_allowed(scorer, filter, quantized() ? ef : k, stats);
+    // Exact scans score full-precision vectors directly when kept, so Exact is truly exact even
+    // on principal-direction or 4-bit quantized indexes.
+    if (strategy == FilterStrategy::Exact) {
+      if (quantized() && has_full_vectors()) {
+        const Scorer exact_scorer(*this, query, /*adc=*/false);
+        candidates = scan_allowed(exact_scorer, filter, k, stats);
+        stats.full_distance_computations += filter.allowed();
+        scanned_exact = true;
+      } else {
+        candidates = scan_allowed(scorer, filter, k, stats);
+      }
+    }
     stats.strategy = strategy;
   }
 
   // Quantized: the beam ran on approximate distances; re-score the best candidates exactly.
-  // (RaBitQ's unfiltered beam already holds exact distances, see Scorer::bounded.)
-  const bool beam_exact = scorer.bounded_mode() && options.filter == nullptr;
+  // (RaBitQ's beam and full-vector exact scans already hold exact distances.)
+  const bool beam_exact = scorer.bounded_mode() || scanned_exact;
   if (quantized() && (full_ || half_) && !candidates.empty() && !beam_exact) {
     std::size_t rerank = options.rerank == 0 ? 2 * k : std::max(options.rerank, k);
     if (options.rerank_z > 0.0f) rerank = std::max(rerank, options.ef);   // the early stop ends it sooner
     rerank = std::min(rerank, candidates.size());
+    const std::size_t full_bytes = params_.dim * (half_ ? sizeof(std::uint16_t) : sizeof(float));
+    const std::size_t rerank_lines = std::clamp<std::size_t>((full_bytes + 63) / 64, 1, 4);
+    constexpr std::size_t kPrefetchAhead = 4;
     if (options.rerank_z > 0.0f && rerank > k + kRerankBlock) {
       // In blocks, stopping when the rest can't reach the top k: the gap between estimated and exact
       // distances, learned from this query's own candidates, says where the next one would land.
+      // A max-heap tracks the k-th best distance in O(log k) with zero allocation for k <= 256.
       double gap = 0.0;
       double gap_sq = 0.0;
-      std::vector<float> best;
-      best.reserve(k + 1);
+      constexpr std::size_t kInlineBest = 256;
+      float best_buf[kInlineBest];
+      std::vector<float> best_heap;
+      float* best_ptr = best_buf;
+      if (k > kInlineBest) {
+        best_heap.resize(k);
+        best_ptr = best_heap.data();
+      }
+      std::size_t best_size = 0;
       std::size_t scored = 0;
       while (scored < rerank) {
         const std::size_t end = std::min(rerank, scored + kRerankBlock);
-        for (std::size_t i = scored; i < end; ++i) prefetch(full_address(candidates[i].id));
+        const std::size_t prime = std::min(end, scored + kPrefetchAhead);
+        for (std::size_t i = scored; i < prime; ++i) prefetch_lines(full_address(candidates[i].id), rerank_lines);
         for (std::size_t i = scored; i < end; ++i) {
+          if (i + kPrefetchAhead < end) prefetch_lines(full_address(candidates[i + kPrefetchAhead].id), rerank_lines);
           const float estimate = candidates[i].distance;
           const float d = full_distance(query, candidates[i].id);
           candidates[i].distance = d;
           const double g = static_cast<double>(d) - estimate;
           gap += g;
           gap_sq += g * g;
-          best.insert(std::upper_bound(best.begin(), best.end(), d), d);
-          if (best.size() > k) best.pop_back();
+          if (best_size < k) {
+            best_ptr[best_size++] = d;
+            if (best_size == k) std::make_heap(best_ptr, best_ptr + best_size);
+          } else if (d < best_ptr[0]) {
+            std::pop_heap(best_ptr, best_ptr + best_size);
+            best_ptr[best_size - 1] = d;
+            std::push_heap(best_ptr, best_ptr + best_size);
+          }
         }
         scored = end;
-        if (scored >= rerank || best.size() < k) continue;
+        if (scored >= rerank || best_size < k) continue;
         const double n = static_cast<double>(scored);
         const double mean = gap / n;
         const double spread = std::sqrt(std::max(0.0, gap_sq / n - mean * mean));
-        if (candidates[scored].distance + mean - options.rerank_z * spread > best.back()) break;
+        if (candidates[scored].distance + mean - options.rerank_z * spread > best_ptr[0]) break;
       }
       rerank = scored;
     } else {
-      for (std::size_t i = 0; i < rerank; ++i) prefetch(full_address(candidates[i].id));
-      for (std::size_t i = 0; i < rerank; ++i) candidates[i].distance = full_distance(query, candidates[i].id);
+      const std::size_t prime = std::min(rerank, kPrefetchAhead);
+      for (std::size_t i = 0; i < prime; ++i) prefetch_lines(full_address(candidates[i].id), rerank_lines);
+      for (std::size_t i = 0; i < rerank; ++i) {
+        if (i + kPrefetchAhead < rerank) prefetch_lines(full_address(candidates[i + kPrefetchAhead].id), rerank_lines);
+        candidates[i].distance = full_distance(query, candidates[i].id);
+      }
     }
     stats.distance_computations += rerank;
     stats.full_distance_computations += rerank;
-    std::sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(rerank),
-              [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; });
+    const std::size_t keep = std::min(k, rerank);
+    std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(keep),
+                      candidates.begin() + static_cast<std::ptrdiff_t>(rerank),
+                      [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; });
   }
 
   std::vector<SearchResult> results;
@@ -1914,6 +2246,7 @@ bool HnswIndex::get_vector(std::uint64_t label, float* out) const {
     if (it == label_to_id_.end()) return false;
     id = it->second;
   }
+  while (!is_ready(id)) std::this_thread::yield();
   if (has_full_vectors()) {
     std::vector<float> scratch;
     std::memcpy(out, full_floats(id, scratch), params_.dim * sizeof(float));
@@ -1982,8 +2315,9 @@ std::size_t HnswIndex::memory_bytes() const noexcept {
   if (full_) bytes += params_.max_elements * params_.dim * sizeof(float);
   if (half_) bytes += params_.max_elements * params_.dim * sizeof(std::uint16_t);
   bytes += nav_basis_.size() * sizeof(float);
-  bytes += params_.max_elements * (sizeof(std::uint64_t) + sizeof(std::int8_t) + sizeof(std::uint8_t) +
-                                   sizeof(std::mutex) + sizeof(std::unique_ptr<id_t[]>));
+  bytes += params_.max_elements * (sizeof(std::uint64_t) + sizeof(std::int8_t) + 2 * sizeof(std::uint8_t) +
+                                   sizeof(std::unique_ptr<id_t[]>));
+  bytes += kLockStripes * sizeof(PaddedMutex);
   const std::size_t count = size();
   for (std::size_t i = 0; i < count; ++i) {
     bytes += static_cast<std::size_t>(levels_[i]) * (1 + params_.M) * sizeof(id_t);
@@ -2066,7 +2400,7 @@ void HnswIndex::save(const std::string& path) const {
   }
 
   for (id_t id = 0; id < count; ++id) {
-    std::lock_guard lock(node_locks_[id]);
+    std::lock_guard lock(node_lock(id));
     if (rabitq()) {
       out.array(reinterpret_cast<const std::uint8_t*>(record(id)), rabitq_record_bytes());
     } else if (sq8()) {
@@ -2182,8 +2516,11 @@ std::unique_ptr<HnswIndex> HnswIndex::load(const std::string& path, std::size_t 
   const bool sq8_file = params.quantization == Quantization::SQ8;
   const bool rbq_file = params.quantization == Quantization::RaBitQ;
   if (rbq_file && !params.keep_vectors) throw std::runtime_error(path + ": corrupt header");
+  const std::size_t sq8_code_bytes =
+      params.code_bits == 4 ? sq4::bytes(params.nav_dim != 0 ? params.nav_dim : params.dim)
+                            : (params.nav_dim != 0 ? params.nav_dim : params.dim);
   const std::size_t per_node = (rbq_file  ? sizeof(rabitq::Factors) + rabitq::padded_dim(params.dim) / 8
-                                : sq8_file ? sizeof(float) + (params.nav_dim != 0 ? params.nav_dim : params.dim)
+                                : sq8_file ? sizeof(float) + sq8_code_bytes
                                            : params.dim * sizeof(float)) +
                                (1 + 2 * params.M) * sizeof(id_t) + sizeof(std::uint64_t) + 1;
   if (count > std::filesystem::file_size(path) / per_node) throw std::runtime_error(path + ": truncated");
@@ -2249,6 +2586,7 @@ std::unique_ptr<HnswIndex> HnswIndex::load(const std::string& path, std::size_t 
     } else if (!index->label_to_id_.emplace(index->labels_[id], id).second) {
       throw std::runtime_error(path + ": duplicate live label");
     }
+    index->ready_[id] = 1;
   }
 
   if (!index->links_are_valid(count)) throw std::runtime_error(path + ": corrupt neighbor list");
@@ -2327,7 +2665,7 @@ std::vector<std::uint8_t> HnswIndex::export_graph() const {
     }
   };
   for (id_t id = 0; id < count; ++id) {
-    std::lock_guard lock(node_locks_[id]);
+    std::lock_guard lock(node_lock(id));
     out.pod(labels_[id]);
     out.pod(levels_[id]);
     for (int layer = 0; layer <= levels_[id]; ++layer) links(links_of(id, layer));
@@ -2386,6 +2724,7 @@ std::unique_ptr<HnswIndex> HnswIndex::import_graph(const HnswParams& params, con
         list[i] = neighbor;
       }
     }
+    index->ready_[id] = 1;
   }
   if (!in.done()) throw std::runtime_error("graph: trailing bytes");
   if (!index->links_are_valid(count)) throw std::runtime_error("graph: link to a node not on that layer");

@@ -66,6 +66,8 @@ def test_delete_replace_and_persist(tmp_path):
     assert len(store.get_nodes(node_ids=["n3"])) == 1
     path = str(tmp_path / "store")
     store.persist(path)
+    assert (tmp_path / "store" / "index.epzero").exists()
+    assert not (tmp_path / "store" / "vectors.npy").exists()
     loaded = EpzeroVectorStore.from_persist_path(path)
     result = loaded.query(VectorStoreQuery(query_embedding=ns[10].embedding, similarity_top_k=1))
     assert result.ids == ["n10"]

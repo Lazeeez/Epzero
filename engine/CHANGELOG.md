@@ -23,6 +23,22 @@ uses version 2 and requires upgraded readers.
   Embedding output refuses overwrite and is published only after complete input succeeds.
 - Source and wheel distributions include the repository's MIT license text. Release CI verifies
   source-archive completeness and rebuilds/tests the archive with the optional adapter suites.
+- Engine search and SIMD optimizations (+7–19% QPS on interleaved A/B benchmarks with identical
+  results): 4-way unrolled AVX2/AVX-VNNI/AVX-512/F16C accumulators, zero-branch specialized
+  `search_layer` dispatch, 8-byte inline stack `Beam` with branchless binary search, transposed
+  PCA outlier projection (`nav_basis_t_`), sliding-window multi-line rerank prefetch with max-heap
+  early stopping and `partial_sort`, and sharded word-tracked `VisitedPool`.
+- Engine correctness, concurrency and memory fixes: release/acquire node publication (`ready_`)
+  preventing concurrent `add()`/`exact_search()`/`get_vector()` races; 8,192 cache-line-padded lock
+  stripes replacing per-node mutex arrays; contiguous `TombstoneBeam` eliminating the 1-tombstone
+  cliff; exact full-vector scanning for `FilterStrategy::Exact` on quantized/`nav_dim` indexes;
+  outlier splitting in `project_query()`; native C++ filtered BM25 (`TextIndex.search(filter=...)`
+  and `epzero.hybrid_search(filter=...)`); safe live `Index.add()`/`reserve()` growth with
+  `RecallGuard` attached; `SyncMode::Batch` and replica WAL pre-validation fixes; Windows-safe
+  atomic publication in `epzero-collection embed`; and removal of duplicate vector buffers and
+  load-time rebuilds across the LangChain, LlamaIndex and Haystack adapters.
+- Experimental cluster fixes: 256 MiB gRPC send/recv limits on peer snapshot channels and router
+  dials, thread-safe shard assignment status, context-aware write retries and graceful shutdown.
 
 Legacy and version-1 Collection snapshots remain readable. Upgrading their saved metadata is
 one-way for older clients: retain a coordinated backup before saving with this candidate.

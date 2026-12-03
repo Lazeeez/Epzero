@@ -323,6 +323,25 @@ TEST(Crc32c, KnownVector) {
   EXPECT_EQ(crc32c("123456789", 9), 0xE3069283u);
 }
 
+TEST_F(DatabaseTest, ReplicaApplyFailureDoesNotPoisonWal) {
+  HnswParams small = params();
+  small.max_elements = 4;
+  auto primary = Database::open((dir_ / "primary").string(), params());
+  auto replica = Database::open((dir_ / "replica").string(), small);
+
+  std::vector<LogRecord> batch;
+  for (std::size_t i = 0; i < 6; ++i) batch.push_back(primary->upsert(i, row(i)));
+  EXPECT_THROW(replica->apply(batch), std::length_error);
+  EXPECT_EQ(replica->size(), 0u);
+  EXPECT_EQ(replica->last_lsn(), 0u);
+
+  // Reopening the replica must not fail on poisoned WAL records.
+  replica.reset();
+  replica = Database::open((dir_ / "replica").string(), small);
+  EXPECT_EQ(replica->size(), 0u);
+  EXPECT_EQ(replica->last_lsn(), 0u);
+}
+
 #if !defined(__EMSCRIPTEN__) && !defined(_WIN32)  // fork() and kill -9
 // A real crash: a child process writes with fsync-per-write and reports each acknowledged label
 // through a pipe; the parent SIGKILLs it at a random moment. Every acknowledged write must be

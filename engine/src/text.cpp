@@ -212,12 +212,33 @@ TextIndex TextIndex::compacted() const {
 }
 
 std::vector<SearchResult> TextIndex::search(std::string_view query, std::size_t k) const {
+  return search_filtered(query, k, nullptr, 0);
+}
+
+std::vector<SearchResult> TextIndex::search_filtered(std::string_view query, std::size_t k,
+                                                     const std::uint64_t* allowed_labels,
+                                                     std::size_t allowed_count) const {
   auto tokens = terms(query);
   std::sort(tokens.begin(), tokens.end());
   tokens.erase(std::unique(tokens.begin(), tokens.end()), tokens.end());
 
   std::shared_lock lock(lock_);
   if (k == 0 || live_ == 0) return {};
+  const bool filtered = allowed_labels != nullptr;
+  if (filtered && allowed_count == 0) return {};
+  std::vector<std::uint64_t> allowed_bits;
+  if (filtered) {
+    allowed_bits.assign((docs_.size() + 63) / 64, 0);
+    std::size_t any = 0;
+    for (std::size_t i = 0; i < allowed_count; ++i) {
+      const auto it = slot_of_.find(allowed_labels[i]);
+      if (it == slot_of_.end()) continue;
+      const std::uint32_t slot = it->second;
+      allowed_bits[slot >> 6] |= std::uint64_t{1} << (slot & 63);
+      ++any;
+    }
+    if (any == 0) return {};
+  }
   const double n = static_cast<double>(live_);
   const double average = static_cast<double>(total_length_) / n;
   std::unordered_map<std::uint32_t, double> scores;
@@ -228,6 +249,7 @@ std::vector<SearchResult> TextIndex::search(std::string_view query, std::size_t 
     if (df == 0) continue;
     const double idf = std::log(1.0 + (n - df + 0.5) / (df + 0.5));  // never negative (Lucene's form)
     for (const Posting& p : postings_[it->second]) {
+      if (filtered && ((allowed_bits[p.doc >> 6] >> (p.doc & 63)) & 1u) == 0) continue;
       const Doc& doc = docs_[p.doc];
       if (!doc.live) continue;
       const double tf = p.tf;
@@ -370,9 +392,13 @@ std::vector<SearchResult> hybrid_search(const HnswIndex& vectors, const TextInde
   // directions needs its deeper re-rank, and an automatic one its calibrated beam width.
   const IndexProfile& profile = vectors.profile();
   const std::size_t ef = std::max(options.ef != 0 ? options.ef : profile.ef, candidates);
-  return fuse_rankings({vectors.search(query_vector, candidates, {.ef = ef, .rerank = profile.rerank, .rerank_z = profile.rerank_z}),
-                        text.search(query_text, candidates)},
-                       k, options.rrf_k, {options.vector_weight, options.text_weight});
+  const auto vec_hits = vectors.search(
+      query_vector, candidates,
+      {.ef = ef, .rerank = profile.rerank, .rerank_z = profile.rerank_z, .filter = options.filter});
+  const auto text_hits = options.allowed_labels != nullptr
+                             ? text.search_filtered(query_text, candidates, options.allowed_labels, options.allowed_count)
+                             : text.search(query_text, candidates);
+  return fuse_rankings({vec_hits, text_hits}, k, options.rrf_k, {options.vector_weight, options.text_weight});
 }
 
 }  // namespace epzero

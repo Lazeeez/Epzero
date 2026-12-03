@@ -17,6 +17,7 @@
 #include <fstream>
 #include <functional>
 #include <stdexcept>
+#include <unordered_set>
 
 #include "epzero/parallel.h"
 
@@ -365,7 +366,7 @@ std::vector<LogRecord> Database::upsert_batch(const std::uint64_t* labels, const
     records[i] = {LogRecord::Type::Upsert, lsn_ + 1 + i, labels[i], std::vector<float>(v, v + params_.dim)};
     frame(bytes, records[i]);
   }
-  append(bytes, options_.sync != SyncMode::None);  // one write, one fsync for the whole batch
+  append(bytes, options_.sync == SyncMode::Always);  // one write; SyncMode::Batch fsyncs on flush()/checkpoint()
   lsn_ += n;
 
   // Replaced vectors become tombstones before any slot is reclaimed, so the batch always fits.
@@ -401,17 +402,41 @@ void Database::apply(const std::vector<LogRecord>& records) {
   if (records.empty()) return;
   std::lock_guard lock(write_lock_);
   std::vector<std::uint8_t> bytes;
-  for (std::size_t i = 0; i < records.size(); ++i) {
-    if (records[i].lsn != lsn_ + 1 + i) {
-      throw std::runtime_error("replica out of sync: expected lsn " + std::to_string(lsn_ + 1 + i) + ", got " +
-                               std::to_string(records[i].lsn));
+  // Validate sequence numbers, dimensions, training state, and capacity BEFORE logging so a
+  // rejected replication batch can never leave a poison record in wal.log.
+  {
+    std::shared_lock shared(index_lock_);
+    bool has_valid_upsert = false;
+    std::unordered_set<std::uint64_t> simulated_added;
+    std::unordered_set<std::uint64_t> simulated_removed;
+    for (std::size_t i = 0; i < records.size(); ++i) {
+      const LogRecord& r = records[i];
+      if (r.lsn != lsn_ + 1 + i) {
+        throw std::runtime_error("replica out of sync: expected lsn " + std::to_string(lsn_ + 1 + i) + ", got " +
+                                 std::to_string(r.lsn));
+      }
+      if (r.type == LogRecord::Type::Upsert) {
+        if (r.vector.size() != params_.dim) {
+          throw std::invalid_argument("replicated vector has the wrong dimension");
+        }
+        if (std::all_of(r.vector.begin(), r.vector.end(), [](float v) { return std::isfinite(v); })) {
+          has_valid_upsert = true;
+          simulated_removed.erase(r.label);
+          if (!index_->contains(r.label)) simulated_added.insert(r.label);
+        }
+      } else {
+        simulated_added.erase(r.label);
+        if (index_->contains(r.label)) simulated_removed.insert(r.label);
+      }
+      frame(bytes, r);
     }
-    if (records[i].type == LogRecord::Type::Upsert && records[i].vector.size() != params_.dim) {
-      throw std::invalid_argument("replicated vector has the wrong dimension");
+    if (has_valid_upsert && !index_->trained()) {
+      throw std::logic_error("a quantized database must be trained before applying upserts");
     }
-    frame(bytes, records[i]);
+    const std::size_t live_after = index_->live_count() + simulated_added.size() - simulated_removed.size();
+    if (live_after > params_.max_elements) throw std::length_error("database is full");
   }
-  append(bytes, options_.sync != SyncMode::None);
+  append(bytes, options_.sync == SyncMode::Always);
   for (const LogRecord& record : records) apply_record(record);
   lsn_ += records.size();
   maybe_checkpoint();
@@ -432,9 +457,13 @@ std::optional<std::vector<LogRecord>> Database::records_since(std::uint64_t lsn)
 std::pair<std::uint64_t, std::string> Database::export_snapshot() {
   std::lock_guard lock(write_lock_);
   checkpoint_locked();
-  std::ifstream in(snapshot_path(dir_, lsn_), std::ios::binary);
-  std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  if (!in.good() && !in.eof()) throw std::runtime_error("cannot read snapshot");
+  const fs::path path = snapshot_path(dir_, lsn_);
+  const auto file_size = static_cast<std::size_t>(fs::file_size(path));
+  std::ifstream in(path, std::ios::binary);
+  std::string bytes(file_size, '\0');
+  if (file_size > 0 && !in.read(bytes.data(), static_cast<std::streamsize>(file_size))) {
+    throw std::runtime_error("cannot read snapshot");
+  }
   return {lsn_, std::move(bytes)};
 }
 

@@ -112,5 +112,23 @@ TEST(Metadata, ConcurrentWritesAndReads) {
   EXPECT_EQ(m.select({{.field = "t", .any_of = {std::int64_t{0}}}}).size(), 2000u - 667);
 }
 
+TEST(Metadata, CompoundSelectiveAndBroadRangeMatchesBruteForce) {
+  MetadataIndex m;
+  for (std::uint64_t i = 0; i < 1000; ++i) {
+    m.set(i, {{"group", std::int64_t(i % 50)}, {"score", static_cast<double>(i)}, {"flag", (i % 4) != 0}});
+  }
+  // Broad range (score >= 100) + selective equality (group == 7) + negation (flag != false)
+  const auto got = m.select({
+      {.field = "score", .min = 100.0},
+      {.field = "group", .any_of = {std::int64_t{7}}},
+      {.field = "flag", .any_of = {false}, .negate = true},
+  });
+  std::vector<std::uint64_t> expected;
+  for (std::uint64_t i = 0; i < 1000; ++i) {
+    if (i >= 100 && (i % 50) == 7 && (i % 4) != 0) expected.push_back(i);
+  }
+  EXPECT_EQ(got, expected);
+}
+
 }  // namespace
 }  // namespace epzero

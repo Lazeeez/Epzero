@@ -25,10 +25,27 @@ RecallMonitor::~RecallMonitor() {
 void RecallMonitor::observe(const float* query, std::size_t k, const std::vector<SearchResult>& results,
                             const SearchFilter* filter, const std::string& segment) {
   if (period_ == 0 || k == 0 || seen_.fetch_add(1, std::memory_order_relaxed) % period_ != 0) return;
-  Pending pending{std::vector<float>(query, query + index_.params().dim), k, {}, std::nullopt, segment};
+  auto owned = filter != nullptr ? std::make_shared<const SearchFilter>(*filter) : nullptr;
+  Pending pending{std::vector<float>(query, query + index_.params().dim), k, {}, std::move(owned), segment};
   pending.returned.reserve(results.size());
   for (const auto& r : results) pending.returned.push_back(r.label);
-  if (filter != nullptr) pending.filter = *filter;  // the caller's filter may not outlive the check
+  {
+    std::lock_guard lock(mutex_);
+    if (queue_.size() >= options_.queue) {
+      dropped_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    queue_.push_back(std::move(pending));
+  }
+  wake_.notify_one();
+}
+
+void RecallMonitor::observe(const float* query, std::size_t k, const std::vector<SearchResult>& results,
+                            std::shared_ptr<const SearchFilter> filter, const std::string& segment) {
+  if (period_ == 0 || k == 0 || seen_.fetch_add(1, std::memory_order_relaxed) % period_ != 0) return;
+  Pending pending{std::vector<float>(query, query + index_.params().dim), k, {}, std::move(filter), segment};
+  pending.returned.reserve(results.size());
+  for (const auto& r : results) pending.returned.push_back(r.label);
   {
     std::lock_guard lock(mutex_);
     if (queue_.size() >= options_.queue) {
@@ -51,13 +68,17 @@ void RecallMonitor::run() {
       queue_.pop_front();
       busy_ = true;
     }
-    const SearchFilter* filter = job.filter ? &*job.filter : nullptr;
+    const SearchFilter* filter = job.filter.get();
+    // Hold the caller's shared index lock (if provided) so concurrent index growth/reserve waits cleanly.
+    std::shared_lock<std::shared_mutex> index_guard;
+    if (options_.index_lock != nullptr) index_guard = std::shared_lock<std::shared_mutex>(*options_.index_lock);
     // The reference re-scores its whole beam exactly: with a walk on principal directions the default
     // re-rank (2 x k) would leave the "truth" itself approximate.
     const auto exact = options_.reference_ef == 0
                            ? index_.exact_search(job.query.data(), job.k, filter)
                            : index_.search(job.query.data(), job.k,
                                            {.ef = options_.reference_ef, .rerank = options_.reference_ef, .filter = filter});
+    if (index_guard.owns_lock()) index_guard.unlock();
     std::size_t hits = 0;
     for (const auto& truth : exact) {
       if (std::find(job.returned.begin(), job.returned.end(), truth.label) != job.returned.end()) ++hits;
@@ -87,11 +108,21 @@ RecallEstimate RecallMonitor::estimate_locked(const std::deque<double>& window) 
   for (const double r : window) sum += r;
   const double n = static_cast<double>(window.size());
   const double p = sum / n;
-  // Wilson score interval: sound near 0 and 1, where recall estimates live (a normal interval
-  // would collapse to zero width when every sample is perfect).
+  // Empirical-variance interval with Wilson boundary correction: uses the observed per-query
+  // variance for continuous recall@k values in [0, 1] instead of inflating to Bernoulli p(1-p),
+  // while preserving non-degenerate Wilson bounds when every sample is 0 or 1.
+  double var = p * (1.0 - p);
+  if (window.size() > 1) {
+    double sq = 0.0;
+    for (const double r : window) {
+      const double diff = r - p;
+      sq += diff * diff;
+    }
+    var = sq / static_cast<double>(window.size() - 1);
+  }
   const double z2 = options_.z * options_.z;
   const double center = (p + z2 / (2 * n)) / (1 + z2 / n);
-  const double half = options_.z * std::sqrt(p * (1 - p) / n + z2 / (4 * n * n)) / (1 + z2 / n);
+  const double half = options_.z * std::sqrt(var / n + z2 / (4 * n * n)) / (1 + z2 / n);
   out.recall = p;
   out.lower = std::max(0.0, center - half);
   out.upper = std::min(1.0, center + half);
@@ -130,30 +161,39 @@ void RecallMonitor::on_sample(std::function<void(const std::string& segment)> ca
 
 RecallGuard::RecallGuard(const HnswIndex& index, Options options)
     : index_(index), options_(options), monitor_(index, options.monitor) {
+  for (auto& s : states_) s.ef.store(options_.initial_ef, std::memory_order_relaxed);
   monitor_.on_sample([this](const std::string& segment) { adjust(segment); });
 }
 
-std::string RecallGuard::segment_of(const SearchFilter* filter) {
-  if (filter == nullptr) return "unfiltered";
+std::size_t RecallGuard::segment_index(const SearchFilter* filter) noexcept {
+  if (filter == nullptr) return 0;
   // Bands by decade of selectivity: within a band, recall at a given ef behaves alike.
   const double s = filter->selectivity();
-  if (s >= 0.5) return "filtered: over 50%";
-  if (s >= 0.1) return "filtered: 10-50%";
-  if (s >= 0.01) return "filtered: 1-10%";
-  return "filtered: under 1%";
+  if (s >= 0.5) return 1;
+  if (s >= 0.1) return 2;
+  if (s >= 0.01) return 3;
+  return 4;
 }
 
-RecallGuard::State& RecallGuard::state(const std::string& segment) {
-  std::lock_guard lock(states_lock_);
-  auto& slot = states_[segment];
-  if (!slot) slot = std::make_unique<State>(options_.initial_ef);
-  return *slot;
+const char* RecallGuard::segment_name(std::size_t idx) noexcept {
+  static constexpr const char* kNames[kNumSegments] = {
+      "unfiltered",
+      "filtered: over 50%",
+      "filtered: 10-50%",
+      "filtered: 1-10%",
+      "filtered: under 1%",
+  };
+  return kNames[idx];
 }
+
+std::string RecallGuard::segment_of(const SearchFilter* filter) { return segment_name(segment_index(filter)); }
 
 std::vector<SearchResult> RecallGuard::search(const float* query, std::size_t k, const SearchFilter* filter,
                                               SearchStats* stats) {
-  const std::string segment = segment_of(filter);
-  const std::size_t ef = state(segment).ef.load(std::memory_order_relaxed);
+  const std::size_t idx = segment_index(filter);
+  State& s = states_[idx];
+  if (!s.active.load(std::memory_order_relaxed)) s.active.store(true, std::memory_order_relaxed);
+  const std::size_t ef = s.ef.load(std::memory_order_relaxed);
   // Patience at a third of the cap: the best trade-off measured on GloVe-100 (the cap then only
   // stops the hardest queries).
   const std::size_t patience = options_.per_query && filter == nullptr ? std::max<std::size_t>(1, ef / 3) : 0;
@@ -161,14 +201,34 @@ std::vector<SearchResult> RecallGuard::search(const float* query, std::size_t k,
   const IndexProfile& profile = index_.profile();
   auto results = index_.search(query, k, {.ef = ef, .patience = patience, .rerank = profile.rerank,
                                           .rerank_z = profile.rerank_z, .stats = stats, .filter = filter});
-  monitor_.observe(query, k, results, filter, segment);
+  monitor_.observe(query, k, results, filter, segment_name(idx));
+  return results;
+}
+
+std::vector<SearchResult> RecallGuard::search(const float* query, std::size_t k,
+                                              std::shared_ptr<const SearchFilter> filter, SearchStats* stats) {
+  const SearchFilter* raw = filter.get();
+  const std::size_t idx = segment_index(raw);
+  State& s = states_[idx];
+  if (!s.active.load(std::memory_order_relaxed)) s.active.store(true, std::memory_order_relaxed);
+  const std::size_t ef = s.ef.load(std::memory_order_relaxed);
+  const std::size_t patience = options_.per_query && raw == nullptr ? std::max<std::size_t>(1, ef / 3) : 0;
+  const IndexProfile& profile = index_.profile();
+  auto results = index_.search(query, k, {.ef = ef, .patience = patience, .rerank = profile.rerank,
+                                          .rerank_z = profile.rerank_z, .stats = stats, .filter = raw});
+  monitor_.observe(query, k, results, std::move(filter), segment_name(idx));
   return results;
 }
 
 void RecallGuard::adjust(const std::string& segment) {
   const RecallEstimate e = monitor_.estimate(segment);
   if (e.samples < options_.min_samples) return;
-  State& s = state(segment);
+  std::size_t idx = 0;
+  for (; idx < kNumSegments; ++idx) {
+    if (segment == segment_name(idx)) break;
+  }
+  if (idx == kNumSegments) return;
+  State& s = states_[idx];
   const std::size_t ef = s.ef.load(std::memory_order_relaxed);
   std::size_t next = ef;
   // Widen as soon as measured recall falls short; narrow only when even the interval's lower end
@@ -187,10 +247,11 @@ void RecallGuard::adjust(const std::string& segment) {
 
 std::vector<RecallGuard::Segment> RecallGuard::report() const {
   std::vector<Segment> out;
-  std::lock_guard lock(states_lock_);
-  for (const auto& [name, s] : states_) {
-    out.push_back({name, s->ef.load(std::memory_order_relaxed), s->changes.load(std::memory_order_relaxed),
-                   monitor_.estimate(name)});
+  for (std::size_t idx = 0; idx < kNumSegments; ++idx) {
+    if (!states_[idx].active.load(std::memory_order_relaxed)) continue;
+    const std::string name = segment_name(idx);
+    out.push_back({name, states_[idx].ef.load(std::memory_order_relaxed),
+                   states_[idx].changes.load(std::memory_order_relaxed), monitor_.estimate(name)});
   }
   return out;
 }

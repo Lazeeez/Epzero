@@ -293,7 +293,13 @@ func (r *Router) writeToPrimary(ctx context.Context, shard int,
 		} else {
 			err = fmt.Errorf("primary %s is down", s.Primary)
 		}
-		time.Sleep(time.Duration(500*(attempt+1)) * time.Millisecond)
+		timer := time.NewTimer(time.Duration(500*(attempt+1)) * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false, ctx.Err()
+		case <-timer.C:
+		}
 	}
 	return false, err
 }

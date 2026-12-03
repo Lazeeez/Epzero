@@ -16,7 +16,7 @@ import (
 // DialGRPC connects (lazily) to a data node over gRPC. It is the default Config.Dial.
 func DialGRPC(nc NodeConfig) (Node, error) {
 	conn, err := grpc.NewClient(nc.Addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20), grpc.MaxCallSendMsgSize(256<<20)))
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(256<<20), grpc.MaxCallSendMsgSize(256<<20)))
 	if err != nil {
 		return nil, err
 	}

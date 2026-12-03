@@ -194,17 +194,84 @@ std::vector<std::uint64_t> MetadataIndex::select(const std::vector<MetaCondition
     std::sort(all.begin(), all.end());
     return all;
   }
-  std::vector<std::vector<std::uint64_t>> parts;
-  parts.reserve(conditions.size());
-  for (const MetaCondition& c : conditions) parts.push_back(select_one(c));
-  // Intersect smallest first, so the running result only shrinks.
-  std::sort(parts.begin(), parts.end(), [](const auto& a, const auto& b) { return a.size() < b.size(); });
-  std::vector<std::uint64_t> result = std::move(parts[0]);
+  const auto estimate = [&](const MetaCondition& c) -> std::size_t {
+    const auto f = fields_.find(c.field);
+    if (f == fields_.end()) return 0;
+    const Field& field = f->second;
+    if (!c.any_of.empty() && !c.negate) {
+      std::size_t total = 0;
+      for (const MetaValue& value : c.any_of) {
+        if (const auto v = field.by_value.find(key_of(value)); v != field.by_value.end()) total += v->second.size();
+      }
+      return total;
+    }
+    return field.labels.size();
+  };
+  const auto matches_value = [](const MetaValue& val, const MetaCondition& c) -> bool {
+    const bool ranged = c.min.has_value() || c.max.has_value();
+    const auto in_range = [&](double x) {
+      if (std::isnan(x)) return false;
+      if (c.min && (c.min_exclusive ? !(x > *c.min) : !(x >= *c.min))) return false;
+      if (c.max && (c.max_exclusive ? !(x < *c.max) : !(x <= *c.max))) return false;
+      return true;
+    };
+    bool matched = false;
+    if (!c.any_of.empty()) {
+      const std::string vk = key_of(val);
+      for (const MetaValue& cand : c.any_of) {
+        if (ranged) {
+          const auto num = number_of(cand);
+          if (!num || !in_range(*num)) continue;
+        }
+        if (key_of(cand) == vk) {
+          matched = true;
+          break;
+        }
+      }
+    } else if (ranged) {
+      const auto num = number_of(val);
+      matched = num.has_value() && in_range(*num);
+    } else {
+      matched = true;  // field is present
+    }
+    return c.negate ? !matched : matched;
+  };
+
+  std::vector<std::pair<std::size_t, std::size_t>> order;
+  order.reserve(conditions.size());
+  for (std::size_t i = 0; i < conditions.size(); ++i) {
+    const std::size_t est = estimate(conditions[i]);
+    if (est == 0) return {};  // short-circuit: missing field or empty equality set
+    order.emplace_back(est, i);
+  }
+  std::sort(order.begin(), order.end());
+
+  std::vector<std::uint64_t> result = select_one(conditions[order[0].second]);
   std::vector<std::uint64_t> next;
-  for (std::size_t i = 1; i < parts.size() && !result.empty(); ++i) {
-    next.clear();
-    std::set_intersection(result.begin(), result.end(), parts[i].begin(), parts[i].end(), std::back_inserter(next));
-    result.swap(next);
+  for (std::size_t i = 1; i < order.size() && !result.empty(); ++i) {
+    const MetaCondition& c = conditions[order[i].second];
+    // When the surviving candidate set is much smaller than the next predicate's cardinality,
+    // test each candidate directly against its row instead of materializing and sorting a huge set.
+    if (result.size() * 4 < order[i].first) {
+      next.clear();
+      next.reserve(result.size());
+      for (const std::uint64_t label : result) {
+        const auto row = rows_.find(label);
+        if (row == rows_.end()) continue;
+        for (const auto& [name, val] : row->second) {
+          if (name == c.field) {
+            if (matches_value(val, c)) next.push_back(label);
+            break;
+          }
+        }
+      }
+      result.swap(next);
+    } else {
+      const auto part = select_one(c);
+      next.clear();
+      std::set_intersection(result.begin(), result.end(), part.begin(), part.end(), std::back_inserter(next));
+      result.swap(next);
+    }
   }
   return result;
 }
