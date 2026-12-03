@@ -48,6 +48,11 @@ The same engine runs on three targets: native (benchmarks and servers),
 WebAssembly (a live, in-browser demo) and a sharded, replicated cluster (C++
 data nodes behind a Go router).
 
+## Editions
+
+- **Epzero Open Source (this repository, MIT):** The complete C++20 HNSW engine, 8-bit & 4-bit quantization, principal-direction traversal, `epzero.build` auto-configuration, Recall Guard, hybrid BM25 + vector search, `epzero.ir`, LangChain / LlamaIndex / Haystack adapters, WebAssembly demo, and Go cluster (`pip install epzero`).
+- **Epzero Pro (Proprietary):** The commercial edition adding **`SAH-SQ4`** — our proprietary coupled subspace-rotated 4-bit quantization engine built for high-dimensional in-distribution and cross-modal out-of-distribution workloads (faster index builds, lower memory footprint, and higher QPS at equal high recall) with a drop-in `epzero` Python API. Commercial and academic evaluation licenses: **licensing@epzero.dev**.
+
 **[Live demo →](https://epzero.dev/)** The engine compiled to
 WebAssembly (SIMD128 + threads), running entirely in your browser:
 - **[Landing page](https://epzero.dev/).** The engine loads the
@@ -804,5 +809,7 @@ dedicated-server runs are in [`scripts/pace/`](scripts/pace/).
 
 ## License
 
-The code is under the [MIT License](LICENSE). The demo's photos are not: each keeps its own
+Epzero Open Source (this repository) is licensed under the [MIT License](LICENSE). The demo's photos are not: each keeps its own
 license from its author (credited, with a link to the source, wherever a photo is shown).
+
+**Epzero Pro** (proprietary `SAH-SQ4` edition) is maintained and licensed separately. For commercial or evaluation licensing, contact **licensing@epzero.dev**.

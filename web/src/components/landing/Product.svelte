@@ -50,8 +50,9 @@
       {/each}
       <article class="card tile install" use:reveal={0.24} use:spotlight>
         <div>
-          <span class="kicker">Linux · macOS · Windows · Python 3.10–3.13</span>
+          <span class="kicker">Open Source (MIT) · Linux · macOS · Windows · Python 3.10–3.13</span>
           <code><span aria-hidden="true">$ </span>pip install epzero</code>
+          <p class="pro-note">Need proprietary <strong>SAH-SQ4</strong> for high-dimensional or cross-modal OOD search? <a href={router.href("download", "#editions")}>Compare Epzero Pro →</a></p>
         </div>
         <a class="btn btn-primary" href={router.href("download")}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 19h14" /></svg>
@@ -136,6 +137,19 @@
   }
   .install code span {
     color: var(--muted);
+  }
+  .pro-note {
+    margin: 2px 0 0;
+    color: var(--text-2);
+    font-size: 13.5px;
+    line-height: 1.5;
+  }
+  .pro-note a {
+    color: var(--accent-strong);
+    font-weight: 500;
+  }
+  .pro-note a:hover {
+    text-decoration: underline;
   }
   .install .btn svg {
     width: 17px;

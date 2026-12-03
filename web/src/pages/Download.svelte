@@ -380,6 +380,38 @@ epzero-collection prune ./documents --keep 2 --apply`,
     </p>
   </section>
 
+  <section id="editions" class="container block" aria-labelledby="editions-title">
+    <h2 id="editions-title" class="block-title" use:reveal>Editions</h2>
+    <p class="caption lead" use:reveal>
+      Epzero is open-core: the full 1.0 engine is MIT-licensed on PyPI, while <strong>Epzero Pro</strong> adds our proprietary
+      <code>SAH-SQ4</code> engine for demanding high-dimensional and cross-modal workloads.
+    </p>
+    <div class="editions">
+      <article class="card edition" use:reveal use:spotlight>
+        <span class="tag now">Open Source · MIT</span>
+        <h3>Epzero</h3>
+        <p>
+          Full C++20 HNSW engine with 8-bit and 4-bit quantization, principal-direction walk, <code>epzero.build</code> auto-configuration,
+          Recall Guard, filtered hybrid BM25 search, <code>epzero.ir</code>, and LangChain / LlamaIndex / Haystack stores.
+        </p>
+        <p class="edition-meta"><code>pip install epzero</code> · Source on GitHub</p>
+      </article>
+      <article class="card edition pro" use:reveal={0.08} use:spotlight>
+        <span class="tag next">Proprietary · Commercial</span>
+        <h3>Epzero Pro</h3>
+        <p>
+          Everything in Epzero Open Source plus the proprietary <strong>SAH-SQ4</strong> coupled subspace-rotated 4-bit quantization engine,
+          fast 4-bit graph construction, FP16 reranking, and unified high-recall cross-modal out-of-distribution search—drop-in compatible with
+          the <code>epzero</code> Python API.
+        </p>
+        <div class="edition-cta">
+          <a class="btn btn-primary" href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20Licensing">Request commercial license</a>
+          <span class="edition-meta">licensing@epzero.dev</span>
+        </div>
+      </article>
+    </div>
+  </section>
+
   <section class="container block next-steps" aria-label="Where to go next">
     <div class="card panel ctas" use:reveal use:spotlight>
       <div>
@@ -638,6 +670,44 @@ epzero-collection prune ./documents --keep 2 --apply`,
   td.best .score {
     color: var(--accent-strong);
   }
+  .editions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+  .edition {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 26px;
+  }
+  .edition.pro {
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  }
+  .edition h3 {
+    margin: 2px 0 0;
+    font-size: 22px;
+    line-height: 1.2;
+  }
+  .edition p {
+    margin: 0;
+    color: var(--text-2);
+    font-size: 14.5px;
+    line-height: 1.65;
+  }
+  .edition-meta {
+    margin-top: auto;
+    color: var(--muted);
+    font: 500 12.5px var(--mono);
+  }
+  .edition-cta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px 16px;
+    margin-top: auto;
+    padding-top: 8px;
+  }
   .ctas {
     display: flex;
     flex-wrap: wrap;
@@ -666,7 +736,8 @@ epzero-collection prune ./documents --keep 2 --apply`,
     }
   }
   @media (max-width: 640px) {
-    .features {
+    .features,
+    .editions {
       grid-template-columns: 1fr;
     }
     .install {
