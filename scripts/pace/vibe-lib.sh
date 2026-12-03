@@ -8,7 +8,7 @@
 EPZERO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export EPZERO_ROOT
 # VIBE, pinned. vibe-env.sh checks it out here and adds Epzero's entry from vibe/epzero.
-VIBE_COMMIT=d2c94d480d7577fccaf20fb74366e4194a9a6e01
+VIBE_COMMIT=f6618700f07c6b78d146ec90abaf69c42b75b16c
 VIBE_DIR="$EPZERO_ROOT/.vibe/vibe"
 # Epzero, the plain-HNSW reference, and the methods it has not been measured against:
 #   glass   graph on SQ8/SQ4 codes          rabitq  SymphonyQG, HNSW-RaBitQ, IVF-RaBitQ

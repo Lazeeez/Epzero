@@ -22,8 +22,12 @@ VENV="$EPZERO_ROOT/.pace-bench"
 [ -x "$VENV/bin/python" ] || { echo "set up first: bash scripts/pace/bench-env.sh"; exit 1; }
 [ -f data/sift/sift_base.fvecs ] || { echo "download first: scripts/download_sift1m.sh"; exit 1; }
 
-# hnswlib, compiled for this node's CPU (-march=native), as it would be when installed on it.
+# hnswlib compiles with -march=native on this node; Epzero installs from this checkout.
+exec 9>"$VENV/.install.lock"
+flock 9
 "$VENV/bin/pip" install --quiet --no-index --no-build-isolation --no-deps --force-reinstall "$VENV"/src/hnswlib-*.tar.gz
+"$VENV/bin/pip" install --quiet --no-deps --force-reinstall "$EPZERO_ROOT/engine"
+flock -u 9
 
 OUT=pace-results/gold6226
 CACHE=data/indexes/compare-gold6226

@@ -292,7 +292,7 @@ epzero-collection prune ./documents --keep 2 --apply`,
       </button>
     </div>
     <p class="release">
-      <span class="tag next">1.0</span> on main (0.6.0 on PyPI until v1.0.0 is tagged), for Linux, macOS and Windows. The <span class="tag next">1.0</span> tags mark what it adds.
+      <span class="tag next">1.0.0</span> on PyPI now, for Linux, macOS and Windows. The <span class="tag next">1.0</span> tags mark what it adds.
     </p>
   </header>
 

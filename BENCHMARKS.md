@@ -23,9 +23,8 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r bench/requirements.txt
 ```
 
-This installs the pinned released Epzero wheel (`0.6.0` until `1.0.0` is published on PyPI; run
-`pip install ./engine` to benchmark `main` / `1.0.0` directly from source) and the libraries it is
-compared with, at the versions these steps were checked with. Glass is published only as source. To include it:
+This installs the pinned released Epzero wheel (`1.0.0`; run `pip install ./engine` to benchmark an
+unreleased checkout directly from source) and the libraries it is compared with, at the versions these steps were checked with. Glass is published only as source. To include it:
 
 ```bash
 git clone --depth 1 https://github.com/zilliztech/pyglass.git /tmp/pyglass

@@ -59,7 +59,7 @@ class Epzero(BaseANN):
 
     def get_additional(self):
         # HDF5 attributes accept scalar strings. The stored plan's threads field is a
-        # reload default in 0.6.0, not build provenance; record actual adapter limits separately.
+        # reload default, not build provenance; record actual adapter limits separately.
         return {"epzero_version": epzero.__version__, "epzero_plan": json.dumps(
             dataclasses.asdict(self.index.plan), sort_keys=True), "epzero_learning_queries": self.learn_count,
             "epzero_learning_seed": 0, "epzero_learning_limit": LEARN_SAMPLE,

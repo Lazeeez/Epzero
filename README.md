@@ -108,17 +108,17 @@ The site works in Chrome, Edge, Firefox and Safari (16.4+), on desktop and
 mobile, and offline after one visit. Browsers without WebGL get everything but
 the 3D view; browsers too old for WebAssembly SIMD get a clear explanation.
 
-> **Status:** `1.0.0` is prepared on `main` (December 2026; `0.6.0` remains the latest
-> published PyPI wheel until `v1.0.0` is tagged after multi-OS CI). It establishes the
-> [Python 1.0 compatibility contract](docs/python-1.0-contract.md), adds durable atomic
-> `epzero.ir.Collection` snapshots with live-only metadata, compaction (`--shrink-capacity`)
-> and the `epzero-collection` CLI (including local batched `embed`), native filtered BM25 and
-> hybrid search (`TextIndex.search(filter=...)`, `hybrid_search(..., filter=...)`), live
-> index growth while `RecallGuard` is attached, 4-way SIMD and zero-branch search hot-path
-> optimizations (+7–19% QPS on local interleaved A/B benchmarks), striped writer locks,
-> contiguous `TombstoneBeam` deletion search, and lean zero-duplicate-vector adapters for
-> LangChain, LlamaIndex and Haystack ([changelog](engine/CHANGELOG.md)). Next: tag and
-> publish `v1.0.0` on PyPI, submit to VIBE on `1.0.0`, and close the remaining `k = 100`
+> **Status:** `1.0.0` is live on PyPI (December 2026) — the first stable release. It
+> establishes the [Python 1.0 compatibility contract](docs/python-1.0-contract.md), adds
+> durable atomic `epzero.ir.Collection` snapshots with live-only metadata, compaction
+> (`--shrink-capacity`) and the `epzero-collection` CLI (including local batched `embed`),
+> native filtered BM25 and hybrid search (`TextIndex.search(filter=...)`,
+> `hybrid_search(..., filter=...)`), live index growth while `RecallGuard` is attached,
+> 4-way SIMD and zero-branch search hot-path optimizations (+7–19% QPS on local interleaved
+> A/B benchmarks), striped writer locks, contiguous `TombstoneBeam` deletion search, and
+> lean zero-duplicate-vector adapters for LangChain, LlamaIndex and Haystack
+> ([changelog](engine/CHANGELOG.md)). Next: run `1.0.0` PACE server benchmarks and VIBE
+> container validation, submit the upstream VIBE PR, and close the remaining `k = 100`
 > text-embedding gap against Glass's 4-bit walk. The cluster is built and tested in CI on
 > every push; its cloud deployment is on hold. See the [roadmap](#roadmap).
 
@@ -799,8 +799,8 @@ dedicated-server runs are in [`scripts/pace/`](scripts/pace/).
 22. ✅ (0.5) Modern and out-of-distribution datasets from VIBE on two CPUs (round 8), and `check_queries` for query shift; `requantize` for drift in the 8-bit codes
 23. ✅ (0.5) Retrieval evaluation (`epzero.ir`): TREC runs, trec_eval-exact measures, BEIR, English stemming; released as 0.5.0 with a download page on the site
 24. ✅ (0.6) Growing-index link maintenance (`extra_backlinks`, `refine_links(first=...)`), opt-in 4-bit codes (`code_bits=4`), measured direction/walk selection (`measure_nav`, `check_walk`), deeper re-rank at k = 100, F16C 16-bit builds, and clear input validation; released as 0.6.0
-25. ✅ (1.0 on `main`) Python 1.0 compatibility contract, atomic generation-based `Collection` snapshots with live-only v2 metadata, compaction (`--shrink-capacity`) and `epzero-collection` CLI; engine/SIMD hot-path optimizations (+7–19% QPS on local interleaved A/B runs), concurrency/durability/cluster bug fixes, native filtered BM25/hybrid search, live growth with `RecallGuard` attached, and zero-duplicate-vector framework adapters
-26. Next: publish `v1.0.0` wheels/sdist to PyPI after multi-OS CI, run `1.0.0` VIBE validation on PACE and submit the upstream VIBE PR, and close the remaining `k = 100` text-embedding gap against Glass's 4-bit walk
+25. ✅ (1.0) Python 1.0 compatibility contract, atomic generation-based `Collection` snapshots with live-only v2 metadata, compaction (`--shrink-capacity`) and `epzero-collection` CLI; engine/SIMD hot-path optimizations (+7–19% QPS on local interleaved A/B runs), concurrency/durability/cluster bug fixes, native filtered BM25/hybrid search, live growth with `RecallGuard` attached, and zero-duplicate-vector framework adapters; released on PyPI as `1.0.0`
+26. Next: run `1.0.0` PACE server benchmarks and VIBE container validation, submit the upstream VIBE PR on `1.0.0`, and close the remaining `k = 100` text-embedding gap against Glass's 4-bit walk
 
 ## License
 
