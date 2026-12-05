@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased (branch `nav-rotate`, not merged)
+
+- **`nav_rotate` (opt-in):** `epzero.build(..., nav_rotate=True)` (C++: `HnswParams::nav_rotate`) expresses the
+  principal directions in a random orthonormal basis of the same subspace, so every code has about the same variance.
+  With per-dimension code ranges, a dot product's code error grows with sum_i E[q_i^2] range_i^2; equal variances
+  minimize it (Cauchy-Schwarz). The rotation is folded into the stored directions: free at query time, no file-format
+  change (the rotated directions are what is saved), older readers load the index.
+  - Measured (laptop, AVX2, 300k-vector samples, one thread, QPS interpolated at each recall): 4-bit walks on
+    rotated directions are 1.06-1.43x faster than on plain ones (GIST 3.2x, and it then reaches recall 0.95-0.98,
+    which plain 4-bit codes never do; arXiv reaches 0.99). The 4-bit error reduction matched the prediction on AG News,
+    arXiv, COCO and GIST (e.g. GIST 24.1x predicted, 23.9x measured).
+  - Trade-offs: rotated 4-bit walks were still 0.81-0.87x as fast as the default 8-bit walk on that CPU, and rotation
+    slightly slows 8-bit walks (0.95-1.0x: their code error is already negligible, and spreading a query's weight
+    weakens the exact float scoring of its largest coordinates). Full-dimension walks (no principal directions) are
+    unchanged; rotating them would need a transform at query time. The flag itself is not saved, so a loaded index's
+    `plan.nav_rotate` reads False although its directions are rotated (its build note is kept).
+  - Status: opt-in until round 17 (`scripts/pace/round17-rotate.sh`, predictions recorded) measures it on Gold 6226.
+
 ## 1.0.1 (2026-12-04)
 
 Performance and packaging patch release for the `1.0` series, and the pinned target for the upstream VIBE submission.
