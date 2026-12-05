@@ -51,7 +51,7 @@ data nodes behind a Go router).
 ## Editions
 
 - **Epzero Open Source (this repository, MIT):** The complete C++20 HNSW engine, 8-bit & 4-bit quantization, principal-direction traversal, `epzero.build` auto-configuration, Recall Guard, hybrid BM25 + vector search, `epzero.ir`, LangChain / LlamaIndex / Haystack adapters, WebAssembly demo, and Go cluster (`pip install epzero`).
-- **Epzero Pro (Proprietary):** The commercial edition adding **`SAH-SQ4`** — our proprietary coupled subspace-rotated 4-bit quantization engine built for high-dimensional in-distribution and cross-modal out-of-distribution workloads (faster index builds, lower memory footprint, and higher QPS at equal high recall) with a drop-in `epzero` Python API. Commercial and academic evaluation licenses: **licensing@epzero.dev**.
+- **Epzero Pro (Proprietary):** The commercial edition adding **`SAH-SQ4`** — our proprietary coupled subspace-rotated 4-bit quantization engine built for high-dimensional in-distribution and cross-modal out-of-distribution workloads, with a drop-in `epzero` Python API. In its first server results (Xeon Gold 6226, recall 0.95, an early build) it answered 1.06–1.20× as many queries per second as this edition on text embeddings and 1.61–1.89× on two text-to-image sets, and was slower on DBpedia, GIST, ImageNet-CLIP, GloVe and ImageNet-ALIGN ([table](https://epzero.dev/benchmarks#pro-benchmarks)). Commercial and academic evaluation licenses: **licensing@epzero.dev**.
 
 **[Live demo →](https://epzero.dev/)** The engine compiled to
 WebAssembly (SIMD128 + threads), running entirely in your browser:
