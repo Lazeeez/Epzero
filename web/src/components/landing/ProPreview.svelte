@@ -26,8 +26,9 @@
     },
   ];
 
-  // Verified local micro-evaluation on Intel Core i5-13420H (AVX2/AVX-VNNI), 512-d -> 128-d 4-bit.
-  // Full 14-dataset multi-CPU server suite (1M-8.8M) is currently running on PACE.
+  // Local micro-evaluation on a SYNTHETIC 8,000-vector benchmark (Epzero-Pro bench/sah4_micro_eval.py,
+  // make_ood_benchmark), Intel Core i5-13420H (AVX2/AVX-VNNI), 512-d -> 128-d 4-bit. Real-data server
+  // results (Xeon Gold 6226, 11 datasets) are on the benchmarks page.
   const oodRows = [
     { m: "50", ratio: "0.10×D", sah4: 99.45, leanvec: 90.25, pca: 88.55 },
     { m: "100", ratio: "0.20×D", sah4: 99.45, leanvec: 97.20, pca: 88.55 },
@@ -87,11 +88,11 @@
       <article class="card panel" use:reveal use:spotlight>
         <div class="panel-head">
           <div>
-            <span class="badge">Preliminary micro-eval · AVX2 / AVX-VNNI</span>
+            <span class="badge">Synthetic micro-benchmark · AVX2 / AVX-VNNI</span>
             <h3>OOD Recall@10 across learning query budgets</h3>
             <p class="sub">
-              512-d vectors compressed to 128-d 4-bit codes under modality shift, varying disjoint learning queries <code>m</code>
-              (Intel Core i5-13420H, single thread).
+              A synthetic 8,000-vector set: 512-d vectors compressed to 128-d 4-bit codes under a simulated modality shift, varying
+              disjoint learning queries <code>m</code> (Intel Core i5-13420H, single thread). Real-data results are on the benchmarks page.
             </p>
           </div>
         </div>
@@ -123,10 +124,11 @@
       <article class="card panel" use:reveal={0.1} use:spotlight>
         <div class="panel-head">
           <div>
-            <span class="badge">Verified stress &amp; latency checks</span>
+            <span class="badge">Synthetic stress &amp; latency checks</span>
             <h3>Adversarial edge cases &amp; FP16 latency</h3>
             <p class="sub">
-              Measured on the same <code>epzero-pro 1.1.0.dev0</code> C++20 engine with 141/141 ASan+UBSan C++ tests and 175/175 Python tests passing.
+              Synthetic stress cases on a <code>epzero-pro 1.1.0</code> development build (laptop, single thread). These check robustness,
+              not speed against other libraries.
             </p>
           </div>
         </div>
@@ -144,13 +146,13 @@
 
     <div class="card roadmap" use:reveal={0.12} use:spotlight>
       <div class="roadmap-copy">
-        <span class="badge live">Full server benchmarks running now</span>
-        <h3>14-dataset multi-CPU evaluation in progress</h3>
+        <span class="badge live">First server results in</span>
+        <h3>Faster on 6 of 11 real datasets so far</h3>
         <p>
-          Full 1M–8.8M vector evaluations (VIBE &amp; ann-benchmarks, both in-distribution and text-to-image OOD) are currently
-          running on dedicated <strong>Intel Xeon Gold 6226</strong>, <strong>AMD EPYC 7513</strong>, and
-          <strong>Intel Xeon 6 Granite Rapids</strong> servers against Glass SQ4/SQ8 and Epzero 1.0. Verified server numbers will
-          be published as soon as the suite finishes.
+          On an <strong>Intel Xeon Gold 6226</strong> (0.3M–1.5M vectors, recall 0.95, 10 neighbours), an early SAH-SQ4 build beats
+          Epzero 1.0 by 1.06–1.20× on text embeddings and 1.61–1.89× on two text-to-image sets, and is slower on DBpedia, GIST,
+          ImageNet-CLIP, GloVe and ImageNet-ALIGN. The current build, and runs on <strong>AMD EPYC 7513</strong> and
+          <strong>Intel Xeon 6</strong>, are next.
         </p>
       </div>
       <div class="roadmap-actions">
