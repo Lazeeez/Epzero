@@ -200,6 +200,31 @@ std::vector<float> top_directions(RowFn row, std::size_t n, std::size_t dim, std
   return out;
 }
 
+// The same subspace in a random orthonormal basis: `basis` (k rows of `dim` floats) times a random
+// k x k orthogonal matrix (Gaussian rows, orthonormalized; fixed by the seed). Principal directions
+// carry very unequal variances, and per-dimension codes then spend most of their error where the
+// queries put most of their weight: the dot product's error is proportional to sum_i E[q_i^2] range_i^2,
+// which a basis with equal variances makes smallest. The rotation changes no distance in the subspace.
+inline std::vector<float> rotate(const std::vector<float>& basis, std::size_t k, std::size_t dim, std::uint64_t seed,
+                                 std::size_t threads = 0) {
+  std::vector<double> r(k * k);
+  std::mt19937_64 rng(seed ^ 0x9e3779b97f4a7c15ULL);
+  std::normal_distribution<double> normal;
+  for (double& v : r) v = normal(rng);
+  orthonormalize(r, k, k, threads);
+  std::vector<float> out(k * dim);
+  parallel_for(0, k, threads, [&](std::size_t i) {
+    std::vector<double> row(dim, 0.0);
+    for (std::size_t j = 0; j < k; ++j) {
+      const double w = r[i * k + j];
+      const float* b = basis.data() + j * dim;
+      for (std::size_t d = 0; d < dim; ++d) row[d] += w * b[d];
+    }
+    for (std::size_t d = 0; d < dim; ++d) out[i * dim + d] = static_cast<float>(row[d]);
+  });
+  return out;
+}
+
 // How much of the variance the top directions hold: `held[i]` is the share held by the top i + 1 of
 // them, for up to `k` directions. From a smaller sample than top_directions uses, as it only has to
 // rank datasets, not build codes.
