@@ -197,6 +197,8 @@ class EpzeroAuto(Library):
                      f"{p.recall} ({p.measured.get('recall at calibration')} at calibration)")
         if getattr(p, "code_bits", None) is not None:  # engines that can walk on 4-bit codes
             self.note += f", code_bits {p.code_bits} ({p.reasons.get('code_bits')}), half_vectors {p.half_vectors}"
+        if getattr(p, "nav_rotate", False):
+            self.note += ", nav_rotate True"
         print(f"{self.name:12s} {self.note}")
 
     def build(self, base):
@@ -304,6 +306,24 @@ class EpzeroAutoBits4(EpzeroAutoBits8):
 
     name = "epzero-auto-4bit"
     code_bits = 4
+
+
+class EpzeroAutoBits4Rot(EpzeroAutoBits8):
+    """4-bit codes on principal directions expressed in a random basis of equal variances (nav_rotate):
+    the same subspace and graph planner, lower code error. A no-op where the planner chooses no directions."""
+
+    name = "epzero-auto-4bit-rot"
+    code_bits = 4
+
+    def build(self, base):
+        self.index = self.mod.build(base, "l2", M=self.args.M, ef_construction=self.args.efc, threads=self.args.threads,
+                                    queries=self.calibration_queries(), code_bits=self.code_bits, nav_rotate=True)
+        self._describe()
+
+
+class EpzeroAutoBits8Rot(EpzeroAutoBits4Rot):
+    name = "epzero-auto-8bit-rot"
+    code_bits = 8
 
 
 class EpzeroAutoRefine100(EpzeroAuto):
@@ -543,7 +563,7 @@ class EpzeroSq8Avx512(EpzeroSq8):
             del os.environ["EPZERO_SQ8_KERNEL"]
 
 
-LIBRARIES = {cls.name: cls for cls in (*COMPARED, EpzeroAuto, EpzeroAutoOod, EpzeroAutoDeep, EpzeroAutoNav90, EpzeroAutoHalf, EpzeroAutoBits8, EpzeroAutoBits4, EpzeroAutoRefine100, EpzeroAutoOodCheckWalk, EpzeroSq8Default, EpzeroSq8Adaptive, EpzeroSq8Avx512)}
+LIBRARIES = {cls.name: cls for cls in (*COMPARED, EpzeroAuto, EpzeroAutoOod, EpzeroAutoDeep, EpzeroAutoNav90, EpzeroAutoHalf, EpzeroAutoBits8, EpzeroAutoBits4, EpzeroAutoBits4Rot, EpzeroAutoBits8Rot, EpzeroAutoRefine100, EpzeroAutoOodCheckWalk, EpzeroSq8Default, EpzeroSq8Adaptive, EpzeroSq8Avx512)}
 
 
 def experiment(name):
