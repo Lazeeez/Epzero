@@ -66,10 +66,11 @@ epzero::SyncMode parse_sync(const std::string& name) {
 epzero::HnswParams make_params(std::size_t dim, const std::string& metric, std::size_t max_elements, std::size_t M,
                              std::size_t ef_construction, std::uint64_t seed, const std::string& quantization,
                              bool keep_vectors, std::size_t nav_dim = 0, bool fill_links = false, bool fast_build = false,
-                             bool half_vectors = false, std::size_t extra_backlinks = 0, std::size_t code_bits = 8) {
+                             bool half_vectors = false, std::size_t extra_backlinks = 0, std::size_t code_bits = 8,
+                             bool nav_rotate = false) {
   return {.dim = dim, .metric = parse_metric(metric), .max_elements = max_elements, .M = M,
           .ef_construction = ef_construction, .seed = seed, .quantization = parse_quantization(quantization),
-          .keep_vectors = keep_vectors, .nav_dim = nav_dim, .fill_links = fill_links,
+          .keep_vectors = keep_vectors, .nav_dim = nav_dim, .nav_rotate = nav_rotate, .fill_links = fill_links,
           .fast_build = fast_build, .half_vectors = half_vectors, .code_bits = code_bits, .extra_backlinks = extra_backlinks};
 }
 
@@ -194,6 +195,7 @@ py::dict params_dict(const epzero::HnswParams& p) {
   d["quantization"] = quantization_name(p.quantization);
   d["keep_vectors"] = p.keep_vectors;
   d["nav_dim"] = p.nav_dim;
+  d["nav_rotate"] = p.nav_rotate;
   d["fast_build"] = p.fast_build;
   d["half_vectors"] = p.half_vectors;
   d["code_bits"] = p.code_bits;
@@ -233,6 +235,7 @@ epzero::AutoOptions auto_options(const std::string& metric, std::size_t M, std::
     if (value.is_none()) continue;
     if (name == "quantization") o.fixed.quantization = parse_quantization(value.cast<std::string>());
     else if (name == "nav_dim") o.fixed.nav_dim = value.cast<std::size_t>();
+    else if (name == "nav_rotate") o.fixed.nav_rotate = value.cast<bool>();
     else if (name == "fast_build") o.fixed.fast_build = value.cast<bool>();
     else if (name == "refine") o.fixed.refine = value.cast<bool>();
     else if (name == "refine_ef") o.fixed.refine_ef = value.cast<std::size_t>();
@@ -263,10 +266,10 @@ class Index {
   Index(std::size_t dim, const std::string& metric, std::size_t max_elements, std::size_t M,
         std::size_t ef_construction, std::uint64_t seed, const std::string& quantization, bool keep_vectors,
         std::size_t nav_dim, bool fill_links, bool fast_build, bool half_vectors, std::size_t extra_backlinks,
-        std::size_t code_bits)
+        std::size_t code_bits, bool nav_rotate)
       : index_(std::make_unique<epzero::HnswIndex>(make_params(dim, metric, max_elements, M, ef_construction, seed,
                                                                quantization, keep_vectors, nav_dim, fill_links, fast_build,
-                                                               half_vectors, extra_backlinks, code_bits))) {}
+                                                               half_vectors, extra_backlinks, code_bits, nav_rotate))) {}
 
   explicit Index(std::unique_ptr<epzero::HnswIndex> index) : index_(std::move(index)) {}
 
@@ -1022,12 +1025,12 @@ PYBIND11_MODULE(_core, m) {
 
   py::class_<Index>(m, "Index")
       .def(py::init<std::size_t, const std::string&, std::size_t, std::size_t, std::size_t, std::uint64_t,
-                    const std::string&, bool, std::size_t, bool, bool, bool, std::size_t, std::size_t>(),
+                    const std::string&, bool, std::size_t, bool, bool, bool, std::size_t, std::size_t, bool>(),
            py::arg("dim"), py::arg("metric") = "l2", py::arg("max_elements") = 1'000'000, py::arg("M") = 16,
            py::arg("ef_construction") = 200, py::arg("seed") = 42, py::arg("quantization") = "none",
            py::arg("keep_vectors") = true, py::arg("nav_dim") = 0, py::arg("fill_links") = false,
            py::arg("fast_build") = false, py::arg("half_vectors") = false, py::arg("extra_backlinks") = 0,
-           py::arg("code_bits") = 8)
+           py::arg("code_bits") = 8, py::arg("nav_rotate") = false)
       .def("train", &Index::train, py::arg("data"), "SQ8: learn per-dimension ranges before the first add().")
       .def("add", &Index::add, py::arg("data"), py::arg("labels") = py::none(), py::arg("threads") = 0,
            "Insert rows of `data`; labels default to consecutive ids starting at the number of slots used.")
