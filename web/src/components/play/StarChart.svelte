@@ -35,11 +35,16 @@
 
   $effect(() => {
     if (!canvas) return;
+    // Applied on the next frame: redrawing at the new size inside the callback can resize the
+    // canvas again in the same frame (a "ResizeObserver loop" error in WebKit).
+    let pending = 0;
     const observer = new ResizeObserver(([entry]) => {
-      size = { w: entry.contentRect.width, h: entry.contentRect.height };
+      const { width: w, height: h } = entry.contentRect;
+      cancelAnimationFrame(pending);
+      pending = requestAnimationFrame(() => (size = { w, h }));
     });
     observer.observe(canvas);
-    return () => observer.disconnect();
+    return () => (observer.disconnect(), cancelAnimationFrame(pending));
   });
 
   const pad = 14;
