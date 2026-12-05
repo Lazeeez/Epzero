@@ -27,6 +27,7 @@ where text queries search image vectors and Glass stops at 0.91–0.94, and 1.0�
 on most text embeddings at recall 0.98–0.99; Glass is faster on text embeddings at
 0.90–0.95 (Epzero 0.64–0.96×, except on DBpedia), and at 100 neighbours on most of
 them (0.5–0.9×). [The scoreboard lists every run, losses included →](docs/scoreboard.md)
+[Known limitations and trade-offs →](docs/limitations.md)
 
 **It is built to be used.** `pip install epzero` on Linux, macOS and Windows; vector stores for
 LangChain, LlamaIndex and Haystack that pass each framework's own test suite; metadata filters,

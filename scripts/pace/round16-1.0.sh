@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Release 1.0.0 PACE benchmark sweep on dedicated Gold 6226 nodes.
+# Release 1.0.1 PACE benchmark sweep (the engine is the checkout's: run from the v1.0.1 tag or later) on dedicated Gold 6226 nodes.
 # ALL heavy work, dataset downloads/builds, and index caches run on the compute node's local
 # $SLURM_TMPDIR/$TMPDIR (1 TB) and are deleted on job exit — scratch only receives small JSON logs.
 #
@@ -25,14 +25,14 @@ OOD_LIBS="glass,glass-sq4,epzero-auto-ood-checkwalk"
 chain() {  # libs dataset k widths [VAR=value ...]
   local libs=$1 dataset=$2 k=$3 widths=$4
   shift 4
-  last=$(env DATASET="$dataset" K="$k" WIDTHS="$widths" TAG="release100-k$k" LIBS="$libs" LOCAL=1 "$@" \
+  last=$(env DATASET="$dataset" K="$k" WIDTHS="$widths" TAG="release101-k$k" LIBS="$libs" LOCAL=1 "$@" \
     sbatch --parsable --export=ALL $(after) scripts/pace/speed.sbatch)
-  echo "$last  release100 speed $dataset k=$k on ${HW:-gold6226} (node-local TMPDIR)"
+  echo "$last  release101 speed $dataset k=$k on ${HW:-gold6226} (node-local TMPDIR)"
 }
 
 if [ -z "${SKIP_SIFT:-}" ]; then
   last=$(env LOCAL=1 sbatch --parsable --export=ALL $(after) scripts/pace/compare.sbatch)
-  echo "$last  release100 compare SIFT1M on gold6226 (node-local TMPDIR)"
+  echo "$last  release101 compare SIFT1M on gold6226 (node-local TMPDIR)"
 fi
 
 for k in 10 100; do
@@ -62,4 +62,4 @@ for k in 10 100; do
   done
 done
 
-echo "Queued 1.0.0 PACE benchmark chain through job $last"
+echo "Queued 1.0.1 PACE benchmark chain through job $last"
