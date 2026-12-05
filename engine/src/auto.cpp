@@ -328,6 +328,10 @@ AutoPlan plan_auto(const float* data, std::size_t n, std::size_t dim, const Auto
   if (nav != 0 && (params.quantization != Quantization::SQ8 || nav > dim)) {
     throw std::invalid_argument("nav_dim needs 8-bit quantization and at most dim directions");
   }
+  params.nav_rotate = nav != 0 && fixed.nav_rotate.value_or(false);
+  if (fixed.nav_rotate) {
+    note(profile, "nav_rotate", nav != 0 ? yours : "off: only with principal directions");
+  }
 
   // 16-bit full vectors halve the largest part of the index, but were 5-17% slower on GIST1M and lost
   // 0.003-0.004 recall on OpenAI embeddings (laptop), so they are only ever the caller's choice.
