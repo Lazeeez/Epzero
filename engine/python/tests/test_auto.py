@@ -48,6 +48,22 @@ def test_settings_override_the_plan_and_are_marked():
         epzero.plan(clustered(100, 8, 4), refin=False)
 
 
+def test_nav_rotate_is_kept_and_rotates_only_with_directions(tmp_path):
+    rows = clustered(3100, 512, 16)
+    base, queries = rows[:3000], rows[3000:]
+    plain = epzero.build(base, nav_dim=128, code_bits=4, ef=64, threads=4)
+    turned = epzero.build(base, nav_dim=128, code_bits=4, ef=64, nav_rotate=True, threads=4)
+    assert turned.plan.nav_rotate and turned.plan.reasons["nav_rotate"] == "set by you"
+    assert not plain.plan.nav_rotate and "nav_rotate" not in plain.plan.reasons
+    assert recall(turned, base, queries, 10) >= recall(plain, base, queries, 10) - 0.02
+    path = tmp_path / "turned.epz"
+    turned.save(str(path))
+    again = epzero.Index.load(str(path))
+    assert np.array_equal(again.search(queries, k=10, ef=64)[0], turned.search(queries, k=10, ef=64)[0])
+    short = epzero.plan(clustered(2000, 64, 8), nav_rotate=True)  # no directions: nothing to rotate
+    assert short.nav_dim == 0 and not short.nav_rotate and short.reasons["nav_rotate"].startswith("off")
+
+
 def test_build_reaches_the_recall_target():
     rows = clustered(4100, 48, 12)
     base, queries = rows[:4000], rows[4000:]  # unseen rows of the same distribution
