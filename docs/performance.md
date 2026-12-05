@@ -1164,6 +1164,36 @@ re-runs pending):
 | 768-D Cosine `nav` + outliers (`k=100`, 30k) | 100 / 200 / 400 | 16,910 / 9,174 / 5,738 | 18,877 / 10,318 / 6,428 | +11.6% / +12.5% / +12.0% |
 | 768-D L2 SQ4 (`k=100`, 30k) | 100 / 200 / 400 | 7,963 / 4,210 / 2,505 | 8,725 / 4,765 / 2,819 | +9.6% / +13.2% / +12.5% |
 
+## Rotating the principal directions for 4-bit codes (`nav_rotate`, branch, December 2026)
+
+Each code has its own corpus-wide range, so the error a query sees in a dot product grows with
+sum_i E[q_i^2] range_i^2. On principal directions the variances are very unequal, and the queries put most
+of their weight exactly where the ranges are widest. Expressing the same subspace in a random orthonormal
+basis equalises the variances; by Cauchy-Schwarz this lowers that sum by about
+d * sum(var^2) / sum(var)^2, at no cost at query time (the rotation is folded into the stored directions).
+
+**Offline check (numpy, 100k-vector samples, 1,000 queries).** The predicted and measured reductions of
+the 4-bit dot-product error agreed on every dataset and direction count: AG News -31/-41/-48% at 128/192/256
+directions (prediction identical), arXiv -42 to -48%, COCO -19 to -23%, GIST -93 to -96% (13-24x). On GIST
+the share of the true top 10 inside a 100-candidate shortlist rose from 0.82-0.85 to 0.96-0.99.
+
+**End to end (laptop, i5-13420H AVX2, 300k-vector samples, one thread, three interleaved rounds,
+planner's own nav_dim, QPS interpolated at each recall).** Geometric means over the datasets that reach
+each recall (AG News, arXiv, GIST, DBpedia 37k; COCO without its training queries never reaches 0.90 in
+any arm, as known, and is left out):
+
+| Ratio (recall 0.90 / 0.95 / 0.98 / 0.99) | Result |
+| --- | --- |
+| rotated 4-bit / 4-bit | 1.43 / 1.11 / 1.16 / 1.06; GIST 3.2x and now reaches 0.95 and 0.98; arXiv now reaches 0.99; AG News a tie |
+| rotated 4-bit / 8-bit (the default) | 0.87 / 0.83 / 0.81 / 0.87 (GIST 0.52) |
+| rotated 8-bit / 8-bit | 1.00 / 0.96 / 0.95 / 0.98 |
+
+So the rotation fixes 4-bit codes on the direction walk but, on this CPU, 4-bit walks are still slower
+than the 8-bit default, and the rotation slightly hurts 8-bit walks (whose code error is already
+negligible). Round 17 (`scripts/pace/round17-rotate.sh`, predictions in its header) measures it on a
+Gold 6226 before any default changes. Full-dimension walks (no directions) are unaffected; rotating
+them would need a transform at query time.
+
 ## Next levers
 
 1. **Graph-parameter tuning** (M, efConstruction) for the best
