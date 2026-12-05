@@ -2,17 +2,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <random>
 #include <thread>
 #include <vector>
 
 #include "epzero/brute_force.h"
 #include "epzero/dataset.h"
 #include "epzero/hnsw.h"
+#include "../src/pca.h"
 
 namespace epzero {
 namespace {
@@ -537,6 +540,93 @@ TEST_F(HnswTest, NavDimSaveLoadAndCompaction) {
     for (std::size_t i = 0; i < before.size(); ++i) EXPECT_EQ(before[i].label, after[i].label);
     EXPECT_EQ(compacted->search(data_.queries.row(q), 1, {.ef = 64}).size(), 1u);
   }
+}
+
+// Gaussian rows whose variance falls geometrically along the axes (a steep spectrum, like embeddings'),
+// and queries from the same distribution.
+SyntheticData make_steep(std::size_t n, std::size_t queries, std::size_t dim, double decay, std::uint64_t seed) {
+  std::mt19937_64 rng(seed);
+  std::normal_distribution<float> normal;
+  const auto fill = [&](Dataset& out, std::size_t rows) {
+    out.n = rows;
+    out.dim = dim;
+    out.data.resize(rows * dim);
+    for (std::size_t r = 0; r < rows; ++r) {
+      for (std::size_t d = 0; d < dim; ++d) out.data[r * dim + d] = normal(rng) * static_cast<float>(std::pow(decay, d));
+    }
+  };
+  SyntheticData data;
+  fill(data.base, n);
+  fill(data.queries, queries);
+  return data;
+}
+
+TEST(Pca, RotateKeepsTheSubspaceAndOrthonormality) {
+  constexpr std::size_t k = 12, dim = 40;
+  const auto data = make_steep(2000, 1, dim, 0.9, 5);
+  const auto rows = [&](std::size_t i, float* out) { std::copy_n(data.base.row(i), dim, out); };
+  const auto basis = pca::top_directions(rows, data.base.n, dim, k, 7);
+  const auto turned = pca::rotate(basis, k, dim, 7);
+  ASSERT_EQ(turned.size(), basis.size());
+  double moved = 0.0;
+  for (std::size_t i = 0; i < k; ++i) {
+    for (std::size_t j = 0; j < k; ++j) {
+      double dot = 0.0;
+      for (std::size_t d = 0; d < dim; ++d) dot += double(turned[i * dim + d]) * turned[j * dim + d];
+      EXPECT_NEAR(dot, i == j ? 1.0 : 0.0, 1e-5);
+    }
+    // Each rotated row lies in the original subspace: projecting it there loses nothing.
+    for (std::size_t d = 0; d < dim; ++d) {
+      double back = 0.0;
+      for (std::size_t r = 0; r < k; ++r) {
+        double c = 0.0;
+        for (std::size_t e = 0; e < dim; ++e) c += double(basis[r * dim + e]) * turned[i * dim + e];
+        back += c * basis[r * dim + d];
+      }
+      moved += std::abs(back - turned[i * dim + d]);
+    }
+  }
+  EXPECT_LT(moved, 1e-3);
+  EXPECT_EQ(turned, pca::rotate(basis, k, dim, 7));  // fixed by the seed
+  EXPECT_NE(turned, pca::rotate(basis, k, dim, 8));
+}
+
+TEST(Hnsw, NavRotateRanksBetterOnFourBitCodesAndSurvivesSaveLoad) {
+  constexpr std::size_t dim = 96, n = 4000, nav = 48;
+  const auto data = make_steep(n, 200, dim, 0.93, 11);
+  const auto truth = compute_ground_truth(data.base.data.data(), n, dim, data.queries.data.data(), data.queries.n, kK, Metric::L2);
+  const auto path = (std::filesystem::temp_directory_path() / "epzero_nav_rotate.idx").string();
+  double recall_of[2] = {0.0, 0.0};
+  for (const bool rotate : {false, true}) {
+    HnswParams p;
+    p.dim = dim;
+    p.max_elements = n;
+    p.ef_construction = 100;
+    p.quantization = Quantization::SQ8;
+    p.nav_dim = nav;
+    p.nav_rotate = rotate;
+    p.code_bits = 4;
+    HnswIndex index(p);
+    index.train(data.base.data.data(), n);
+    for (std::size_t i = 0; i < n; ++i) index.add(i, data.base.row(i));
+    // The walk alone (re-ranking only k candidates) shows how well the codes rank.
+    std::vector<std::vector<SearchResult>> results;
+    for (std::size_t q = 0; q < data.queries.n; ++q) results.push_back(index.search(data.queries.row(q), kK, {.ef = 64, .rerank = kK}));
+    recall_of[rotate] = recall_at_k(results, truth, kK);
+    index.save(path);
+    const auto loaded = HnswIndex::load(path);
+    std::filesystem::remove(path);
+    EXPECT_EQ(loaded->nav_basis(), index.nav_basis());
+    for (std::size_t q = 0; q < 20; ++q) {
+      const auto a = index.search(data.queries.row(q), kK, {.ef = 64});
+      const auto b = loaded->search(data.queries.row(q), kK, {.ef = 64});
+      ASSERT_EQ(a.size(), b.size());
+      for (std::size_t i = 0; i < a.size(); ++i) EXPECT_EQ(a[i].label, b[i].label);
+    }
+  }
+  ::testing::Test::RecordProperty("recall_plain", std::to_string(recall_of[0]));
+  ::testing::Test::RecordProperty("recall_rotated", std::to_string(recall_of[1]));
+  EXPECT_GT(recall_of[1], recall_of[0] + 0.02) << "plain " << recall_of[0] << ", rotated " << recall_of[1];
 }
 
 TEST_F(HnswTest, NavDimRejectsUnusableSettings) {
