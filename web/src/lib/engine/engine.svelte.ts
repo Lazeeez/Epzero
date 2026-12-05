@@ -386,12 +386,16 @@ class Engine {
   private sendKeywords() {
     if (this.keywordsSent || !this.worker || !this.meta || this.source === "mine") return;
     this.keywordsSent = true;
+    // The visitor can switch to their own photos before the browser is idle: reset() then drops
+    // this metadata and worker (and clears keywordsSent, so the demo's next start sends again).
+    const worker = this.worker;
+    const m = this.meta;
     const send = () => {
-      const m = this.meta!;
+      if (this.worker !== worker || this.meta !== m) return;
       const lines = m.title.map((title, id) =>
         (title ? decodeEntities(title) : m.labels[id].map((l) => m.labelNames[l]).join(" ")).replace(/\s+/g, " "),
       );
-      this.worker?.postMessage({ type: "keywords", texts: lines.join("\n") });
+      worker.postMessage({ type: "keywords", texts: lines.join("\n") });
     };
     if ("requestIdleCallback" in window) requestIdleCallback(send, { timeout: 3000 });
     else setTimeout(send, 500);
