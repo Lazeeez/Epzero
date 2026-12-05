@@ -29,7 +29,7 @@ import numpy as np
 from ._core import Index, _build_auto, _plan_auto
 
 # Settings the C++ planner decides, which a caller can fix instead.
-_DECIDED = ("quantization", "nav_dim", "fast_build", "refine", "fill_after", "rerank", "rerank_z", "ef", "prefetch",
+_DECIDED = ("quantization", "nav_dim", "nav_rotate", "fast_build", "refine", "fill_after", "rerank", "rerank_z", "ef", "prefetch",
             "half_vectors", "extra_backlinks", "code_bits", "measure_nav", "check_walk", "refine_ef",
             "measure_code_bits")
 
@@ -43,6 +43,7 @@ class Plan:
     M: int = 16
     ef_construction: int = 200
     nav_dim: int = 0            # walk on 8-bit codes of this many principal directions (0: off)
+    nav_rotate: bool = False    # those directions in a random basis with equal variances: lower code error (opt-in)
     fast_build: bool = True     # build on the 8-bit codes
     refine: bool = True         # a second pass: every node searches the finished graph and reconnects
     refine_ef: int | None = None  # that pass's beam width; None: efConstruction with directions, half without
@@ -97,7 +98,7 @@ def _from_core(params, profile, recall, threads, seed, built):
     if built and profile["machine"]:
         measured["machine"] = profile["machine"]
     return Plan(metric=params["metric"], quantization=params["quantization"], M=params["M"],
-                ef_construction=params["ef_construction"], nav_dim=params["nav_dim"],
+                ef_construction=params["ef_construction"], nav_dim=params["nav_dim"], nav_rotate=params.get("nav_rotate", False),
                 fast_build=profile["fast_build"] if built else params["fast_build"],
                 refine=profile["refine"], fill_after=profile["fill_after"], half_vectors=params["half_vectors"],
                 extra_backlinks=params.get("extra_backlinks", 0),
