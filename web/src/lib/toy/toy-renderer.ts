@@ -78,9 +78,14 @@ export class ToyRenderer {
   ) {
     this.ctx = canvas.getContext("2d")!;
     this.readColors();
-    const resize = new ResizeObserver(() => this.resize());
+    // Resized on the next frame: setting the canvas's size inside the callback can resize it again
+    // in the same frame (a "ResizeObserver loop" error in WebKit).
+    let pending = 0;
+    const resize = new ResizeObserver(() => {
+      if (!pending) pending = requestAnimationFrame(() => ((pending = 0), this.resize()));
+    });
     resize.observe(canvas);
-    this.cleanups.push(() => resize.disconnect());
+    this.cleanups.push(() => (resize.disconnect(), cancelAnimationFrame(pending)));
     this.cleanups.push(onThemeChange(() => (this.readColors(), this.invalidate())));
 
     const onMove = (event: PointerEvent) => {
