@@ -290,7 +290,12 @@ export class GraphScene {
     canvas.addEventListener("wheel", (event) => event.ctrlKey && event.preventDefault(), { passive: false });
 
     this.frameDone.port1.onmessage = () => this.measureFrame();
-    new ResizeObserver(() => this.resize()).observe(host);
+    // Resized on the next frame: resizing the canvas inside the observer's callback can change the
+    // host's size again in the same frame, which WebKit reports as a "ResizeObserver loop" error.
+    let pending = 0;
+    new ResizeObserver(() => {
+      if (!pending) pending = requestAnimationFrame(() => ((pending = 0), this.resize()));
+    }).observe(host);
     this.resize();
     this.applyPalette();
     this.renderer.setAnimationLoop((time) => this.frame(time));
