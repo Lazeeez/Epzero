@@ -511,64 +511,58 @@
   </section>
 
   <section id="pro-benchmarks" class="container block pro-bench" aria-labelledby="pro-bench-title">
-    <h2 id="pro-bench-title" class="block-title" use:reveal>Epzero Pro (in progress): SAH-SQ4 preliminary benchmarks</h2>
+    <h2 id="pro-bench-title" class="block-title" use:reveal>Epzero Pro (in progress): first SAH-SQ4 server results</h2>
     <p class="caption lead" use:reveal>
-      <strong>Epzero Pro</strong> adds our proprietary <strong>SAH-SQ4</strong> (Signal-Aligned Hadamard 4-bit) traversal engine on top
-      of the same C++20 SIMD core. Full 14-dataset server comparisons (1M–8.8M vectors on Intel Xeon Gold 6226, AMD EPYC 7513, and Intel
-      Xeon 6 Granite Rapids) are currently running; below are the verified local micro-evaluation measurements already completed on an
-      Intel Core i5-13420H (AVX2 / AVX-VNNI, single thread).
+      <strong>Epzero Pro</strong> adds our proprietary <strong>SAH-SQ4</strong> (Signal-Aligned Hadamard 4-bit) traversal on top of the
+      same C++20 SIMD core. First server results: one Intel Xeon Gold 6226 core, 10 neighbours, queries per second at recall 0.95, an
+      early SAH-SQ4 build against Epzero 1.0's automatic configuration on the same machine. It is faster on 6 of 11 datasets and slower
+      on 5. The current build and the AMD EPYC and Intel Xeon 6 runs are still to be measured.
     </p>
     <div class="card panel" use:reveal use:spotlight>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <div class="table-wrap pro-wrap stack" tabindex="0" role="region" aria-label="Epzero Pro preliminary SAH-SQ4 benchmarks">
+      <div class="table-wrap pro-wrap stack" tabindex="0" role="region" aria-label="Epzero Pro first server results">
         <table class="pro-table">
           <thead>
             <tr>
-              <th>Check (512-d, single thread)</th>
+              <th>Dataset</th>
               <th>SAH-SQ4 (Pro)</th>
-              <th>Baseline</th>
-              <th>Notes</th>
+              <th>Epzero 1.0</th>
+              <th>Pro ÷ 1.0</th>
             </tr>
           </thead>
           <tbody>
-            <tr>
-              <td>OOD shift, m = 50 learning queries</td>
-              <td class="win" data-label="SAH-SQ4 (Pro)">99.45% R@10</td>
-              <td data-label="Baseline">90.25% (query-only) · 88.55% (PCA-LVQ4)</td>
-              <td data-label="Notes">128-d 4-bit codes with shrinkage</td>
-            </tr>
-            <tr>
-              <td>OOD shift, m = 500–5,000 queries</td>
-              <td class="win" data-label="SAH-SQ4 (Pro)">99.85–99.95% R@10</td>
-              <td data-label="Baseline">88.70–97.40% (query-only) · 88.55% (PCA)</td>
-              <td data-label="Notes">Stable across small &amp; large m</td>
-            </tr>
-            <tr>
-              <td>50× heavy-tail outlier spike</td>
-              <td class="win" data-label="SAH-SQ4 (Pro)">100.0% R@10</td>
-              <td data-label="Baseline">97.10% (global SQ4)</td>
-              <td data-label="Notes">Hadamard coordinate equalization</td>
-            </tr>
-            <tr>
-              <td>Unnormalized Cosine (k = 100)</td>
-              <td class="win" data-label="SAH-SQ4 (Pro)">99.35% R@100</td>
-              <td data-label="Baseline">99.20% R@10 post-compaction</td>
-              <td data-label="Notes">Disjoint test queries</td>
-            </tr>
-            <tr>
-              <td>FP16 rerank latency (ef = 80 / 320)</td>
-              <td class="win" data-label="SAH-SQ4 (Pro)">29.5 / 101.4 µs p50</td>
-              <td data-label="Baseline">45.2 / 143.0 µs p99</td>
-              <td data-label="Notes">~2× lower full-vector RAM vs FP32</td>
-            </tr>
+            {#each [
+              ["Yahoo Answers · 384-d text", "16,142", "13,489", "1.20×", true],
+              ["GooAQ · 768-d text", "16,811", "14,060", "1.20×", true],
+              ["arXiv · 768-d text", "14,442", "12,835", "1.13×", true],
+              ["AG News · 1,024-d text", "13,857", "13,036", "1.06×", true],
+              ["DBpedia · 1,536-d text", "4,838", "7,213", "0.67×", false],
+              ["GIST · 960-d image", "2,542", "3,057", "0.83×", false],
+              ["ImageNet · 512-d CLIP", "5,319", "14,087", "0.38×", false],
+              ["GloVe · 100-d words", "below 0.95 (max 0.874)", "1,089", "—", false],
+              ["COCO · text → image", "5,097", "3,170", "1.61×", true],
+              ["LAION · text → image", "2,209", "1,171", "1.89×", true],
+              ["ImageNet · text → image (ALIGN)", "3,478", "3,537", "0.98×", false],
+            ] as [name, pro, open, ratio, win] (name)}
+              <tr>
+                <td>{name}</td>
+                <td class:win data-label="SAH-SQ4 (Pro)">{pro}</td>
+                <td data-label="Epzero 1.0">{open}</td>
+                <td class:win data-label="Pro ÷ 1.0">{ratio}</td>
+              </tr>
+            {/each}
           </tbody>
         </table>
       </div>
     </div>
     <p class="caption" use:reveal>
-      See the full <a href={router.href("home", "#pro")}>Epzero Pro preview</a> or
+      Pro reranks with 16-bit vectors; so does Epzero 1.0 on the in-distribution rows (on text → image rows it keeps 32-bit vectors,
+      with check_walk). Text → image rows learn from 1,000 training queries, never the test queries. Pro loses
+      where 4 bits cannot hold the ranking (DBpedia, ImageNet-CLIP, GloVe): the next build is to fall back to 8 bits there. Earlier
+      checks on a synthetic 8,000-vector, 512-d text → image benchmark (laptop, one thread) kept recall@10 at 99.45–99.95% with
+      50–5,000 training queries, against 88.70–97.80% for a query-only projection. See the
+      <a href={router.href("home", "#pro")}>Epzero Pro preview</a> or
       <a href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20Early%20Access">request early access (licensing@epzero.dev)</a>.
-      Full dedicated server results will replace this preliminary table as soon as the 3-CPU cluster suite finishes.
     </p>
   </section>
 
