@@ -789,6 +789,7 @@ void HnswIndex::train(const float* data, std::size_t n) {
   };
   if (params_.nav_dim != 0) {
     nav_basis_ = pca::top_directions(stored, n, dim, params_.nav_dim, params_.seed);
+    if (params_.nav_rotate) nav_basis_ = pca::rotate(nav_basis_, params_.nav_dim, dim, params_.seed);
     prepare_query_projection();
   }
   fit_code_ranges(n, [&](std::size_t r, float* out) { stored(r, out); return true; }, 0);
