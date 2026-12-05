@@ -24,7 +24,10 @@ async function visit(page: Page, url: string) {
 test("landing, text search, similar photos, the game and the lab all work", async ({ page, browserName }) => {
   test.setTimeout(600_000);
   const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
+  // "ResizeObserver loop completed with undelivered notifications" is benign by the spec (the
+  // remaining notifications arrive on the next frame) and invisible to visitors; WebKit on a busy
+  // CI runner raises it now and then. Every other page error still fails the test.
+  page.on("pageerror", (error) => /^ResizeObserver loop/.test(error.message) || errors.push(error.message));
   await page.setViewportSize({ width: 1280, height: 900 });
 
   await page.goto("./");
