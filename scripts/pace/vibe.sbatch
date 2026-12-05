@@ -57,9 +57,9 @@ if [ -n "${BUILD_LOCAL:-}" ]; then
       echo "== build $method (node-local)"
       ./install.sh --algorithm "$method" --build-dir "$VIBE_LOCAL/build" --image-dir "$WORK/images" --force
     done
-    rm -f "$WORK/images/base.sif"
     echo "== build plot.sif (node-local)"
-    singularity build -F "$WORK/plot.sif" plot.def
+    singularity build -F "$WORK/plot.sif" plot.def   # bootstraps from images/base.sif, so that goes only after
+    rm -f "$WORK/images/base.sif"                    # keep only method images where VIBE looks for methods
   )
   IMG_DIR="$WORK/images"
 else
