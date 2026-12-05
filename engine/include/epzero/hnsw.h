@@ -46,6 +46,11 @@ struct HnswParams {
   // variance sits in far fewer directions than they have dimensions. Needs keep_vectors, and
   // usually a larger SearchOptions::rerank than the default.
   std::size_t nav_dim = 0;
+  // nav_dim: express the principal directions in a random orthonormal basis of the same subspace, so
+  // every code has about the same variance. For queries like the data, lowers the codes' dot-product
+  // error by about nav_dim * sum(var^2) / sum(var)^2, most at 4 bits; free at query time. Used by train(); the
+  // directions it learns are what is saved.
+  bool nav_rotate = false;
   // Building: when the diversity heuristic leaves a node's link list short, fill the free slots with
   // the closest candidates it pruned. The slots are allocated either way. Not saved with the index.
   bool fill_links = false;
