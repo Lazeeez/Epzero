@@ -51,10 +51,14 @@ def test_settings_override_the_plan_and_are_marked():
 def test_nav_rotate_is_kept_and_rotates_only_with_directions(tmp_path):
     rows = clustered(3100, 512, 16)
     base, queries = rows[:3000], rows[3000:]
-    plain = epzero.build(base, nav_dim=128, code_bits=4, ef=64, threads=4)
+    plain = epzero.build(base, nav_dim=128, code_bits=4, ef=64, nav_rotate=False, threads=4)
     turned = epzero.build(base, nav_dim=128, code_bits=4, ef=64, nav_rotate=True, threads=4)
     assert turned.plan.nav_rotate and turned.plan.reasons["nav_rotate"] == "set by you"
-    assert not plain.plan.nav_rotate and "nav_rotate" not in plain.plan.reasons
+    assert not plain.plan.nav_rotate and plain.plan.reasons["nav_rotate"] == "set by you"
+    default4 = epzero.plan(base, nav_dim=128, code_bits=4)  # 4-bit walks rotate unless told otherwise
+    assert default4.nav_rotate and default4.reasons["nav_rotate"].startswith("on: ")
+    default8 = epzero.plan(base, nav_dim=128)
+    assert not default8.nav_rotate and default8.reasons["nav_rotate"].startswith("off: 8-bit")
     assert recall(turned, base, queries, 10) >= recall(plain, base, queries, 10) - 0.02
     path = tmp_path / "turned.epz"
     turned.save(str(path))
