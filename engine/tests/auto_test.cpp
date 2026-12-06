@@ -122,6 +122,9 @@ TEST(Auto, FourBitWalksKeepMoreDirections) {
   EXPECT_LE(more.params.nav_dim, 512u / 2);
   EXPECT_EQ(more.params.nav_dim % 32, 0u);
   EXPECT_NE(why(more.profile, "nav_dim").find("95%"), std::string::npos);
+  // and build lighter: no fill pass (the refine pass's half beam is build_auto's)
+  EXPECT_FALSE(more.profile.filled);
+  EXPECT_EQ(why(more.profile, "fill_after").rfind("off: 4-bit", 0), 0u);
 }
 
 // nav_rotate: on when the walk is fixed to 4-bit codes on principal directions (round 17), off for 8-bit walks
