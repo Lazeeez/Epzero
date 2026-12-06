@@ -1,6 +1,6 @@
 # Known limitations and trade-offs
 
-What Epzero 1.0.1 does not do well, or does only with a trade-off, as of 5 December 2026. Each item says what was
+What Epzero 1.1.0 does not do well, or does only with a trade-off, as of 6 December 2026. Each item says what was
 measured, on what, and what to do about it. Losses against other libraries are also listed run by run in the
 [scoreboard](scoreboard.md); the [performance log](performance.md) has the measurements.
 
@@ -11,16 +11,22 @@ measured, on what, and what to do about it. Losses against other libraries are a
   neighbours on most text sets at 0.95 (round 14, Xeon Gold 6226). Epzero leads at 0.98-0.99, on the classic
   benchmarks and on text-to-image search. *Trade-off:* Epzero's default walk uses 8-bit codes on principal directions,
   which reaches high recall cheaply but spends more per step than a 4-bit walk at moderate recall. 4-bit codes
-  (`code_bits=4`, or `measure_code_bits=True` to time both) help full-dimension walks; on direction walks they lose
-  ranking accuracy, which a rotation of the directions recovers (branch `nav-rotate`, not released: on a laptop it
-  makes 4-bit direction walks 1.06-1.43x faster, but still 0.81-0.87x of the 8-bit default; a server round decides).
-- **Measurements predate 1.0.** The published server numbers were taken on 0.5 and 0.6. 1.0.x added SIMD and
-  allocation work (+7-19% QPS on a laptop A/B) and concurrency fixes, but no server round has measured 1.0.x yet.
+  (`code_bits=4`, or `measure_code_bits=True` to time both) help full-dimension walks: on GooAQ they bring Epzero
+  from 0.65x of Glass's 4-bit walk to 0.92x, on Yahoo from 0.89x to 1.12x (round 17, k = 10, recall 0.95). On
+  direction walks 4-bit codes lose ranking accuracy; since 1.1.0 `code_bits=4` rotates the directions, which
+  made 4-bit walks 1.03-1.17x faster on the four datasets measured and lets GIST reach 0.97, but there they are still a
+  per-dataset choice against the 8-bit default (0.95-1.08x on AG News, arXiv and DBpedia, 0.36x on GIST).
+  `measure_code_bits` does not rotate yet. 4 bits are not chosen for you by default.
+- **Most published server numbers predate 1.1.** Rounds 16 and 17 measured 1.0.1 on a Xeon Gold 6226 (the same
+  default walk as 1.1.0; 1-17% faster than 0.6.0 in round 15). The other server results, on Gold 6226, EPYC 7513
+  and Threadripper, were taken on 0.3-0.6 and are being rerun on 1.1.0.
 - **Per-dataset tuning in the classic comparisons.** The GIST1M, DBpedia, DEEP10M and GloVe-100 headline results use
   each dataset's best settings, chosen on the queries they are measured on; `epzero.build` with no settings is
   reported separately (it matched hand-tuned settings within 1-5% in round 7).
-- **Builds.** Comparable to or faster than Glass's full-precision build, but up to about 1.5x slower than Glass's 4-bit
-  build on some text sets (the refine pass, fill-after and calibration cost the difference).
+- **Builds.** 0.4-0.8x the time of Glass's full-precision build, but 1.1-2.2x the time of Glass's 4-bit build,
+  and 2.5-5.5x on text-to-image sets where `build` also checks the walk on your queries (round 16, Xeon Gold 6226,
+  12 datasets at k = 10 and 100). The refine pass, fill-after and calibration cost the difference; each can be
+  turned off (`refine=False`, `fill_after=False`, a fixed `ef`), at some speed at a given recall.
 
 ## Recall and quality
 
