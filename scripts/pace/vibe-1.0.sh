@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs VIBE Apptainer/Singularity validation for epzero==1.0.1 on Gold 6226 nodes.
+# Runs VIBE Apptainer/Singularity validation for epzero==1.1.0 on Gold 6226 nodes.
 #
 # By default (BUILD_LOCAL=1), EVERY container image (.sif), dataset (.hdf5), and raw result lives
 # exclusively on the compute node's 1 TB $SLURM_TMPDIR/$TMPDIR and is deleted on exit — scratch
@@ -21,7 +21,7 @@ BUILD_LOCAL="${BUILD_LOCAL:-1}"
 dep=""
 if [ "$BUILD_LOCAL" = "0" ] && [ -z "${SKIP_IMAGES:-}" ]; then
   img_job=$(sbatch --parsable --export=ALL scripts/pace/vibe-images.sbatch)
-  echo "$img_job  vibe-images (epzero==1.0.1 + ${METHODS:-default methods}, stored on scratch)"
+  echo "$img_job  vibe-images (epzero==1.1.0 + ${METHODS:-default methods}, stored on scratch)"
   dep="--dependency=afterok:$img_job"
 fi
 
