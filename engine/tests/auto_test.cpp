@@ -105,6 +105,25 @@ TEST(Auto, FixedSettingsWin) {
   EXPECT_THROW(plan_auto(base.data(), 2000, 512, options), std::invalid_argument);
 }
 
+// 4-bit walks keep 95% of the variance in at most half the dimensions, so they walk on more directions than
+// 8-bit walks, and on some where the 8-bit rule (80% in a quarter) walks on none.
+TEST(Auto, FourBitWalksKeepMoreDirections) {
+  // 200 equal directions and a little noise in the rest: 80% needs 160 (over a quarter), 95% about 190.
+  std::mt19937_64 rng(5);
+  std::normal_distribution<float> normal;
+  std::vector<float> base(3000 * 512);
+  for (std::size_t i = 0; i < base.size(); ++i) base[i] = normal(rng) * (i % 512 < 200 ? 1.0f : 0.05f);
+  AutoOptions four;
+  four.fixed.code_bits = 4;
+  const AutoPlan eight = plan_auto(base.data(), 3000, 512);
+  const AutoPlan more = plan_auto(base.data(), 3000, 512, four);
+  EXPECT_EQ(eight.params.nav_dim, 0u) << why(eight.profile, "nav_dim");
+  EXPECT_GT(more.params.nav_dim, 512u / 4) << why(more.profile, "nav_dim");
+  EXPECT_LE(more.params.nav_dim, 512u / 2);
+  EXPECT_EQ(more.params.nav_dim % 32, 0u);
+  EXPECT_NE(why(more.profile, "nav_dim").find("95%"), std::string::npos);
+}
+
 // nav_rotate: on when the walk is fixed to 4-bit codes on principal directions (round 17), off for 8-bit walks
 // and for the width measured after the build, never without directions; the caller's setting always wins.
 TEST(Auto, NavRotateOnForFourBitWalks) {
