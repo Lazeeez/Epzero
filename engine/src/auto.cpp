@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -30,9 +31,9 @@ constexpr std::size_t kNavMinSaving = 4;
 // 4-bit walks need more directions: each code carries less, and their records are half as long, so walking on
 // half the dimensions still saves as much. Tuned on arXiv-1M and AG News (laptop, recall 0.95): 352 and 416
 // directions searched 1.9x and 1.6x as fast at k = 100 as the 8-bit rule's 160 and 192, and 1.3x and 1.0x at
-// k = 10. On datasets held out of the tuning: GooAQ, which the 8-bit rule walks on every dimension, 1.2x at
-// k = 100 and 0.94x at k = 10; GIST, and COCO's text queries, reached recall 0.95 at k = 100, which 4-bit
-// walks on the 8-bit rule's directions never did.
+// k = 10. On datasets held out of the tuning, GIST and COCO's text queries reached recall 0.95 at k = 100,
+// which 4-bit walks on the 8-bit rule's directions never did. GooAQ needs 388 of its 768 for 95%, so it walks
+// on every dimension, as with 8 bits (at 384 directions it was 1.25x as fast at k = 100, 0.93x at k = 10).
 constexpr double kNav4Variance = 0.95;
 constexpr std::size_t kNav4MinSaving = 2;
 constexpr std::size_t kNavRound = 32;  // whole SIMD blocks
@@ -225,15 +226,26 @@ struct NavTrial {
   std::string why;
 };
 
-// The direction count whose trial index on a sample searches fastest at the recall target (see
-// AutoOptions::measure_nav). Each trial is build_auto on the sample with that count fixed, 8-bit codes and
-// the default prefetch, calibrated on the timing queries' first half (or all of them, if they are the
-// caller's), then timed on all of them on one thread.
-NavTrial nav_by_trial(const float* data, std::size_t n, std::size_t dim, const AutoOptions& options, std::size_t rule,
-                      std::vector<std::size_t> counts, std::size_t sample_rows_wanted) {
-  std::sort(counts.begin(), counts.end());
-  counts.erase(std::unique(counts.begin(), counts.end()), counts.end());
+// One candidate of a trial: a direction count and the code width walked on it.
+struct TrialArm {
+  std::size_t nav = 0;
+  std::size_t bits = 8;
+};
 
+struct TrialResult {
+  std::size_t best = 0;  // index into the arms; arms.size() when none reached the target
+  std::string tried;     // each arm's timing or recall, for the reason
+  std::vector<double> seconds;  // per arm; 0 where it missed the target
+  std::size_t rows = 0;
+  bool own = false;
+};
+
+// Builds a trial index on a sample of the data for each arm (build_auto with that count and width fixed,
+// the default prefetch), calibrated on the timing queries' first half (or all of them, if they are the
+// caller's), then timed on all of them on one thread: the fastest arm that reaches the recall target.
+TrialResult run_trial(const float* data, std::size_t n, std::size_t dim, const AutoOptions& options,
+                      const std::vector<TrialArm>& arms, std::size_t sample_rows_wanted,
+                      const std::function<std::string(const TrialArm&)>& name) {
   const bool own = options.queries != nullptr && options.query_count > 0;
   const std::size_t held_count = own ? 0 : std::min(kTrialHeld, n / 5);
   const std::size_t rows = std::min(sample_rows_wanted, n - held_count);
@@ -248,37 +260,55 @@ NavTrial nav_by_trial(const float* data, std::size_t n, std::size_t dim, const A
   const std::size_t timing_count = own ? std::min<std::size_t>(options.query_count, kTrialHeld) : held.size();
   const std::size_t calibration_count = own ? timing_count : std::max<std::size_t>(1, timing_count / 2);
 
-  NavTrial best{rule, ""};
+  TrialResult result{arms.size(), "", std::vector<double>(arms.size(), 0.0), kept.size(), own};
   double best_seconds = std::numeric_limits<double>::max();
-  std::string tried;
-  for (const std::size_t c : counts) {
+  for (std::size_t a = 0; a < arms.size(); ++a) {
     AutoOptions o = options;
     o.measure_nav = false;
     o.check_walk = false;
+    o.measure_code_bits = false;
     o.capacity = 0;
-    o.fixed.nav_dim = c;
-    o.fixed.code_bits = options.fixed.code_bits.value_or(8);  // time the walk that will be built
+    o.fixed.nav_dim = arms[a].nav;
+    o.fixed.code_bits = arms[a].bits;
     o.fixed.prefetch = std::make_pair(std::numeric_limits<std::size_t>::max(), std::size_t{1});
     o.queries = timing;
     o.query_count = calibration_count;
     const auto index = build_auto(sample.data(), nullptr, kept.size(), dim, o);
     const IndexProfile& p = index->profile();
-    if (!tried.empty()) tried += ", ";
+    if (!result.tried.empty()) result.tried += ", ";
     if (p.recall_measured < options.recall) {
-      tried += std::to_string(c) + ": recall " + std::to_string(p.recall_measured).substr(0, 5);
+      result.tried += name(arms[a]) + ": recall " + std::to_string(p.recall_measured).substr(0, 5);
       continue;
     }
     const double seconds = time_search(*index, timing, timing_count, p.k, {.ef = p.ef, .rerank = p.rerank, .rerank_z = p.rerank_z});
-    tried += std::to_string(c) + ": " + std::to_string(static_cast<int>(seconds * 1e6 + 0.5)) + " us";
+    result.tried += name(arms[a]) + ": " + std::to_string(static_cast<int>(seconds * 1e6 + 0.5)) + " us";
+    result.seconds[a] = seconds;
     if (seconds < best_seconds) {
       best_seconds = seconds;
-      best.nav = c;
+      result.best = a;
     }
   }
-  best.why = (best_seconds == std::numeric_limits<double>::max() ? std::string("no count reached the target on the trial; the rule's ")
-                                                                  : std::string("the fastest at the recall target on ")) +
-             std::to_string(kept.size()) + " rows, timed on " + (own ? "your queries" : "rows held out") + " (" + tried +
-             "; 0 is no walk)";
+  return result;
+}
+
+std::string trial_place(const TrialResult& r) {
+  return std::to_string(r.rows) + " rows, timed on " + (r.own ? "your queries" : "rows held out");
+}
+
+// The direction count whose trial index on a sample searches fastest at the recall target (see
+// AutoOptions::measure_nav), walked at the width fixed (8 bits otherwise).
+NavTrial nav_by_trial(const float* data, std::size_t n, std::size_t dim, const AutoOptions& options, std::size_t rule,
+                      std::vector<std::size_t> counts, std::size_t sample_rows_wanted) {
+  std::sort(counts.begin(), counts.end());
+  counts.erase(std::unique(counts.begin(), counts.end()), counts.end());
+  std::vector<TrialArm> arms;
+  for (const std::size_t c : counts) arms.push_back({c, options.fixed.code_bits.value_or(8)});
+  const TrialResult r = run_trial(data, n, dim, options, arms, sample_rows_wanted,
+                                  [](const TrialArm& arm) { return std::to_string(arm.nav); });
+  NavTrial best{r.best < arms.size() ? arms[r.best].nav : rule, ""};
+  best.why = (r.best == arms.size() ? std::string("no count reached the target on the trial; the rule's ")
+                                    : std::string("the fastest at the recall target on ")) +
+             trial_place(r) + " (" + r.tried + "; 0 is no walk)";
   return best;
 }
 
@@ -428,6 +458,34 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
   const bool own_queries_given = options.queries != nullptr && options.query_count > 0;
   const bool trial_allowed = !options.fixed.nav_dim && dim >= kNavMinDim && n >= kTrialMinRows &&
                              options.fixed.quantization.value_or(Quantization::SQ8) == Quantization::SQ8;
+  // measure_code_bits on directions: 4-bit walks want more of them than 8-bit ones (kNav4Variance), so one graph
+  // can't serve both widths. A trial on a sample times each width on its own count, and the build fixes the winner.
+  if (trial_allowed && options.measure_code_bits && !options.fixed.code_bits && !options.measure_nav && !options.fixed.ef) {
+    AutoOptions four = options;
+    four.fixed.code_bits = 4;
+    const std::size_t nav8 = plan_auto(data, n, dim, options).params.nav_dim;
+    const std::size_t nav4 = plan_auto(data, n, dim, four).params.nav_dim;
+    if (nav4 != nav8) {
+      const std::vector<TrialArm> arms = {{nav8, 8}, {nav4, 4}};
+      const TrialResult r = run_trial(data, n, dim, options, arms, kTrialRows, [](const TrialArm& arm) {
+        return std::to_string(arm.bits) + " bits on " + std::to_string(arm.nav) + " directions";
+      });
+      const bool keep = r.seconds[1] > 0.0 && (r.seconds[0] == 0.0 || r.seconds[1] < r.seconds[0] * (1.0 - kCodeBitsMinGain));
+      AutoOptions o = options;
+      o.measure_code_bits = false;
+      o.fixed.code_bits = keep ? 4 : 8;
+      auto index = build_auto(data, labels, n, dim, o);
+      IndexProfile profile = index->profile();
+      for (auto& [setting, text] : profile.notes) {
+        if (setting == "code_bits") {
+          text = std::string(keep ? "4" : "8") + ": faster at the recall target on " + trial_place(r) + " (" + r.tried +
+                 "; 4 bits kept only if 3% faster)";
+        }
+      }
+      index->set_profile(std::move(profile));
+      return index;
+    }
+  }
   const std::size_t rule = trial_allowed && (options.measure_nav || (options.check_walk && own_queries_given))
                                ? plan_auto(data, n, dim, options).params.nav_dim : 0;
   // check_walk pays for its trial only when the queries look unlike the data (text against images): queries
