@@ -114,8 +114,9 @@ The site works in Chrome, Edge, Firefox and Safari (16.4+), on desktop and
 mobile, and offline after one visit. Browsers without WebGL get everything but
 the 3D view; browsers too old for WebAssembly SIMD get a clear explanation.
 
-> **Status:** `1.0.1` is the current stable release on PyPI (December 2026). It
-> establishes the [Python 1.0 compatibility contract](docs/python-1.0-contract.md), adds
+> **Status:** `1.1.0` is the current stable release on PyPI (December 2026). It adds
+> rotated principal directions for 4-bit walks (`code_bits=4`) to the 1.0 series, which
+> established the [Python 1.0 compatibility contract](docs/python-1.0-contract.md), adds
 > durable atomic `epzero.ir.Collection` snapshots with live-only metadata, compaction
 > (`--shrink-capacity`) and the `epzero-collection` CLI (including local batched `embed`),
 > native filtered BM25 and hybrid search (`TextIndex.search(filter=...)`,
@@ -123,8 +124,8 @@ the 3D view; browsers too old for WebAssembly SIMD get a clear explanation.
 > 4-way SIMD and zero-branch search hot-path optimizations (+7–19% QPS on local interleaved
 > A/B benchmarks), striped writer locks, contiguous `TombstoneBeam` deletion search, and
 > lean zero-duplicate-vector adapters for LangChain, LlamaIndex and Haystack
-> ([changelog](engine/CHANGELOG.md)). Next: run `1.0.0` PACE server benchmarks and VIBE
-> container validation, submit the upstream VIBE PR, and close the remaining `k = 100`
+> ([changelog](engine/CHANGELOG.md)). Next: rerun the PACE server benchmarks and VIBE
+> container validation on `1.1.0`, submit the upstream VIBE PR, and close the remaining `k = 100`
 > text-embedding gap against Glass's 4-bit walk. The cluster is built and tested in CI on
 > every push; its cloud deployment is on hold. See the [roadmap](#roadmap).
 
