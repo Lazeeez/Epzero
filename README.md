@@ -489,7 +489,7 @@ accumulators.
 - **Recall monitoring and control.** See [docs/recall-guard.md](docs/recall-guard.md).
 - **Automatic configuration** ([`auto.h`](engine/include/epzero/auto.h)). From the data: 8-bit
   codes; a walk on principal directions at 256 dimensions or more when 80% of the variance fits in
-  a quarter of them; the build passes; the re-rank; and the beam width that reaches the recall
+  a quarter of them (for 4-bit walks, 95% in half of them); the build passes; the re-rank; and the beam width that reaches the recall
   target, calibrated on rows held out of the graph until calibration is done (rows already in the
   graph are linked to their own neighbours, which made GloVe look like 0.95 when it was 0.87). From
   the machine: prefetching, timed per CPU. The choices and the reason for each are saved in the
