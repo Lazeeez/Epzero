@@ -422,6 +422,18 @@ class HnswIndex {
   std::size_t max_links(int layer) const noexcept { return layer == 0 ? max_links0_ : params_.M; }
 
   float pair_distance(id_t a, id_t b) const noexcept;
+  // pair_distance split in two where it would decode 8-bit codes: one node folded into weights once (as a
+  // query is), then scored against other nodes' codes without decoding them.
+  struct FoldedNode {
+    id_t id = 0;
+    const float* weights = nullptr;  // nullptr: not folded, pair_distance(id, other) instead
+    float offset = 0.0f;
+    float norm = 0.0f;
+  };
+  bool folds_pairs() const noexcept;
+  // `weights` holds code_dim() floats and must outlive the result's use.
+  FoldedNode fold_node(id_t id, float* weights) const noexcept;
+  float pair_distance(const FoldedNode& a, id_t b) const noexcept;
   int random_level();
   void copy_links(id_t id, int layer, std::vector<id_t>& out) const;
   // Caller must hold node_locks_[id].
