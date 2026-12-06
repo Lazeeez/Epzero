@@ -30,7 +30,7 @@ namespace epzero {
 struct AutoFixed {
   std::optional<Quantization> quantization;
   std::optional<std::size_t> nav_dim;
-  std::optional<bool> nav_rotate;  // HnswParams::nav_rotate (off unless set)
+  std::optional<bool> nav_rotate;  // HnswParams::nav_rotate (otherwise on when code_bits is 4 and nav_dim is set)
   std::optional<bool> fast_build;
   std::optional<bool> refine;      // refine_links() after the build
   std::optional<std::size_t> refine_ef;  // that pass's beam (default: efConstruction with directions, half without)
