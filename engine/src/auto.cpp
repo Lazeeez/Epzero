@@ -27,6 +27,14 @@ constexpr std::size_t kNavMinDim = 256;
 constexpr double kNavVariance = 0.80;
 // Below a 4x smaller record, the walk saves too little to pay for projecting the query and re-ranking.
 constexpr std::size_t kNavMinSaving = 4;
+// 4-bit walks need more directions: each code carries less, and their records are half as long, so walking on
+// half the dimensions still saves as much. Tuned on arXiv-1M and AG News (laptop, recall 0.95): 352 and 416
+// directions searched 1.9x and 1.6x as fast at k = 100 as the 8-bit rule's 160 and 192, and 1.3x and 1.0x at
+// k = 10. On datasets held out of the tuning: GooAQ, which the 8-bit rule walks on every dimension, 1.2x at
+// k = 100 and 0.94x at k = 10; GIST, and COCO's text queries, reached recall 0.95 at k = 100, which 4-bit
+// walks on the 8-bit rule's directions never did.
+constexpr double kNav4Variance = 0.95;
+constexpr std::size_t kNav4MinSaving = 2;
 constexpr std::size_t kNavRound = 32;  // whole SIMD blocks
 constexpr std::size_t kNavRerank = 300;
 constexpr float kNavRerankZ = 3.0f;
@@ -249,7 +257,7 @@ NavTrial nav_by_trial(const float* data, std::size_t n, std::size_t dim, const A
     o.check_walk = false;
     o.capacity = 0;
     o.fixed.nav_dim = c;
-    o.fixed.code_bits = 8;
+    o.fixed.code_bits = options.fixed.code_bits.value_or(8);  // time the walk that will be built
     o.fixed.prefetch = std::make_pair(std::numeric_limits<std::size_t>::max(), std::size_t{1});
     o.queries = timing;
     o.query_count = calibration_count;
@@ -310,18 +318,21 @@ AutoPlan plan_auto(const float* data, std::size_t n, std::size_t dim, const Auto
       std::copy_n(data + i * dim, dim, out);
       if (options.metric == Metric::Cosine) normalize(out, dim);
     };
-    const std::size_t most = dim / kNavMinSaving;  // the most directions worth walking on
+    const bool four_bit = fixed.code_bits == 4;
+    const double share = four_bit ? kNav4Variance : kNavVariance;
+    const std::size_t saving = four_bit ? kNav4MinSaving : kNavMinSaving;
+    const std::size_t most = dim / saving;  // the most directions worth walking on
     const auto held = pca::variance_held(row, n, dim, most, options.seed, options.threads);
-    const auto enough = std::find_if(held.begin(), held.end(), [](double h) { return h >= kNavVariance; });
+    const auto enough = std::find_if(held.begin(), held.end(), [&](double h) { return h >= share; });
     if (enough == held.end()) {
       note(profile, "nav_dim", "off: " + std::to_string(most) + " principal directions hold only " +
                                    percent(held.empty() ? 0.0 : held.back()) + " of the variance");
     } else {
       const std::size_t needed = static_cast<std::size_t>(enough - held.begin()) + 1;
       nav = std::min(dim, (needed + kNavRound - 1) / kNavRound * kNavRound);
-      if (nav * kNavMinSaving > dim) nav = std::max<std::size_t>(kNavRound, dim / kNavMinSaving / kNavRound * kNavRound);
-      note(profile, "nav_dim", std::to_string(needed) + " principal directions hold " + percent(kNavVariance) +
-                                   " of the variance");
+      if (nav * saving > dim) nav = std::max<std::size_t>(kNavRound, dim / saving / kNavRound * kNavRound);
+      note(profile, "nav_dim", std::to_string(needed) + " principal directions hold " + percent(share) +
+                                   " of the variance" + (four_bit ? " (4-bit codes need more of it)" : ""));
     }
   }
   params.nav_dim = nav;
