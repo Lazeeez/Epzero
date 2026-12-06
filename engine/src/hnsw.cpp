@@ -1072,6 +1072,36 @@ std::uint8_t HnswIndex::code_at(const std::uint8_t* codes, std::size_t i) const 
   return four_bit() ? sq4::get(codes, i, code_dim()) : codes[i];
 }
 
+bool HnswIndex::folds_pairs() const noexcept {
+  return !(has_full_vectors() && (!params_.fast_build || build_exact_ || params_.nav_dim == 0)) && sq8() &&
+         !four_bit() && sq8_dot_ != nullptr;
+}
+
+// a^.b^ = sum_i a^_i (min_i + code_i scale_i) = offset + sum_i weight_i code_i, with a^ node a's dequantized
+// codes: the same folding as a query's (Scorer), so each pair reads b's codes once instead of decoding both.
+HnswIndex::FoldedNode HnswIndex::fold_node(id_t id, float* weights) const noexcept {
+  FoldedNode out;
+  out.id = id;
+  if (!folds_pairs()) return out;
+  const std::uint8_t* codes = codes_of(id);
+  float offset = 0.0f;
+  for (std::size_t i = 0; i < code_dim(); ++i) {
+    const float decoded = sq8_min_[i] + codes[i] * sq8_scale_[i];
+    weights[i] = decoded * sq8_scale_[i];
+    offset += decoded * sq8_min_[i];
+  }
+  out.weights = weights;
+  out.offset = offset;
+  out.norm = code_norm(id);
+  return out;
+}
+
+float HnswIndex::pair_distance(const FoldedNode& a, id_t b) const noexcept {
+  if (a.weights == nullptr) return pair_distance(a.id, b);
+  const float dot = a.offset + sq8_dot_(a.weights, codes_of(b), code_dim());
+  return params_.metric == Metric::L2 ? a.norm + code_norm(b) - 2.0f * dot : 1.0f - dot;
+}
+
 float HnswIndex::pair_distance(id_t a, id_t b) const noexcept {
   // Building on nav_dim codes prunes on them too, as a scan of dim floats is the cost it avoids. With a
   // code per dimension it doesn't: decoding two nodes costs more than reading their vectors (2-3× the
@@ -1745,16 +1775,22 @@ std::vector<HnswIndex::Candidate> HnswIndex::select_neighbors(std::vector<Candid
   std::vector<Candidate> kept;
   std::vector<Candidate> pruned;
   kept.reserve(max_count);
+  // Each kept node is compared with every later candidate, so it is folded once when kept.
+  thread_local std::vector<float> folded_weights;
+  thread_local std::vector<FoldedNode> folded;
+  folded_weights.resize(folds_pairs() ? max_count * code_dim() : 0);
+  folded.clear();
   for (const Candidate& candidate : candidates) {
     bool diverse = true;
-    for (const Candidate& k : kept) {
-      if (pair_distance(candidate.id, k.id) < candidate.distance) {
+    for (const FoldedNode& k : folded) {
+      if (pair_distance(k, candidate.id) < candidate.distance) {
         diverse = false;
         break;
       }
     }
     if (diverse) {
       kept.push_back(candidate);
+      folded.push_back(fold_node(candidate.id, folded_weights.empty() ? nullptr : folded_weights.data() + (kept.size() - 1) * code_dim()));
       if (kept.size() == max_count) break;
     } else if (params_.fill_links) {
       pruned.push_back(candidate);
@@ -1775,9 +1811,12 @@ void HnswIndex::connect(id_t id, const std::vector<Candidate>& neighbors, int la
     std::lock_guard lock(node_lock(id));
     copy_links(id, layer, existing);
     std::vector<Candidate> merged = neighbors;
+    thread_local std::vector<float> weights;
+    weights.resize(code_dim());
+    const FoldedNode node = existing.empty() ? FoldedNode{id} : fold_node(id, weights.data());
     for (const id_t e : existing) {
       const bool duplicate = std::any_of(merged.begin(), merged.end(), [&](const Candidate& c) { return c.id == e; });
-      if (!duplicate) merged.push_back({pair_distance(id, e), e});
+      if (!duplicate) merged.push_back({pair_distance(node, e), e});
     }
     write_links(id, layer, select_neighbors(std::move(merged), capacity));
   }
@@ -1797,7 +1836,10 @@ void HnswIndex::connect(id_t id, const std::vector<Candidate>& neighbors, int la
     pool.clear();
     pool.reserve(existing.size() + 1);
     pool.push_back({neighbor.distance, id});
-    for (const id_t e : existing) pool.push_back({pair_distance(neighbor.id, e), e});
+    thread_local std::vector<float> weights;
+    weights.resize(code_dim());
+    const FoldedNode full = fold_node(neighbor.id, weights.data());
+    for (const id_t e : existing) pool.push_back({pair_distance(full, e), e});
     write_links(neighbor.id, layer, select_neighbors(pool, capacity));
   }
 }
@@ -1826,7 +1868,10 @@ void HnswIndex::add_extra_backlinks(id_t id, const std::vector<Candidate>& candi
     }
     list.clear();
     list.reserve(existing.size());
-    for (const id_t e : existing) list.push_back({pair_distance(candidate.id, e), e});
+    thread_local std::vector<float> weights;
+    weights.resize(code_dim());
+    const FoldedNode full = fold_node(candidate.id, weights.data());
+    for (const id_t e : existing) list.push_back({pair_distance(full, e), e});
     auto farthest = std::max_element(list.begin(), list.end(),
                                      [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; });
     *farthest = {candidate.distance, id};
@@ -2234,9 +2279,12 @@ std::size_t HnswIndex::fill_free_links(std::size_t threads) {
     pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
     scored.clear();
     scored.reserve(pool.size());
+    thread_local std::vector<float> weights;
+    weights.resize(code_dim());
+    const FoldedNode node = fold_node(id, weights.data());
     for (const id_t other : pool) {
       if (other == id || is_deleted(other) || std::find(links.begin(), links.end(), other) != links.end()) continue;
-      scored.push_back({pair_distance(id, other), other});
+      scored.push_back({pair_distance(node, other), other});
     }
     const std::size_t free_slots = std::min(max_links0_ - links.size(), scored.size());
     std::partial_sort(scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(free_slots), scored.end(),
