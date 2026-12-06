@@ -69,7 +69,9 @@ struct AutoOptions {
   // don't walk on the data's directions when that is slower. Cheaper than measure_nav: two small trials.
   bool check_walk = false;
   // Unless code_bits is fixed: time the walk on 8-bit and on 4-bit codes of the same graph and keep 4 bits
-  // only if at least 3% faster at the recall target. Opt-in: on the Gold 6226 the choice was within 3% of the
+  // only if at least 3% faster at the recall target. Where the two widths walk on different numbers of
+  // principal directions (4-bit walks keep more), each is built on a sample with its own count and timed
+  // the same way (as measure_nav's trial is), and the full index is built with the faster. Opt-in: on the Gold 6226 the choice was within 3% of the
   // better one on 9 of 12 datasets, and 24% slower on GooAQ (round 14, docs/performance.md).
   bool measure_code_bits = false;
 };
