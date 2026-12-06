@@ -105,6 +105,54 @@ TEST(Auto, FixedSettingsWin) {
   EXPECT_THROW(plan_auto(base.data(), 2000, 512, options), std::invalid_argument);
 }
 
+// nav_rotate: on when the walk is fixed to 4-bit codes on principal directions (round 17), off for 8-bit walks
+// and for the width measured after the build, never without directions; the caller's setting always wins.
+TEST(Auto, NavRotateOnForFourBitWalks) {
+  const auto base = low_rank(3000, 512, 16, 2);
+  const AutoPlan eight = plan_auto(base.data(), 3000, 512);
+  ASSERT_GT(eight.params.nav_dim, 0u);
+  EXPECT_FALSE(eight.params.nav_rotate);
+  EXPECT_EQ(why(eight.profile, "nav_rotate").rfind("off: 8-bit", 0), 0u);
+
+  AutoOptions four;
+  four.fixed.code_bits = 4;
+  const AutoPlan rotated = plan_auto(base.data(), 3000, 512, four);
+  EXPECT_TRUE(rotated.params.nav_rotate);
+  EXPECT_EQ(why(rotated.profile, "nav_rotate").rfind("on: ", 0), 0u);
+
+  four.fixed.nav_rotate = false;
+  const AutoPlan declined = plan_auto(base.data(), 3000, 512, four);
+  EXPECT_FALSE(declined.params.nav_rotate);
+  EXPECT_EQ(why(declined.profile, "nav_rotate"), "set by you");
+
+  AutoOptions measure;
+  measure.measure_code_bits = true;
+  measure.fixed.nav_dim = 128;
+  const AutoPlan measured = plan_auto(base.data(), 3000, 512, measure);
+  ASSERT_TRUE(measured.measure_code_bits);
+  EXPECT_FALSE(measured.params.nav_rotate);
+  EXPECT_EQ(why(measured.profile, "nav_rotate").rfind("off: the code width", 0), 0u);
+
+  AutoOptions everything;
+  everything.fixed.code_bits = 4;
+  everything.fixed.nav_dim = 0;
+  const AutoPlan full = plan_auto(base.data(), 3000, 512, everything);
+  EXPECT_FALSE(full.params.nav_rotate);
+  EXPECT_EQ(why(full.profile, "nav_rotate"), "");
+  everything.fixed.nav_rotate = true;
+  const AutoPlan asked = plan_auto(base.data(), 3000, 512, everything);
+  EXPECT_FALSE(asked.params.nav_rotate);
+  EXPECT_EQ(why(asked.profile, "nav_rotate"), "off: only with principal directions");
+
+  AutoOptions built;
+  built.fixed.code_bits = 4;
+  built.fixed.ef = 64;
+  built.fixed.prefetch = std::pair<std::size_t, std::size_t>{0, 1};
+  const auto index = build_auto(base.data(), nullptr, 3000, 512, built);
+  EXPECT_TRUE(index->params().nav_rotate);
+  EXPECT_EQ(index->params().code_bits, 4u);
+}
+
 // 4-bit codes: fixed, they are what the index walks, with the early-stopping re-rank; by default the build
 // keeps 8 bits; with measure_code_bits it times both and says which it kept and why; below 128 codes it
 // doesn't try.
