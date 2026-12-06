@@ -239,7 +239,7 @@ endif()
 
 if(EPZERO_BUILD_PYTHON)
   find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
-  find_package(pybind11 CONFIG REQUIRED)
+  find_package(pybind11 2.12 CONFIG REQUIRED)  # 2.11 and older read numpy 2 arrays wrongly (strides of 0)
   pybind11_add_module(epzero_python python/epzero_py.cpp)
   # The compiled core of the Python package epzero (engine/python/epzero), installed inside it.
   set_target_properties(epzero_python PROPERTIES OUTPUT_NAME _core)
