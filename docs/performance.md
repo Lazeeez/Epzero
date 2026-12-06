@@ -1164,7 +1164,7 @@ re-runs pending):
 | 768-D Cosine `nav` + outliers (`k=100`, 30k) | 100 / 200 / 400 | 16,910 / 9,174 / 5,738 | 18,877 / 10,318 / 6,428 | +11.6% / +12.5% / +12.0% |
 | 768-D L2 SQ4 (`k=100`, 30k) | 100 / 200 / 400 | 7,963 / 4,210 / 2,505 | 8,725 / 4,765 / 2,819 | +9.6% / +13.2% / +12.5% |
 
-## Rotating the principal directions for 4-bit codes (`nav_rotate`, branch, December 2026)
+## Rotating the principal directions for 4-bit codes (`nav_rotate`, 1.1.0, December 2026)
 
 Each code has its own corpus-wide range, so the error a query sees in a dot product grows with
 sum_i E[q_i^2] range_i^2. On principal directions the variances are very unequal, and the queries put most
@@ -1190,9 +1190,37 @@ any arm, as known, and is left out):
 
 So the rotation fixes 4-bit codes on the direction walk but, on this CPU, 4-bit walks are still slower
 than the 8-bit default, and the rotation slightly hurts 8-bit walks (whose code error is already
-negligible). Round 17 (`scripts/pace/round17-rotate.sh`, predictions in its header) measures it on a
-Gold 6226 before any default changes. Full-dimension walks (no directions) are unaffected; rotating
-them would need a transform at query time.
+negligible). Full-dimension walks (no directions) are unaffected; rotating them would need a transform
+at query time.
+
+**Round 17 (Xeon Gold 6226, datasets of 0.68M-1.5M vectors, node-local disk, Glass-SQ4 as the control; epzero 1.0.1
+plus the opt-in flag, `d40da37`).** QPS ratios at recall 0.95 (log-linear interpolation,
+`bench/round14_score.py`). The planner walked on directions on four datasets; on the other three it chose none,
+so rotation did nothing there and the "rotated" and plain arms were identical builds:
+
+| Dataset | nav_dim | rotated 4-bit / 4-bit, k = 10 | k = 100 | rotated 8-bit / 8-bit, k = 10 | 4-bit / 8-bit default, k = 10 |
+| --- | --- | --- | --- | --- | --- |
+| AG News (mxbai 1024) | 192 | 1.07 | 1.06 | 1.00 | 1.01 (rotated) |
+| arXiv (nomic 768) | 160 | 1.15 | 1.17 | 1.01 | 0.95 (rotated) |
+| DBpedia (OpenAI 1536) | 288 | 1.03 | 1.05 | 0.99 | 1.08 (rotated) |
+| GIST1M (960) | 96 | plain never reaches 0.95 (max 0.932); rotated reaches 0.969 | neither (0.931, 0.945) | 0.93 | 0.36 (rotated) |
+| GooAQ (distilroberta 768) | 0 | 1.03 (identical builds) | 0.99 | 1.07 (identical) | 1.42 (plain) |
+| ImageNet-CLIP (512) | 0 | 1.04 (identical builds) | 1.00 | 1.00 (identical) | 1.06 (plain) |
+| Yahoo (MiniLM 384) | 0 | 0.98 (identical builds) | 1.00 | 1.04 (identical) | 1.27 (plain) |
+
+The identical-build rows put the noise within a run at up to 7%, so arXiv and GIST are clear gains, AG News
+is at the edge and DBpedia is within noise; on no applicable dataset did rotation slow a 4-bit walk. Rotated
+4-bit walks reach recall 0.98 wherever plain ones do and build in the same time (GIST 0.88x). Rotation does
+nothing for 8-bit walks (GIST 0.93x at 0.95, 0.81x at 0.98).
+
+The prediction recorded in the script (a gain on at least 5 of 7 datasets) assumed all seven would walk on
+directions; with four testable it cannot be met as written. The 1.1.0 default (rotate whenever the walk is
+fixed to 4-bit codes on principal directions, nowhere else) rests on every applicable dataset gaining with
+none losing, the offline error reduction above and the laptop pilot. Against the 8-bit default, 4 bits
+remain a per-dataset choice: far faster on GooAQ and Yahoo, where the walk uses every dimension (0.92x and
+1.12x of Glass-SQ4 at 0.95 and k = 10, against 0.65x and 0.89x for 8 bits), far slower on GIST.
+`measure_code_bits` (which times both widths) does not rotate yet; measuring that is the next step, on
+datasets that walk on directions.
 
 ## Next levers
 
