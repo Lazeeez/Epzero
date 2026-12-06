@@ -424,8 +424,13 @@ AutoPlan plan_auto(const float* data, std::size_t n, std::size_t dim, const Auto
   note(profile, "extra_backlinks", fixed.extra_backlinks ? yours : "off: the standard insertion");
   profile.refined = fixed.refine.value_or(true);
   note(profile, "refine", fixed.refine ? yours : "a second pass gave higher recall at equal speed on every dataset measured");
-  profile.filled = fixed.fill_after.value_or(nav != 0);
+  // 4-bit walks on directions build lighter: no fill, and the refine pass on half the beam (build_auto). On
+  // arXiv-1M, AG News and COCO (laptop, recall 0.90-0.98, k = 10 and 100) they searched as fast and built
+  // 21-27% faster; GIST's 4-bit walk was up to 11% slower at k = 10 (8 bits are faster there anyway).
+  const bool light = nav != 0 && plan.code_bits == 4;
+  profile.filled = fixed.fill_after.value_or(nav != 0 && !light);
   note(profile, "fill_after", fixed.fill_after ? yours
+                              : light    ? "off: 4-bit walks on directions searched as fast without it, and built faster"
                               : nav != 0 ? "free link slots filled after the build (measured with principal directions)"
                                          : "off: not measured to help without principal directions");
   profile.rerank = fixed.rerank.value_or(nav != 0 ? kNavRerank : 0);
@@ -537,10 +542,11 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
   if (profile.refined) {
     // Without principal directions the second pass is most of the build, and half the beam gives the
     // same graph: GloVe-100 at 200k, recall within 0.001 at every ef, 7.7 s against 10.5 s. With them
-    // it saved 5% and cost 0.002-0.004 recall (GIST1M), so they keep the full beam.
+    // it saved 5% and cost 0.002-0.004 recall (GIST1M), so 8-bit walks keep the full beam; 4-bit walks on
+    // them take half (see plan_auto's fill_after).
+    const bool half = plan.params.nav_dim == 0 || plan.code_bits == 4;
     const std::size_t ef = options.fixed.refine_ef.value_or(
-        plan.params.nav_dim == 0 ? std::max<std::size_t>(plan.params.ef_construction / 2, 2 * plan.params.M)
-                                 : plan.params.ef_construction);
+        half ? std::max<std::size_t>(plan.params.ef_construction / 2, 2 * plan.params.M) : plan.params.ef_construction);
     index->refine_links(threads, ef);
   }
   if (profile.filled) index->fill_free_links(threads);
