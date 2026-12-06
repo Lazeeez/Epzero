@@ -209,6 +209,34 @@ TEST(Auto, CodeBitsFixedOrMeasured) {
   EXPECT_THROW(plan_auto(data.base.data.data(), n, dim, bad), std::invalid_argument);
 }
 
+// measure_code_bits where the widths want different direction counts (here 8 bits none, 4 bits 96): each
+// width is built on a sample with its own count and timed, the winner is built, and the reason names both arms.
+TEST(Auto, MeasuredCodeBitsTriesEachWidthOnItsOwnDirections) {
+  constexpr std::size_t n = 24000;
+  constexpr std::size_t dim = 256;
+  std::mt19937_64 rng(45);
+  std::normal_distribution<float> normal;
+  std::vector<float> data(n * dim);
+  for (std::size_t i = 0; i < data.size(); ++i) data[i] = normal(rng) * (i % dim < 100 ? 1.0f : 0.05f);
+  AutoOptions four;
+  four.fixed.code_bits = 4;
+  const std::size_t nav8 = plan_auto(data.data(), n, dim, AutoOptions{}).params.nav_dim;
+  const std::size_t nav4 = plan_auto(data.data(), n, dim, four).params.nav_dim;
+  ASSERT_NE(nav8, nav4);
+
+  AutoOptions measure;
+  measure.measure_code_bits = true;
+  const auto index = build_auto(data.data(), nullptr, n, dim, measure);
+  const std::string reason = why(index->profile(), "code_bits");
+  EXPECT_NE(reason.find("8 bits on " + std::to_string(nav8) + " directions"), std::string::npos) << reason;
+  EXPECT_NE(reason.find("4 bits on " + std::to_string(nav4) + " directions"), std::string::npos) << reason;
+  ASSERT_TRUE(reason[0] == '4' || reason[0] == '8') << reason;
+  const bool four_bits = reason[0] == '4';
+  EXPECT_EQ(index->params().code_bits, four_bits ? 4u : 8u);
+  EXPECT_EQ(index->params().nav_dim, four_bits ? nav4 : nav8);
+  EXPECT_GE(index->profile().recall_measured, 0.95f);
+}
+
 // The direction-count trial: a count among its candidates (none, 128 = dim / 2, the rule's), chosen with
 // every candidate's timing in the reason, and the target reached; skipped when nav_dim is fixed or the
 // data is too small for a sample worth building.
