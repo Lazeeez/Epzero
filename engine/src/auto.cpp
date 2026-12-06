@@ -577,7 +577,17 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
     }
     if (count > 0 && plan.measure_code_bits) {
       // The same graph walked on 4-bit codes, calibrated to the same target and timed against the
-      // 8-bit walk on one thread.
+      // 8-bit walk on one thread, each with its own prefetch setting: the default (one line) hid most of
+      // the 4-bit walk's gain on GooAQ (timed 45 us against 45, searched 29 against 40 once tuned).
+      const auto prefetch_for = [&](const IndexProfile& p) {
+        if (!plan.tune) {
+          index->set_prefetch(p.prefetch_depth, p.prefetch_lines);
+          return;
+        }
+        const std::size_t tune = std::min(count, std::max(kMinTuneQueries, kTuneQueries * kTuneEf / std::max(kTuneEf, p.ef)));
+        index->tune_prefetch(queries, tune, p.k, p.ef, p.rerank, p.rerank_z);
+      };
+      prefetch_for(profile);
       const double seconds8 = time_search(*index, queries, count, profile.k,
                                           {.ef = profile.ef, .rerank = profile.rerank, .rerank_z = profile.rerank_z});
       IndexProfile four = profile;
@@ -585,6 +595,8 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
       index->set_code_bits(4, threads);
       const auto [ef4, reached4] = calibrate(*index, queries, count, four, options.recall, threads, &truth);
       const bool reaches = reached4 >= options.recall;
+      four.ef = ef4;
+      if (reaches) prefetch_for(four);
       const double seconds4 =
           reaches ? time_search(*index, queries, count, four.k, {.ef = ef4, .rerank = four.rerank, .rerank_z = four.rerank_z}) : 0.0;
       const bool keep = reaches && seconds4 < seconds8 * (1.0 - kCodeBitsMinGain);
