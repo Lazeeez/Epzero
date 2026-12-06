@@ -466,10 +466,12 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
   // measure_code_bits on directions: 4-bit walks want more of them than 8-bit ones (kNav4Variance), so one graph
   // can't serve both widths. A trial on a sample times each width on its own count, and the build fixes the winner.
   if (trial_allowed && options.measure_code_bits && !options.fixed.code_bits && !options.measure_nav && !options.fixed.ef) {
+    const AutoPlan eight = plan_auto(data, n, dim, options);
     AutoOptions four = options;
     four.fixed.code_bits = 4;
-    const std::size_t nav8 = plan_auto(data, n, dim, options).params.nav_dim;
-    const std::size_t nav4 = plan_auto(data, n, dim, four).params.nav_dim;
+    const std::size_t nav8 = eight.params.nav_dim;
+    // Only for 8-bit quantization (the codes both widths come from).
+    const std::size_t nav4 = eight.params.quantization == Quantization::SQ8 ? plan_auto(data, n, dim, four).params.nav_dim : nav8;
     if (nav4 != nav8) {
       const std::vector<TrialArm> arms = {{nav8, 8}, {nav4, 4}};
       const TrialResult r = run_trial(data, n, dim, options, arms, kTrialRows, [](const TrialArm& arm) {
