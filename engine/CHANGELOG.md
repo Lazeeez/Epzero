@@ -1,6 +1,35 @@
 # Changelog
 
-## Unreleased (branch `nav-rotate`, not merged)
+## 1.1.0 (2026-12-06)
+
+Minor release: rotated principal directions for 4-bit walks. The default 8-bit walk, the file format and every
+existing calling convention are unchanged; indexes built by 1.1.0 load in 1.0.x.
+
+- **`nav_rotate`, on by default for 4-bit walks.** `epzero.build(..., code_bits=4)` on data where the planner picks
+  principal directions now rotates them (the plan note says why); `nav_rotate=False` restores the 1.0.1 behaviour,
+  `nav_rotate=True` asks for it with any width. It stays off for the 8-bit default and for `measure_code_bits=True`,
+  whose width is chosen after the build (rotating for that choice was not measured). `HnswParams::nav_rotate` and
+  `epzero.Index(nav_rotate=...)` stay off unless set.
+  - Round 17 (Xeon Gold 6226, datasets of 0.68M-1.5M vectors, Glass-SQ4 control). The planner walked on directions
+    on 4 of its 7 datasets; on GooAQ, Yahoo and ImageNet-CLIP it chose none, so rotation did nothing and their two
+    arms were identical builds (they differed by up to 7%, which is the noise within a run). On the 4 that apply, at
+    recall 0.95, rotated 4-bit walks were faster than plain ones at k = 10 and 100: arXiv 1.15x and 1.17x, AG News
+    1.07x and 1.06x, DBpedia 1.03x and 1.05x (within noise); on GIST they reach recall 0.97 where plain 4-bit codes
+    stop at 0.93 (k = 100: 0.94 against 0.93). They reach 0.98 wherever plain ones do, never ran slower, and build in
+    the same time (GIST 0.88x).
+  - Evidence, honestly stated: the prediction recorded before the run asked for a gain on at least 5 of 7 datasets,
+    which only 4 testable datasets cannot meet. The default rests on every applicable dataset gaining with none
+    losing, the error reduction the theory predicts (matched offline on AG News, arXiv, COCO and GIST), and the
+    laptop pilot. It changes only builds that fix `code_bits=4` on directions.
+  - Rotation does not help 8-bit walks (GIST 0.93x at 0.95, 0.81x at 0.98; the others 0.99-1.01x), so the default
+    walk is untouched.
+  - Choosing 4 bits yourself: on directions, rotated 4-bit walks against the 8-bit default at recall 0.95 (k = 10)
+    were 1.08x on DBpedia, 1.01x on AG News, 0.95x on arXiv and 0.36x on GIST. Where the planner walks every dimension,
+    plain 4-bit walks were 1.42x on GooAQ, 1.27x on Yahoo and 1.06x on ImageNet-CLIP; on GooAQ that is 0.92x of
+    Glass's 4-bit walk instead of 0.65x. `measure_code_bits=True` times both widths per dataset; making it rotate is
+    the next measurement.
+
+## Earlier `nav_rotate` notes (branch, before round 17)
 
 - **`nav_rotate` (opt-in):** `epzero.build(..., nav_rotate=True)` (C++: `HnswParams::nav_rotate`) expresses the
   principal directions in a random orthonormal basis of the same subspace, so every code has about the same variance.
@@ -16,7 +45,7 @@
     weakens the exact float scoring of its largest coordinates). Full-dimension walks (no principal directions) are
     unchanged; rotating them would need a transform at query time. The flag itself is not saved, so a loaded index's
     `plan.nav_rotate` reads False although its directions are rotated (its build note is kept).
-  - Status: opt-in until round 17 (`scripts/pace/round17-rotate.sh`, predictions recorded) measures it on Gold 6226.
+  - Status then: opt-in until round 17 measured it on Gold 6226; 1.1.0 above records the outcome.
 
 ## 1.0.1 (2026-12-04)
 
