@@ -43,7 +43,7 @@ class Plan:
     M: int = 16
     ef_construction: int = 200
     nav_dim: int = 0            # walk on 8-bit codes of this many principal directions (0: off)
-    nav_rotate: bool = False    # those directions in a random basis with equal variances: lower code error (opt-in)
+    nav_rotate: bool = False    # those directions in a random basis with equal variances (on for 4-bit walks)
     fast_build: bool = True     # build on the 8-bit codes
     refine: bool = True         # a second pass: every node searches the finished graph and reconnects
     refine_ef: int | None = None  # that pass's beam width; None: efConstruction with directions, half without
