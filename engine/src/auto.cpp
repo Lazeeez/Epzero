@@ -328,11 +328,6 @@ AutoPlan plan_auto(const float* data, std::size_t n, std::size_t dim, const Auto
   if (nav != 0 && (params.quantization != Quantization::SQ8 || nav > dim)) {
     throw std::invalid_argument("nav_dim needs 8-bit quantization and at most dim directions");
   }
-  params.nav_rotate = nav != 0 && fixed.nav_rotate.value_or(false);
-  if (fixed.nav_rotate) {
-    note(profile, "nav_rotate", nav != 0 ? yours : "off: only with principal directions");
-  }
-
   // 16-bit full vectors halve the largest part of the index, but were 5-17% slower on GIST1M and lost
   // 0.003-0.004 recall on OpenAI embeddings (laptop), so they are only ever the caller's choice.
   params.half_vectors = fixed.half_vectors.value_or(false);
@@ -363,6 +358,21 @@ AutoPlan plan_auto(const float* data, std::size_t n, std::size_t dim, const Auto
   } else {
     plan.measure_code_bits = true;
     note(profile, "code_bits", "8 or 4, whichever searches faster at the recall target (timed when built)");
+  }
+  // Rotating the directions (train() folds it into them) equalizes their variances, which cuts the 4-bit codes'
+  // error. Round 17 (Gold 6226, the 4 datasets that walk on directions, recall 0.95): 4-bit walks 1.03-1.17x as
+  // fast, and GIST reached the target only rotated; 8-bit walks gained nothing (GIST 0.93x). So it is on when the
+  // walk is fixed to 4 bits. The measured choice is made after the build, and rotating for it is unmeasured.
+  if (fixed.nav_rotate) {
+    params.nav_rotate = nav != 0 && *fixed.nav_rotate;
+    note(profile, "nav_rotate", nav != 0 ? yours : "off: only with principal directions");
+  } else if (nav != 0) {
+    params.nav_rotate = plan.code_bits == 4;
+    note(profile, "nav_rotate", params.nav_rotate
+                                    ? "on: 4-bit walks were up to 1.17x faster on rotated directions, and reached recall 0.95 on GIST only rotated"
+                                : plan.measure_code_bits
+                                    ? "off: the code width is chosen after the build; set it when 4-bit walks are expected"
+                                    : "off: 8-bit walks were no faster on rotated directions");
   }
   params.fast_build = fixed.fast_build.value_or(params.quantization == Quantization::SQ8);
   note(profile, "fast_build", fixed.fast_build ? yours
