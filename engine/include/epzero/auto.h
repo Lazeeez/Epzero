@@ -41,7 +41,9 @@ struct AutoFixed {
   std::optional<std::pair<std::size_t, std::size_t>> prefetch;  // (depth, lines); skips timing
   std::optional<bool> half_vectors;  // 16-bit full vectors: half their memory (never chosen automatically)
   std::optional<std::size_t> extra_backlinks;  // HnswParams::extra_backlinks (0 unless set)
-  std::optional<std::size_t> code_bits;  // 8 or 4 (otherwise 8, or the faster of the two with measure_code_bits)
+  // 8 or 4 (otherwise 8, or the faster of the two with measure_code_bits). At 4, unless nav_dim is fixed, the
+  // 4-bit and 8-bit rules' direction counts are timed on a sample when they differ, and the faster is built.
+  std::optional<std::size_t> code_bits;
 };
 
 struct AutoOptions {
@@ -69,9 +71,10 @@ struct AutoOptions {
   // don't walk on the data's directions when that is slower. Cheaper than measure_nav: two small trials.
   bool check_walk = false;
   // Unless code_bits is fixed: time the walk on 8-bit and on 4-bit codes of the same graph and keep 4 bits
-  // only if at least 3% faster at the recall target. Where the two widths walk on different numbers of
-  // principal directions (4-bit walks keep more), each is built on a sample with its own count and timed
-  // the same way (as measure_nav's trial is), and the full index is built with the faster. Opt-in: on the Gold 6226 the choice was within 3% of the
+  // only if at least 3% faster at the recall target. Where the variance rules give the two widths different
+  // numbers of principal directions, 8 bits on the 8-bit rule's count and 4 bits on both counts are each built
+  // on a sample and timed the same way (as measure_nav's trial is), and the full index is built with the
+  // fastest (4 bits again only if 3% faster). Opt-in: on the Gold 6226 the choice was within 3% of the
   // better one on 9 of 12 datasets, and 24% slower on GooAQ (round 14, docs/performance.md).
   bool measure_code_bits = false;
 };
