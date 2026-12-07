@@ -66,6 +66,39 @@ TEST(SparseIndex, BlockMaxWandMatchesBruteForceAndRoundTrips) {
     EXPECT_NEAR(-got[i].distance, exact[i].first, 1e-4f);
   }
 
+  // Stress-test Block-Max WAND exactness across 20 varied random queries (different k and term counts).
+  for (int trial = 0; trial < 20; ++trial) {
+    std::vector<std::uint32_t> tq_idx;
+    std::vector<float> tq_val;
+    const int nterms = 3 + (trial % 8);
+    for (int j = 0; j < nterms; ++j) {
+      tq_idx.push_back(dim_dist(rng));
+      tq_val.push_back(val_dist(rng));
+    }
+    const std::size_t tk = 5 + static_cast<std::size_t>(trial % 15);
+    const auto tgot = idx.search(tq_idx.data(), tq_val.data(), tq_idx.size(), tk);
+    std::unordered_map<std::uint32_t, float> qmap;
+    for (std::size_t j = 0; j < tq_idx.size(); ++j) qmap[tq_idx[j]] += tq_val[j];
+    std::vector<std::pair<float, std::uint64_t>> texact;
+    for (std::size_t d = 0; d < kDocs; ++d) {
+      if (d == 5) continue;
+      float s = 0.0f;
+      for (const auto& [dim, qw] : qmap) {
+        if (const auto it = docs[d].find(dim); it != docs[d].end()) s += qw * it->second;
+      }
+      if (s > 0.0f) texact.emplace_back(s, 1000 + d);
+    }
+    std::sort(texact.begin(), texact.end(), [](const auto& a, const auto& b) {
+      return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    const std::size_t exp_n = std::min(tk, texact.size());
+    ASSERT_EQ(tgot.size(), exp_n);
+    for (std::size_t i = 0; i < exp_n; ++i) {
+      EXPECT_EQ(tgot[i].label, texact[i].second) << "trial=" << trial << " rank=" << i;
+      EXPECT_NEAR(-tgot[i].distance, texact[i].first, 1e-4f) << "trial=" << trial << " rank=" << i;
+    }
+  }
+
   // Filtered search.
   std::vector<std::uint64_t> allowed = {1000, 1010, 1020, 1030, 1040};
   const auto filt = idx.search_filtered(q_idx.data(), q_val.data(), q_idx.size(), 3, allowed.data(), allowed.size());

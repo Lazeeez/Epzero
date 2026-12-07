@@ -285,17 +285,21 @@ std::vector<SearchResult> SparseIndex::search_locked(const std::uint32_t* indice
       for (std::size_t i = 0; i <= pivot; ++i) {
         block_upper += cursors[i].block_upper_for(pivot_doc);
       }
-      if (heap.size() >= k && block_upper <= threshold) {
-        // Skip safely past the shallowest block boundary among cursors 0..pivot.
+      if (heap.size() >= k && block_upper + 1e-5f < threshold) {
+        // Safe skip target (Ding & Suel BMW): cannot skip past the shallowest block boundary
+        // among cursors 0..pivot, NOR past cursors[pivot + 1].doc() where another term becomes active.
         std::uint32_t next_doc = std::numeric_limits<std::uint32_t>::max();
         for (std::size_t i = 0; i <= pivot; ++i) {
           next_doc = std::min(next_doc, cursors[i].block_end_for(pivot_doc));
         }
-        if (next_doc == std::numeric_limits<std::uint32_t>::max()) {
-          next_doc = pivot_doc;
+        std::uint32_t target = (next_doc < std::numeric_limits<std::uint32_t>::max()) ? next_doc + 1 : next_doc;
+        if (pivot + 1 < cursors.size()) {
+          target = std::min(target, cursors[pivot + 1].doc());
         }
-        const std::uint32_t target = (next_doc < std::numeric_limits<std::uint32_t>::max()) ? next_doc + 1 : next_doc;
-        // Advance the list with largest remaining upper bound (or cursor 0) to target.
+        if (pivot_doc < std::numeric_limits<std::uint32_t>::max() && target <= pivot_doc) {
+          target = pivot_doc + 1;
+        }
+        // Advance the list among 0..pivot with the most remaining postings to target.
         std::size_t pick = 0;
         for (std::size_t i = 1; i <= pivot; ++i) {
           if (cursors[i].list->postings.size() - cursors[i].pos >
