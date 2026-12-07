@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "epzero/auto.h"
 #include "epzero/brute_force.h"
 #include "epzero/dataset.h"
 #include "epzero/hnsw.h"
@@ -1384,6 +1385,61 @@ TEST(Hnsw, NavRotateLargeSubspaceIsOrthonormalAndDeterministic) {
     }
   }
   EXPECT_LT(max_err, 1e-4);
+}
+
+TEST(Hnsw, RetrainNavAdaptsToDriftedSubspaceInPlaceAndResizes) {
+  constexpr std::size_t n = 1000, dim = 128, k = 10, n_clusters = 20;
+  std::mt19937_64 rng(606);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  std::vector<float> centers_a(n_clusters * dim, 0.0f), centers_b(n_clusters * dim, 0.0f);
+  for (std::size_t c = 0; c < n_clusters; ++c) {
+    for (std::size_t d = 0; d < 24; ++d) centers_a[c * dim + d] = normal(rng) * 3.0f;
+    for (std::size_t d = 32; d < 64; ++d) centers_b[c * dim + d] = normal(rng) * 4.0f;
+  }
+  std::vector<float> sub_a(n * dim, 0.0f), sub_b(n * dim, 0.0f);
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::size_t c = i % n_clusters;
+    for (std::size_t d = 0; d < dim; ++d) {
+      sub_a[i * dim + d] = centers_a[c * dim + d] + normal(rng) * (d < 24 ? 0.35f : 0.03f);
+      sub_b[i * dim + d] = centers_b[c * dim + d] + normal(rng) * (d >= 32 && d < 64 ? 0.35f : 0.03f);
+    }
+  }
+  HnswParams p{.dim = dim, .metric = Metric::L2, .max_elements = 2 * n, .M = 16, .ef_construction = 96,
+               .quantization = Quantization::SQ8, .keep_vectors = true, .nav_dim = 32, .nav_rotate = true};
+  HnswIndex idx(p);
+  idx.train(sub_a.data(), n, 2);
+  for (std::size_t i = 0; i < n; ++i) idx.add(i, sub_a.data() + i * dim);
+  for (std::size_t i = 0; i < n; ++i) idx.add(n + i, sub_b.data() + i * dim);
+
+  auto eval_sub_b = [&] {
+    std::size_t hits = 0, total = 0;
+    for (std::size_t q = 0; q < 20; ++q) {
+      const float* qv = sub_b.data() + (q * 37 % n) * dim;
+      const auto truth = idx.exact_search(qv, k);
+      const auto got = idx.search(qv, k, {.ef = 80, .rerank = 40});
+      for (const auto& r : got) for (const auto& t : truth) if (r.label == t.label) ++hits;
+      total += truth.size();
+    }
+    return static_cast<double>(hits) / static_cast<double>(total);
+  };
+
+  const double var_before = nav_variance(idx, 2);
+  const double rec_before = eval_sub_b();
+  EXPECT_LT(var_before, 0.50);
+  EXPECT_LT(rec_before, 0.85);
+
+  // In-place refit keeping nav_dim=32, then resize to nav_dim=64 (covers both sub_a and sub_b).
+  idx.retrain_nav(0, 2);
+  EXPECT_EQ(idx.params().nav_dim, 32u);
+  EXPECT_GT(nav_variance(idx, 2), var_before + 0.25);
+
+  idx.retrain_nav(64, 2);
+  EXPECT_EQ(idx.params().nav_dim, 64u);
+  EXPECT_GT(nav_variance(idx, 2), 0.90);
+  EXPECT_NEAR(idx.profile().nav_variance, nav_variance(idx, 2), 0.03);
+  const double rec_after = eval_sub_b();
+  EXPECT_GT(rec_after, rec_before + 0.15);
+  EXPECT_GE(rec_after, 0.95);
 }
 
 }  // namespace

@@ -25,6 +25,8 @@ struct DatabaseOptions {
   std::size_t checkpoint_bytes = std::size_t{256} << 20;
   // Rebuild without tombstones at a checkpoint once this fraction of slots is deleted.
   double compact_ratio = 0.25;
+  // Grow capacity automatically (doubling via reserve()) instead of throwing length_error when full.
+  bool auto_grow = false;
 };
 
 // One logged write. Replication ships these verbatim, so a replica's log is the primary's log.
@@ -71,7 +73,10 @@ class Database {
 
   // SQ8 collections must be trained before the first write (the ranges are part of the snapshot
   // and are persisted by an immediate checkpoint).
-  void train(const float* data, std::size_t n);
+  void train(const float* data, std::size_t n, std::size_t threads = 0);
+  // SQ8 with full vectors: refits the principal-direction basis and code ranges in place on live
+  // vectors (zero graph rebuild) and checkpoints the updated snapshot immediately.
+  void retrain_nav(std::size_t new_nav_dim = 0, std::size_t threads = 0);
 
   // Inserts or replaces the vector for `label`; returns the logged record (for replication).
   LogRecord upsert(std::uint64_t label, const float* vector);
@@ -118,6 +123,7 @@ class Database {
   void maybe_checkpoint();
   void checkpoint_locked();
   void compact_if_needed(bool force);
+  void ensure_capacity(std::size_t extra);
 
   std::string dir_;
   HnswParams params_;

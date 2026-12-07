@@ -294,6 +294,12 @@ class HnswIndex {
   // Not thread-safe: nothing else may use the index meanwhile.
   void requantize(std::size_t threads = 0);
 
+  // SQ8 with full vectors: refits the principal-direction basis (respecting nav_rotate) and code ranges
+  // on the live vectors and re-encodes every node in place without rebuilding the graph. If
+  // `new_nav_dim == 0`, keeps current nav_dim; otherwise reallocates layer 0 copying all graph links.
+  // Updates profile_.nav_variance. Not thread-safe: nothing else may use the index meanwhile.
+  void retrain_nav(std::size_t new_nav_dim = 0, std::size_t threads = 0);
+
   // SQ8 with full vectors: re-encodes every node's codes at `bits` (8 or 4) from its full vector, keeping
   // the graph and the code ranges, so a graph built on 8-bit codes can be walked on 4-bit ones (or back).
   // Not thread-safe: nothing else may use the index meanwhile, as its memory moves.

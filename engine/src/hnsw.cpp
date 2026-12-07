@@ -903,32 +903,209 @@ void HnswIndex::requantize(std::size_t threads) {
   });
 }
 
+void HnswIndex::retrain_nav(std::size_t new_nav_dim, std::size_t threads) {
+  if (!sq8()) throw std::logic_error("retrain_nav() applies to SQ8 indexes");
+  if (!has_full_vectors()) throw std::logic_error("retrain_nav() needs the full vectors (keep_vectors)");
+  const std::size_t live = live_count();
+  if (live == 0) throw std::logic_error("retrain_nav() needs live vectors");
+  const std::size_t dim = params_.dim;
+  const std::size_t target_nav = (new_nav_dim != 0) ? new_nav_dim : params_.nav_dim;
+  if (target_nav == 0 || target_nav >= dim) {
+    throw std::invalid_argument("retrain_nav() requires 0 < nav_dim < dim");
+  }
+
+  const std::size_t n_slots = size();
+  std::vector<id_t> live_ids;
+  live_ids.reserve(live);
+  for (std::size_t i = 0; i < n_slots; ++i) {
+    const auto id = static_cast<id_t>(i);
+    if (is_ready(id) && !is_deleted(id)) live_ids.push_back(id);
+  }
+  const auto live_row = [&](std::size_t i, float* out) {
+    thread_local std::vector<float> scratch;
+    std::memcpy(out, full_floats(live_ids[i], scratch), dim * sizeof(float));
+  };
+
+  // Fit new principal directions (and optional Haar rotation) on live vectors.
+  std::vector<float> new_basis = pca::top_directions(live_row, live_ids.size(), dim, target_nav, params_.seed, threads);
+  if (params_.nav_rotate) new_basis = pca::rotate(new_basis, target_nav, dim, params_.seed, threads);
+  const DistanceFn ip_dot = dot_ != nullptr ? dot_ : get_distance_fn(Metric::InnerProduct, simd_level_);
+
+  // Fit min/scale across all live vectors projected onto new_basis.
+  std::vector<float> lo(target_nav, std::numeric_limits<float>::max());
+  std::vector<float> hi(target_nav, std::numeric_limits<float>::lowest());
+  constexpr std::size_t kBlock = 4096;
+  std::mutex merge;
+  parallel_for(0, (live_ids.size() + kBlock - 1) / kBlock, threads, [&](std::size_t block) {
+    std::vector<float> block_lo(target_nav, std::numeric_limits<float>::max());
+    std::vector<float> block_hi(target_nav, std::numeric_limits<float>::lowest());
+    std::vector<float> scratch;
+    std::vector<float> proj(target_nav);
+    const std::size_t end = std::min(live_ids.size(), (block + 1) * kBlock);
+    for (std::size_t p = block * kBlock; p < end; ++p) {
+      const float* v = full_floats(live_ids[p], scratch);
+      for (std::size_t r = 0; r < target_nav; ++r) {
+        const float val = 1.0f - ip_dot(new_basis.data() + r * dim, v, dim);
+        block_lo[r] = std::min(block_lo[r], val);
+        block_hi[r] = std::max(block_hi[r], val);
+      }
+    }
+    std::lock_guard lock(merge);
+    for (std::size_t r = 0; r < target_nav; ++r) {
+      lo[r] = std::min(lo[r], block_lo[r]);
+      hi[r] = std::max(hi[r], block_hi[r]);
+    }
+  });
+  const float top = max_code();
+  std::vector<float> new_scale(target_nav);
+  for (std::size_t r = 0; r < target_nav; ++r) {
+    const float range = hi[r] - lo[r];
+    new_scale[r] = range > 0.0f ? range / top : 1.0f;
+  }
+
+  auto encode_with = [&](const float* v, std::uint8_t* codes_out, float* norm_out, std::vector<float>& proj,
+                         std::vector<std::uint8_t>& vals) {
+    proj.resize(target_nav);
+    for (std::size_t r = 0; r < target_nav; ++r) proj[r] = 1.0f - ip_dot(new_basis.data() + r * dim, v, dim);
+    std::uint8_t* dst = codes_out;
+    if (four_bit()) {
+      vals.resize(target_nav);
+      dst = vals.data();
+    }
+    float sum = 0.0f;
+    for (std::size_t r = 0; r < target_nav; ++r) {
+      const float q = std::nearbyint((proj[r] - lo[r]) / new_scale[r]);
+      const auto code = static_cast<std::uint8_t>(std::clamp(q, 0.0f, top));
+      dst[r] = code;
+      const float decoded = lo[r] + code * new_scale[r];
+      sum += decoded * decoded;
+    }
+    if (four_bit()) sq4::pack(vals.data(), target_nav, codes_out);
+    *norm_out = sum;
+  };
+
+  if (target_nav == params_.nav_dim) {
+    dot_ = ip_dot;
+    nav_basis_ = std::move(new_basis);
+    sq8_min_ = std::move(lo);
+    sq8_scale_ = std::move(new_scale);
+    prepare_query_projection();
+    parallel_for(0, n_slots, threads, [&](std::size_t i) {
+      const auto id = static_cast<id_t>(i);
+      thread_local std::vector<float> scratch;
+      encode(full_floats(id, scratch), reinterpret_cast<std::uint8_t*>(record(id) + sizeof(float)),
+             reinterpret_cast<float*>(record(id)));
+    });
+  } else {
+    // Strongly exception-safe reallocation: allocate and populate new_level0 before mutating members.
+    const std::size_t old_stride = node_stride_;
+    const std::size_t old_offset = links0_offset_;
+    const std::size_t new_code_bytes = four_bit() ? sq4::bytes(target_nav) : target_nav;
+    const std::size_t new_links0_offset = round_up(sizeof(float) + new_code_bytes, sizeof(id_t));
+    const std::size_t new_stride = round_up(new_links0_offset + (1 + max_links0_) * sizeof(id_t), 64);
+    std::unique_ptr<std::byte[], AlignedFree> new_level0(
+        static_cast<std::byte*>(allocate_block(new_stride * params_.max_elements)));
+    const std::byte* old = level0_.get();
+    const std::size_t link_bytes = (1 + max_links0_) * sizeof(id_t);
+    parallel_for(0, n_slots, threads, [&](std::size_t i) {
+      const auto id = static_cast<id_t>(i);
+      std::byte* rec = new_level0.get() + i * new_stride;
+      std::memcpy(rec + new_links0_offset, old + i * old_stride + old_offset, link_bytes);
+      thread_local std::vector<float> scratch, proj;
+      thread_local std::vector<std::uint8_t> vals;
+      encode_with(full_floats(id, scratch), reinterpret_cast<std::uint8_t*>(rec + sizeof(float)),
+                  reinterpret_cast<float*>(rec), proj, vals);
+    });
+    params_.nav_dim = target_nav;
+    links0_offset_ = new_links0_offset;
+    node_stride_ = new_stride;
+    dot_ = ip_dot;
+    sq8_int_dot_ = choose_sq8_int_dot(simd_level_, target_nav);
+    sq4_int_dot_ = get_sq4_int_dot_fn(simd_level_, sq4::padded(target_nav));
+    nav_basis_ = std::move(new_basis);
+    sq8_min_ = std::move(lo);
+    sq8_scale_ = std::move(new_scale);
+    level0_ = std::move(new_level0);
+    prepare_query_projection();
+  }
+
+  // Refresh profile_.nav_variance so check_health() sees the newly fitted variance baseline.
+  const std::size_t sample_n = std::min<std::size_t>(live_ids.size(), 5000);
+  if (sample_n >= 2) {
+    std::vector<float> sample_rows(sample_n * dim);
+    parallel_for(0, sample_n, threads, [&](std::size_t i) {
+      thread_local std::vector<float> scratch;
+      const id_t id = live_ids[i * live_ids.size() / sample_n];
+      std::memcpy(sample_rows.data() + i * dim, full_floats(id, scratch), dim * sizeof(float));
+    });
+    std::vector<double> mean(dim, 0.0);
+    for (std::size_t i = 0; i < sample_n; ++i) {
+      const float* v = sample_rows.data() + i * dim;
+      for (std::size_t d = 0; d < dim; ++d) mean[d] += v[d];
+    }
+    for (double& m : mean) m /= static_cast<double>(sample_n);
+    std::vector<double> tot(sample_n), held(sample_n);
+    parallel_for(0, sample_n, threads, [&](std::size_t i) {
+      const float* v = sample_rows.data() + i * dim;
+      double t = 0.0, h = 0.0;
+      for (std::size_t d = 0; d < dim; ++d) t += (v[d] - mean[d]) * (v[d] - mean[d]);
+      for (std::size_t r = 0; r < params_.nav_dim; ++r) {
+        const float* q = nav_basis_.data() + r * dim;
+        double s = 0.0;
+        for (std::size_t d = 0; d < dim; ++d) s += q[d] * (v[d] - mean[d]);
+        h += s * s;
+      }
+      tot[i] = t;
+      held[i] = h;
+    });
+    double t_sum = 0.0, h_sum = 0.0;
+    for (std::size_t i = 0; i < sample_n; ++i) {
+      t_sum += tot[i];
+      h_sum += held[i];
+    }
+    profile_.nav_variance = t_sum > 0.0 ? static_cast<float>(std::min(1.0, h_sum / t_sum)) : 0.0f;
+  }
+}
+
 void HnswIndex::set_code_bits(std::size_t bits, std::size_t threads) {
   if (bits != 8 && bits != 4) throw std::invalid_argument("code_bits must be 8 or 4");
   if (!sq8() || !has_full_vectors()) throw std::logic_error("set_code_bits() needs an SQ8 index with its full vectors");
   if (!trained()) throw std::logic_error("set_code_bits() needs a trained index");
   if (bits == params_.code_bits) return;
-  // The records change size, so layer 0 moves to a new block: each node's links are copied over and its
-  // codes encoded afresh from its full vector. The ranges stay; only their levels change.
+  // Strongly exception-safe reallocation: allocate the new block before mutating member fields.
   const std::size_t old_stride = node_stride_;
   const std::size_t old_offset = links0_offset_;
   const float old_top = max_code();
+  const float new_top = bits == 4 ? 15.0f : 255.0f;
+  const std::size_t new_code_bytes = bits == 4 ? sq4::bytes(code_dim()) : code_dim();
+  const std::size_t new_links0_offset = round_up(sizeof(float) + new_code_bytes, sizeof(id_t));
+  const std::size_t new_stride = round_up(new_links0_offset + (1 + max_links0_) * sizeof(id_t), 64);
+  std::unique_ptr<std::byte[], AlignedFree> new_level0(
+      static_cast<std::byte*>(allocate_block(new_stride * params_.max_elements)));
+
+  const std::size_t old_bits = params_.code_bits;
+  std::vector<float> old_scale = sq8_scale_;
   params_.code_bits = bits;
-  for (float& scale : sq8_scale_) scale *= old_top / max_code();
-  links0_offset_ = round_up(sizeof(float) + code_bytes(), sizeof(id_t));
-  node_stride_ = round_up(links0_offset_ + (1 + max_links0_) * sizeof(id_t), 64);
-  std::unique_ptr<std::byte[], AlignedFree> level0(static_cast<std::byte*>(allocate_block(node_stride_ * params_.max_elements)));
+  for (float& scale : sq8_scale_) scale *= old_top / new_top;
   const std::byte* old = level0_.get();
   const std::size_t link_bytes = (1 + max_links0_) * sizeof(id_t);
-  // Deleted nodes too: searches still walk through them.
-  parallel_for(0, size(), threads, [&](std::size_t i) {
-    std::byte* rec = level0.get() + i * node_stride_;
-    std::memcpy(rec + links0_offset_, old + i * old_stride + old_offset, link_bytes);
-    thread_local std::vector<float> scratch;
-    encode(full_floats(static_cast<id_t>(i), scratch), reinterpret_cast<std::uint8_t*>(rec + sizeof(float)),
-           reinterpret_cast<float*>(rec));
-  });
-  level0_ = std::move(level0);
+  try {
+    // Deleted nodes too: searches still walk through them.
+    parallel_for(0, size(), threads, [&](std::size_t i) {
+      std::byte* rec = new_level0.get() + i * new_stride;
+      std::memcpy(rec + new_links0_offset, old + i * old_stride + old_offset, link_bytes);
+      thread_local std::vector<float> scratch;
+      encode(full_floats(static_cast<id_t>(i), scratch), reinterpret_cast<std::uint8_t*>(rec + sizeof(float)),
+             reinterpret_cast<float*>(rec));
+    });
+  } catch (...) {
+    params_.code_bits = old_bits;
+    sq8_scale_ = std::move(old_scale);
+    throw;
+  }
+  links0_offset_ = new_links0_offset;
+  node_stride_ = new_stride;
+  level0_ = std::move(new_level0);
 }
 
 void HnswIndex::project(const float* v, float* out) const noexcept {

@@ -16,7 +16,7 @@ measured, on what, and what to do about it. Losses against other libraries are a
   direction walks 4-bit codes lose ranking accuracy; since 1.1.0 `code_bits=4` rotates the directions, which
   made 4-bit walks 1.03-1.17x faster on the four datasets measured and lets GIST reach 0.97, but there they are still a
   per-dataset choice against the 8-bit default (0.95-1.08x on AG News, arXiv and DBpedia, 0.36x on GIST).
-  `measure_code_bits` does not rotate yet. 4 bits are not chosen for you by default.
+  `measure_code_bits` times rotated 4-bit walks against unrotated 8-bit walks whenever principal directions are used. 4 bits are not chosen for you by default.
 - **Most published server numbers predate 1.1.** Rounds 16 and 17 measured 1.0.1 on a Xeon Gold 6226 (the same
   default walk as 1.1.0; 1-17% faster than 0.6.0 in round 15). The other server results, on Gold 6226, EPYC 7513
   and Threadripper, were taken on 0.3-0.6 and are being rerun on 1.1.0.

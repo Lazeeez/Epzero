@@ -342,6 +342,53 @@ TEST_F(DatabaseTest, ReplicaApplyFailureDoesNotPoisonWal) {
   EXPECT_EQ(replica->last_lsn(), 0u);
 }
 
+TEST_F(DatabaseTest, AutoGrowDoublesCapacityAndRecovers) {
+  DatabaseOptions opts;
+  opts.auto_grow = true;
+  opts.checkpoint_bytes = 0;  // keep records in WAL to test recovery growth too
+  {
+    auto db = Database::open(dir_.string(), params(/*max_elements=*/8), opts);
+    for (std::size_t i = 0; i < 15; ++i) db->upsert(i, row(i));
+    std::vector<std::uint64_t> batch_ids;
+    std::vector<float> batch_vecs;
+    for (std::size_t i = 15; i < 35; ++i) {
+      batch_ids.push_back(i);
+      batch_vecs.insert(batch_vecs.end(), row(i), row(i) + kDim);
+    }
+    db->upsert_batch(batch_ids.data(), batch_vecs.data(), batch_ids.size(), 2);
+    EXPECT_EQ(db->size(), 35u);
+    EXPECT_GE(db->index().params().max_elements, 35u);
+  }
+  auto reopened = Database::open(dir_.string(), params(/*max_elements=*/8), opts);
+  EXPECT_EQ(reopened->size(), 35u);
+  std::set<std::size_t> live;
+  for (std::size_t i = 0; i < 35; ++i) live.insert(i);
+  expect_contents(*reopened, data_, live);
+}
+
+TEST_F(DatabaseTest, RetrainNavCheckpointsDurably) {
+  HnswParams p = params(500);
+  p.dim = 64;
+  p.quantization = Quantization::SQ8;
+  p.nav_dim = 16;
+  p.keep_vectors = true;
+  auto wide = make_clustered(300, 10, 64, 8, 29);
+  DatabaseOptions opts;
+  opts.auto_grow = true;
+  {
+    auto db = Database::open(dir_.string(), p, opts);
+    db->train(wide.base.data.data(), 200, 2);
+    std::vector<std::uint64_t> ids(200);
+    for (std::size_t i = 0; i < 200; ++i) ids[i] = i;
+    db->upsert_batch(ids.data(), wide.base.data.data(), 200, 2);
+    db->retrain_nav(32, 2);
+    EXPECT_EQ(db->index().params().nav_dim, 32u);
+  }
+  auto reopened = Database::open(dir_.string(), p, opts);
+  EXPECT_EQ(reopened->index().params().nav_dim, 32u);
+  EXPECT_EQ(reopened->size(), 200u);
+}
+
 #if !defined(__EMSCRIPTEN__) && !defined(_WIN32)  // fork() and kill -9
 // A real crash: a child process writes with fsync-per-write and reports each acknowledged label
 // through a pipe; the parent SIGKILLs it at a random moment. Every acknowledged write must be

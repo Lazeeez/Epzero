@@ -281,9 +281,11 @@ void Database::check_upserts(const std::uint64_t* labels, const float* vectors, 
   }
   std::shared_lock lock(index_lock_);
   if (!index_->trained()) throw std::logic_error("a quantized database must be trained before the first upsert");
-  std::size_t added = 0;
-  for (std::size_t i = 0; i < n; ++i) added += index_->contains(labels[i]) ? 0 : 1;
-  if (index_->live_count() + added > params_.max_elements) throw std::length_error("database is full");
+  if (!options_.auto_grow) {
+    std::size_t added = 0;
+    for (std::size_t i = 0; i < n; ++i) added += index_->contains(labels[i]) ? 0 : 1;
+    if (index_->live_count() + added > params_.max_elements) throw std::length_error("database is full");
+  }
   if (n > 1) {
     std::vector<std::uint64_t> sorted(labels, labels + n);
     std::sort(sorted.begin(), sorted.end());
@@ -299,10 +301,37 @@ void Database::append(const std::vector<std::uint8_t>& bytes, bool sync) {
   if (sync) sync_fd(wal_fd_);
 }
 
-void Database::train(const float* data, std::size_t n) {
+void Database::train(const float* data, std::size_t n, std::size_t threads) {
   std::lock_guard lock(write_lock_);
-  index_->train(data, n);
+  {
+    std::unique_lock exclusive(index_lock_);
+    index_->train(data, n, threads);
+  }
   checkpoint_locked();  // the learned ranges live in the snapshot
+}
+
+void Database::retrain_nav(std::size_t new_nav_dim, std::size_t threads) {
+  std::lock_guard lock(write_lock_);
+  {
+    std::unique_lock exclusive(index_lock_);
+    index_->retrain_nav(new_nav_dim, threads);
+    params_ = index_->params();
+  }
+  checkpoint_locked();
+}
+
+void Database::ensure_capacity(std::size_t extra) {
+  if (index_->size() + extra <= params_.max_elements) return;
+  compact_if_needed(/*force=*/true);
+  if (index_->size() + extra <= params_.max_elements) return;
+  if (!options_.auto_grow) throw std::length_error("database is full");
+  std::unique_lock exclusive(index_lock_);
+  const std::size_t needed = index_->size() + extra;
+  if (needed > params_.max_elements) {
+    const std::size_t target = std::max(needed, std::max<std::size_t>(1, params_.max_elements) * 2);
+    index_->reserve(target);
+    params_.max_elements = target;
+  }
 }
 
 void Database::apply_upsert(std::uint64_t label, const float* vector) {
@@ -314,15 +343,14 @@ void Database::apply_upsert(std::uint64_t label, const float* vector) {
       return;
     }
   }
-  // Every slot is used. The old vector becomes a tombstone first, so compaction reclaims its slot too:
-  // a replace in a full database then always fits (check_upserts made sure of the rest).
+  // Every slot is used. The old vector becomes a tombstone first, so compaction reclaims its slot too;
+  // if still full and auto_grow is enabled, ensure_capacity doubles the capacity via reserve().
   {
     std::shared_lock lock(index_lock_);
     index_->remove(label);
   }
-  compact_if_needed(/*force=*/true);
+  ensure_capacity(1);
   std::shared_lock lock(index_lock_);
-  if (index_->size() >= params_.max_elements) throw std::length_error("database is full");
   index_->add(label, vector);
 }
 
@@ -374,7 +402,7 @@ std::vector<LogRecord> Database::upsert_batch(const std::uint64_t* labels, const
     std::shared_lock shared(index_lock_);
     for (std::size_t i = 0; i < n; ++i) index_->remove(labels[i]);
   }
-  if (index_->size() + n > params_.max_elements) compact_if_needed(/*force=*/true);
+  ensure_capacity(n);
   std::shared_lock shared(index_lock_);
   parallel_for(0, n, threads, [&](std::size_t i) { index_->add(labels[i], vectors + i * params_.dim); });
   shared.unlock();
@@ -433,8 +461,10 @@ void Database::apply(const std::vector<LogRecord>& records) {
     if (has_valid_upsert && !index_->trained()) {
       throw std::logic_error("a quantized database must be trained before applying upserts");
     }
-    const std::size_t live_after = index_->live_count() + simulated_added.size() - simulated_removed.size();
-    if (live_after > params_.max_elements) throw std::length_error("database is full");
+    if (!options_.auto_grow) {
+      const std::size_t live_after = index_->live_count() + simulated_added.size() - simulated_removed.size();
+      if (live_after > params_.max_elements) throw std::length_error("database is full");
+    }
   }
   append(bytes, options_.sync == SyncMode::Always);
   for (const LogRecord& record : records) apply_record(record);

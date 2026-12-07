@@ -450,6 +450,26 @@ class Index {
     return out;
   }
 
+  py::dict retrain_nav(const py::object& nav_dim_arg, bool refine, std::size_t threads) {
+    const std::size_t new_nav = nav_dim_arg.is_none() ? 0 : count_arg(nav_dim_arg, "nav_dim");
+    double before = 0.0, after = 0.0;
+    std::size_t final_nav = 0;
+    {
+      py::gil_scoped_release release;
+      std::unique_lock exclusive(sync_->lock);
+      before = epzero::nav_variance(*index_, threads);
+      index_->retrain_nav(new_nav, threads);
+      if (refine) index_->refine_links(threads);
+      after = static_cast<double>(index_->profile().nav_variance);
+      final_nav = index_->params().nav_dim;
+    }
+    py::dict out;
+    out["nav_dim"] = final_nav;
+    out["nav_variance_before"] = before;
+    out["nav_variance_after"] = after;
+    return out;
+  }
+
   void set_code_bits(std::size_t bits, std::size_t threads) {
     py::gil_scoped_release release;  // before locking, as a searching thread holds the lock while it waits for the GIL
     std::unique_lock exclusive(sync_->lock);
@@ -877,20 +897,30 @@ class Database {
 
   static Database open(const std::filesystem::path& path, std::size_t dim, const std::string& metric, std::size_t max_elements,
                        std::size_t M, std::size_t ef_construction, const std::string& quantization, bool keep_vectors,
-                       const std::string& sync, double checkpoint_mb) {
+                       const std::string& sync, double checkpoint_mb, std::size_t nav_dim, bool nav_rotate,
+                       bool fast_build, bool half_vectors, std::size_t code_bits, std::size_t extra_backlinks,
+                       bool auto_grow) {
     epzero::DatabaseOptions options;
     options.sync = parse_sync(sync);
     options.checkpoint_bytes = static_cast<std::size_t>(checkpoint_mb * 1024 * 1024);
-    const auto params = make_params(dim, metric, max_elements, M, ef_construction, 42, quantization, keep_vectors);
+    options.auto_grow = auto_grow;
+    const auto params = make_params(dim, metric, max_elements, M, ef_construction, 42, quantization, keep_vectors,
+                                    nav_dim, false, fast_build, half_vectors, extra_backlinks, code_bits, nav_rotate);
     py::gil_scoped_release release;
     return Database(epzero::Database::open(path.string(), params, options));
   }
 
-  void train(const FloatArray& data) {
+  void train(const FloatArray& data, std::size_t threads) {
     std::size_t n;
     const float* rows = rows_of(data, db_->index().params().dim, n);
     py::gil_scoped_release release;
-    db_->train(rows, n);
+    db_->train(rows, n, threads);
+  }
+
+  void retrain_nav(const py::object& nav_dim_arg, std::size_t threads) {
+    const std::size_t new_nav = nav_dim_arg.is_none() ? 0 : count_arg(nav_dim_arg, "nav_dim");
+    py::gil_scoped_release release;
+    db_->retrain_nav(new_nav, threads);
   }
 
   // Inserts or replaces rows; a batch is one log write and one fsync.
@@ -912,9 +942,10 @@ class Database {
     return db_->remove(label).has_value();
   }
 
-  py::tuple search(const FloatArray& queries, std::size_t k, std::size_t ef, std::size_t rerank, std::size_t threads) const {
+  py::tuple search(const FloatArray& queries, std::size_t k, std::size_t ef, std::size_t rerank, float rerank_z,
+                   std::size_t patience, std::size_t threads) const {
     return batch_search(queries, db_->index().params().dim, k, threads, [&](const float* q, std::size_t kk) {
-      return db_->search(q, kk, {.ef = ef, .rerank = rerank});
+      return db_->search(q, kk, {.ef = ef, .patience = patience, .rerank = rerank, .rerank_z = rerank_z});
     });
   }
 
@@ -1073,6 +1104,10 @@ PYBIND11_MODULE(_core, m) {
            "added since the build lie outside the ranges (health() says so). `refine` then reconnects every\n"
            "node on the new codes, about half the cost of a rebuild: the links chosen on clipped codes are most\n"
            "of the damage. Returns the code error (the share of the variance the codes miss) before and after.")
+      .def("retrain_nav", &Index::retrain_nav, py::arg("nav_dim") = py::none(), py::arg("refine") = false,
+           py::arg("threads") = 0,
+           "SQ8 with full vectors: refits the principal-direction basis (and code ranges) on live vectors and\n"
+           "re-encodes every node in place with zero graph rebuild. Optionally pass a new `nav_dim` or `refine=True`.")
       .def("check_queries", &Index::check_queries, py::arg("queries"), py::arg("threads") = 0,
            "Whether `queries` look like the data: the median distance from a query to its nearest neighbour,\n"
            "against the same for rows of the data. Text queries against image vectors sit far farther, and then\n"
@@ -1264,16 +1299,23 @@ PYBIND11_MODULE(_core, m) {
       .def_static("open", &Database::open, py::arg("path"), py::arg("dim"), py::arg("metric") = "l2",
                   py::arg("max_elements") = 1'000'000, py::arg("M") = 16, py::arg("ef_construction") = 200,
                   py::arg("quantization") = "none", py::arg("keep_vectors") = true, py::arg("sync") = "always",
-                  py::arg("checkpoint_mb") = 256.0,
-                  "Open (or create) a database directory; an existing snapshot's parameters take precedence.")
-      .def("train", &Database::train, py::arg("data"))
+                  py::arg("checkpoint_mb") = 256.0, py::arg("nav_dim") = 0, py::arg("nav_rotate") = false,
+                  py::arg("fast_build") = false, py::arg("half_vectors") = false, py::arg("code_bits") = 8,
+                  py::arg("extra_backlinks") = 0, py::arg("auto_grow") = true,
+                  "Open (or create) a database directory; an existing snapshot's parameters take precedence. "
+                  "With auto_grow=True (default), capacity doubles automatically when full.")
+      .def("train", &Database::train, py::arg("data"), py::arg("threads") = 0)
+      .def("retrain_nav", &Database::retrain_nav, py::arg("nav_dim") = py::none(), py::arg("threads") = 0,
+           "Refit SQ8 principal directions and code ranges in place and checkpoint durably.")
       .def("upsert", &Database::upsert, py::arg("data"), py::arg("labels") = py::none(), py::arg("threads") = 0)
       .def("remove", &Database::remove, py::arg("label"))
       .def("search", &Database::search, py::arg("queries"), py::arg("k") = 10, py::arg("ef") = 64,
-           py::arg("rerank") = 0, py::arg("threads") = 1)
+           py::arg("rerank") = 0, py::arg("rerank_z") = 0.0f, py::arg("patience") = 0, py::arg("threads") = 1)
       .def("flush", &Database::flush, "Make every write so far durable (group commit).")
       .def("checkpoint", &Database::checkpoint, "Snapshot the index and truncate the log.")
       .def("recovery", &Database::recovery, "What the last open() recovered.")
+      .def_property_readonly("capacity", [](const Database& self) { return self.raw().index().params().max_elements; })
+      .def_property_readonly("params", [](const Database& self) { return params_dict(self.raw().index().params()); })
       .def("__contains__", [](const Database& self, std::uint64_t label) { return self.raw().index().contains(label); })
       .def("__len__", [](const Database& self) { return self.raw().size(); })
       .def("__repr__", [](const Database& self) {

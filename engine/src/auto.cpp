@@ -493,10 +493,11 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
     nav8 = nav_from_held(false);
     nav4 = (mcb_trial || four_fixed) ? nav_from_held(true) : nav8;
   }
-  // measure_code_bits on directions: 4-bit walks may want more of them than 8-bit ones, so one graph can't serve
-  // both widths. A trial on a sample times 8 bits on the 8-bit count and 4 bits on eligible counts (>= kCodeBitsMinCodes),
-  // plus full-dim arms when check_walk detects query shift so OOD workloads can still drop the direction walk.
-  if (mcb_trial && nav4 != nav8) {
+  // measure_code_bits on directions: 4-bit walks want rotated directions (and often more of them than
+  // 8-bit unrotated walks), so one graph can't serve both widths when walking on directions. A trial on
+  // a sample times 8-bit unrotated vs 4-bit rotated on eligible counts, plus full-dim arms when check_walk
+  // detects query shift so OOD workloads can still drop the direction walk.
+  if (mcb_trial && (nav4 != nav8 || (nav8 != 0 && !options.fixed.nav_rotate))) {
     const bool check_ood = options.check_walk && own_queries_given && (nav8 != 0 || nav4 != 0);
     const double shift = check_ood ? query_shift(data, n, dim, options.metric, options.queries, options.query_count,
                                                  options.seed, options.threads)
@@ -841,8 +842,9 @@ IndexHealth check_health(const HnswIndex& index, std::size_t threads) {
     out.nav_variance_built = profile.nav_variance;
     out.nav_variance_now = nav_variance(index, threads);
     if (profile.nav_variance > 0.0f && out.nav_variance_now < out.nav_variance_built - kNavVarianceDrop) {
-      out.advice.push_back("rebuild with build_auto: the principal directions now hold " + percent_of(out.nav_variance_now) +
-                           " of the variance, down from " + percent_of(out.nav_variance_built) + " when built");
+      out.advice.push_back("retrain_nav(): the principal directions now hold " + percent_of(out.nav_variance_now) +
+                           " of the variance, down from " + percent_of(out.nav_variance_built) +
+                           " when built; call retrain_nav() to adapt in place without a full rebuild");
     }
   }
   return out;
