@@ -24,6 +24,7 @@ data/
 # Editors / OS
 .vscode/
 .idea/
+*.code-workspace
 .DS_Store
 Thumbs.db
 

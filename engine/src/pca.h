@@ -18,6 +18,7 @@
 #include <random>
 #include <vector>
 
+#include "epzero/gpu.h"
 #include "epzero/parallel.h"
 
 namespace epzero::pca {
@@ -113,6 +114,15 @@ std::vector<double> covariance(RowFn row, std::size_t n, std::size_t dim, std::s
     float* v = x.data() + i * dim;
     for (std::size_t d = 0; d < dim; ++d) v[d] -= centred_mean[d];
   });
+  // When a CUDA GPU is present and the sample matrix is large, offload X^T X to cuBLAS.
+  if (sample * dim >= 2'000'000 && gpu_available()) {
+    std::vector<float> gram_f32(dim * dim);
+    if (gpu_gram_xtx(x.data(), sample, dim, gram_f32.data())) {
+      std::vector<double> cov(dim * dim);
+      for (std::size_t i = 0; i < dim * dim; ++i) cov[i] = static_cast<double>(gram_f32[i]);
+      return cov;
+    }
+  }
   // The upper triangle, a block of rows per task (each sample row is read once per block, 4 rows
   // accumulated in parallel so v[b] is loaded once per 4 rows), then mirrored.
   std::vector<double> cov(dim * dim, 0.0);
@@ -200,28 +210,79 @@ std::vector<float> top_directions(RowFn row, std::size_t n, std::size_t dim, std
   return out;
 }
 
-// The same subspace in a random orthonormal basis: `basis` (k rows of `dim` floats) times a random
-// k x k orthogonal matrix (Gaussian rows, orthonormalized; fixed by the seed). Principal directions
-// carry very unequal variances, and per-dimension codes then spend most of their error where the
-// queries put most of their weight: the dot product's error is proportional to sum_i E[q_i^2] range_i^2,
-// which a basis with equal variances makes smallest. The rotation changes no distance in the subspace.
+// The same subspace in a Haar-random orthonormal basis: applies Stewart's (1980) subgroup sequence
+// of Householder reflections directly to `basis` (k rows of `dim` floats). Exact machine-precision
+// orthogonality for any k (no k x k Gaussian Cholesky conditioning failure or matrix allocation),
+// half the FLOPs of explicit Q * basis, and fixed by the seed.
 inline std::vector<float> rotate(const std::vector<float>& basis, std::size_t k, std::size_t dim, std::uint64_t seed,
                                  std::size_t threads = 0) {
-  std::vector<double> r(k * k);
+  std::vector<double> work(basis.size());
+  for (std::size_t i = 0; i < basis.size(); ++i) work[i] = static_cast<double>(basis[i]);
+  if (k == 0 || dim == 0) return basis;
+
   std::mt19937_64 rng(seed ^ 0x9e3779b97f4a7c15ULL);
   std::normal_distribution<double> normal;
-  for (double& v : r) v = normal(rng);
-  orthonormalize(r, k, k, threads);
-  std::vector<float> out(k * dim);
-  parallel_for(0, k, threads, [&](std::size_t i) {
-    std::vector<double> row(dim, 0.0);
-    for (std::size_t j = 0; j < k; ++j) {
-      const double w = r[i * k + j];
-      const float* b = basis.data() + j * dim;
-      for (std::size_t d = 0; d < dim; ++d) row[d] += w * b[d];
+  // Pre-generate the k Householder vectors on the main thread for strict determinism across thread counts.
+  struct Reflector {
+    std::vector<double> u;
+    double beta = 0.0;
+    double sign = 1.0;
+  };
+  std::vector<Reflector> steps(k);
+  for (std::size_t i = k; i-- > 0;) {
+    const std::size_t m = k - i;
+    std::vector<double> x(m);
+    double norm2 = 0.0;
+    for (std::size_t j = 0; j < m; ++j) {
+      x[j] = normal(rng);
+      norm2 += x[j] * x[j];
     }
-    for (std::size_t d = 0; d < dim; ++d) out[i * dim + d] = static_cast<float>(row[d]);
+    if (norm2 <= 1e-30) {
+      steps[i].sign = 1.0;
+      continue;
+    }
+    const double r = std::sqrt(norm2);
+    const double s = x[0] >= 0.0 ? 1.0 : -1.0;
+    x[0] += s * r;
+    double u_norm2 = 0.0;
+    for (double v : x) u_norm2 += v * v;
+    steps[i].sign = -s;
+    if (u_norm2 > 1e-30) {
+      steps[i].u = std::move(x);
+      steps[i].beta = 2.0 / u_norm2;
+    }
+  }
+
+  // Apply the reflections independently across column slices of `work` (unit-stride inner loops).
+  constexpr std::size_t kCols = 64;
+  parallel_for(0, (dim + kCols - 1) / kCols, threads, [&](std::size_t slice) {
+    const std::size_t begin = slice * kCols;
+    const std::size_t end = std::min(dim, begin + kCols);
+    const std::size_t width = end - begin;
+    double dots[kCols];
+    for (std::size_t i = k; i-- > 0;) {
+      const auto& st = steps[i];
+      double* top = work.data() + i * dim + begin;
+      for (std::size_t c = 0; c < width; ++c) top[c] *= st.sign;
+      if (st.beta == 0.0) continue;
+      const std::size_t m = st.u.size();
+      for (std::size_t c = 0; c < width; ++c) dots[c] = 0.0;
+      for (std::size_t j = 0; j < m; ++j) {
+        const double uj = st.u[j];
+        const double* row = work.data() + (i + j) * dim + begin;
+        for (std::size_t c = 0; c < width; ++c) dots[c] += uj * row[c];
+      }
+      for (std::size_t c = 0; c < width; ++c) dots[c] *= st.beta;
+      for (std::size_t j = 0; j < m; ++j) {
+        const double uj = st.u[j];
+        double* row = work.data() + (i + j) * dim + begin;
+        for (std::size_t c = 0; c < width; ++c) row[c] -= uj * dots[c];
+      }
+    }
   });
+
+  std::vector<float> out(work.size());
+  for (std::size_t i = 0; i < work.size(); ++i) out[i] = static_cast<float>(work[i]);
   return out;
 }
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(epzero VERSION 0.1.0 LANGUAGES CXX)
+project(epzero VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,6 +13,7 @@ endif()
 option(EPZERO_BUILD_TESTS "Build unit tests" ON)
 option(EPZERO_BUILD_BENCH "Build benchmarks" ON)
 option(EPZERO_BUILD_PYTHON "Build the Python module (normally via pip install ./engine)" OFF)
+set(EPZERO_BUILD_CUDA "AUTO" CACHE STRING "Build native CUDA C++ GPU backend: AUTO, ON, or OFF")
 set(EPZERO_SANITIZE "" CACHE STRING "Sanitizer to enable: address, thread, or undefined")
 
 if(EPZERO_SANITIZE)
@@ -49,23 +50,57 @@ find_package(Threads REQUIRED)
 
 add_library(epzero_engine
   src/auto.cpp
+  src/binary.cpp
   src/distance.cpp
   src/distance_scalar.cpp
   src/hnsw.cpp
   src/metadata.cpp
+  src/multivector.cpp
   src/recall.cpp
   src/database.cpp
+  src/sparse.cpp
   src/text.cpp
   src/brute_force.cpp
   src/dataset.cpp
 )
 target_include_directories(epzero_engine PUBLIC include PRIVATE src)
 target_link_libraries(epzero_engine PUBLIC Threads::Threads)
+
+# Native CUDA C++ GPU backend (cuBLAS GEMM + warp Top-K + CAGRA-style GPU HNSW).
+set(EPZERO_CUDA_ENABLED OFF)
+if(NOT EMSCRIPTEN AND NOT EPZERO_SANITIZE AND NOT EPZERO_BUILD_FUZZ AND NOT EPZERO_BUILD_CUDA STREQUAL "OFF")
+  include(CheckLanguage)
+  check_language(CUDA)
+  if(CMAKE_CUDA_COMPILER)
+    enable_language(CUDA)
+    find_package(CUDAToolkit QUIET)
+    if(CUDAToolkit_FOUND)
+      set(EPZERO_CUDA_ENABLED ON)
+    endif()
+  endif()
+  if(EPZERO_BUILD_CUDA STREQUAL "ON" AND NOT EPZERO_CUDA_ENABLED)
+    message(FATAL_ERROR "EPZERO_BUILD_CUDA=ON requested, but CUDA compiler (nvcc) or CUDAToolkit was not found")
+  endif()
+endif()
+if(EPZERO_CUDA_ENABLED)
+  message(STATUS "Epzero CUDA GPU backend: ENABLED (${CMAKE_CUDA_COMPILER})")
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+    set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89;90" CACHE STRING "CUDA architectures" FORCE)
+  endif()
+  set(CMAKE_CUDA_STANDARD 17)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  target_sources(epzero_engine PRIVATE src/gpu_cuda.cu)
+  target_link_libraries(epzero_engine PRIVATE CUDA::cudart CUDA::cublas)
+  target_compile_definitions(epzero_engine PUBLIC EPZERO_HAVE_CUDA=1)
+else()
+  message(STATUS "Epzero CUDA GPU backend: OFF (CPU-only stub)")
+  target_sources(epzero_engine PRIVATE src/gpu_stub.cpp)
+endif()
 if(MSVC)
-  target_compile_options(epzero_engine PRIVATE /W3 /utf-8 /permissive- /Zc:__cplusplus)
+  target_compile_options(epzero_engine PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W3;/utf-8;/permissive-;/Zc:__cplusplus>)
   target_compile_definitions(epzero_engine PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
 else()
-  target_compile_options(epzero_engine PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(epzero_engine PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>)
 endif()
 set_target_properties(epzero_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -123,6 +158,21 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
   endif()
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
   target_sources(epzero_engine PRIVATE src/distance_neon.cpp)
+  include(CheckCXXSourceCompiles)
+  set(CMAKE_REQUIRED_FLAGS "-march=armv8.2-a+dotprod")
+  check_cxx_source_compiles([[
+    #include <arm_neon.h>
+    int main(int argc, char**) {
+      int8x16_t a = vdupq_n_s8(static_cast<signed char>(argc));
+      int32x4_t acc = vdotq_s32(vdupq_n_s32(0), a, a);
+      return vaddvq_s32(acc);
+    }]] EPZERO_TOOLCHAIN_NEON_DOTPROD)
+  unset(CMAKE_REQUIRED_FLAGS)
+  if(EPZERO_TOOLCHAIN_NEON_DOTPROD)
+    target_sources(epzero_engine PRIVATE src/distance_neon_dotprod.cpp)
+    set_source_files_properties(src/distance_neon_dotprod.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod")
+    set_property(SOURCE src/distance.cpp src/hnsw.cpp APPEND PROPERTY COMPILE_DEFINITIONS EPZERO_HAVE_NEON_DOTPROD)
+  endif()
 elseif(EMSCRIPTEN)
   target_sources(epzero_engine PRIVATE src/distance_wasm.cpp)
 endif()
@@ -140,7 +190,7 @@ if(EPZERO_BUILD_TESTS)
   FetchContent_MakeAvailable(googletest)
 
   enable_testing()
-  add_executable(epzero_tests tests/auto_test.cpp tests/distance_test.cpp tests/half_test.cpp tests/hnsw_test.cpp tests/metadata_test.cpp tests/recall_test.cpp tests/dataset_test.cpp tests/database_test.cpp tests/text_test.cpp)
+  add_executable(epzero_tests tests/auto_test.cpp tests/distance_test.cpp tests/half_test.cpp tests/hnsw_test.cpp tests/metadata_test.cpp tests/modalities_test.cpp tests/recall_test.cpp tests/dataset_test.cpp tests/database_test.cpp tests/text_test.cpp)
   target_link_libraries(epzero_tests PRIVATE epzero_engine GTest::gtest_main)
   target_compile_definitions(epzero_tests PRIVATE EPZERO_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
   if(EMSCRIPTEN)
@@ -239,7 +289,7 @@ endif()
 
 if(EPZERO_BUILD_PYTHON)
   find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
-  find_package(pybind11 CONFIG REQUIRED)
+  find_package(pybind11 2.12 CONFIG REQUIRED)  # 2.11 and older read numpy 2 arrays wrongly (strides of 0)
   pybind11_add_module(epzero_python python/epzero_py.cpp)
   # The compiled core of the Python package epzero (engine/python/epzero), installed inside it.
   set_target_properties(epzero_python PROPERTIES OUTPUT_NAME _core)

@@ -46,7 +46,7 @@ class Plan:
     nav_rotate: bool = False    # those directions in a random basis with equal variances (on for 4-bit walks)
     fast_build: bool = True     # build on the 8-bit codes
     refine: bool = True         # a second pass: every node searches the finished graph and reconnects
-    refine_ef: int | None = None  # that pass's beam width; None: efConstruction with directions, half without
+    refine_ef: int | None = None  # that pass's beam width; None: efConstruction for 8-bit walks on directions, half otherwise
     fill_after: bool = False    # give free link slots to the closest two-hop neighbours
     half_vectors: bool = False  # keep the full vectors as 16-bit floats: half their memory, a little speed and recall
     extra_backlinks: int = 0    # each insertion is also linked from this many nearby nodes it did not choose

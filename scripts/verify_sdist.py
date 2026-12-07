@@ -12,11 +12,14 @@ import tomllib
 
 REQUIRED = (
     'CMakeLists.txt', 'pyproject.toml', 'PKG-INFO', 'LICENSE', 'python/README.md',
-    'include/epzero/hnsw.h', 'include/epzero/text.h', 'src/hnsw.cpp', 'src/text.cpp',
-    'python/epzero_py.cpp', 'python/epzero/__init__.py', 'python/epzero/ir.py',
+    'include/epzero/hnsw.h', 'include/epzero/parallel.h', 'include/epzero/text.h',
+    'include/epzero/sparse.h', 'include/epzero/multivector.h', 'include/epzero/binary.h', 'include/epzero/gpu.h',
+    'src/hnsw.cpp', 'src/text.cpp', 'src/sparse.cpp', 'src/multivector.cpp', 'src/binary.cpp',
+    'src/gpu_cuda.cu', 'src/gpu_stub.cpp', 'src/distance_neon_dotprod.cpp',
+    'python/epzero_py.cpp', 'python/epzero/__init__.py', 'python/epzero/ir.py', 'python/epzero/server.py',
     'python/epzero/collection_cli.py', 'python/epzero/collection_ids.py',
     'python/epzero/snapshots.py', 'python/epzero/ingest.py',
-    'python/tests/test_storage_reclamation.py', 'python/tests/test_ingest.py',
+    'python/tests/test_durable_collection.py', 'python/tests/test_storage_reclamation.py', 'python/tests/test_ingest.py',
     'python/tests/data/collection-released-0.6.0/legacy/vectors.epzero',
     'python/tests/data/collection-released-0.6.0/legacy/text.epzero',
     'python/tests/data/collection-released-0.6.0/legacy/ids.json',

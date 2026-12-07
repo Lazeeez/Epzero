@@ -191,6 +191,140 @@ float ip_half_avx512(const float* a, const std::uint16_t* b, std::size_t dim) no
   return 1.0f - dot;
 }
 
+void l2_x4_avx512(const float* q, const float* b0, const float* b1, const float* b2, const float* b3,
+                  std::size_t dim, float out[4]) noexcept {
+  __m512 acc0 = _mm512_setzero_ps();
+  __m512 acc1 = _mm512_setzero_ps();
+  __m512 acc2 = _mm512_setzero_ps();
+  __m512 acc3 = _mm512_setzero_ps();
+  std::size_t i = 0;
+  for (; i + 16 <= dim; i += 16) {
+    const __m512 qv = _mm512_loadu_ps(q + i);
+    const __m512 d0 = _mm512_sub_ps(qv, _mm512_loadu_ps(b0 + i));
+    const __m512 d1 = _mm512_sub_ps(qv, _mm512_loadu_ps(b1 + i));
+    const __m512 d2 = _mm512_sub_ps(qv, _mm512_loadu_ps(b2 + i));
+    const __m512 d3 = _mm512_sub_ps(qv, _mm512_loadu_ps(b3 + i));
+    acc0 = _mm512_fmadd_ps(d0, d0, acc0);
+    acc1 = _mm512_fmadd_ps(d1, d1, acc1);
+    acc2 = _mm512_fmadd_ps(d2, d2, acc2);
+    acc3 = _mm512_fmadd_ps(d3, d3, acc3);
+  }
+  if (i < dim) {
+    const __mmask16 m = tail_mask(dim - i);
+    const __m512 qv = _mm512_maskz_loadu_ps(m, q + i);
+    const __m512 d0 = _mm512_sub_ps(qv, _mm512_maskz_loadu_ps(m, b0 + i));
+    const __m512 d1 = _mm512_sub_ps(qv, _mm512_maskz_loadu_ps(m, b1 + i));
+    const __m512 d2 = _mm512_sub_ps(qv, _mm512_maskz_loadu_ps(m, b2 + i));
+    const __m512 d3 = _mm512_sub_ps(qv, _mm512_maskz_loadu_ps(m, b3 + i));
+    acc0 = _mm512_fmadd_ps(d0, d0, acc0);
+    acc1 = _mm512_fmadd_ps(d1, d1, acc1);
+    acc2 = _mm512_fmadd_ps(d2, d2, acc2);
+    acc3 = _mm512_fmadd_ps(d3, d3, acc3);
+  }
+  out[0] = _mm512_reduce_add_ps(acc0);
+  out[1] = _mm512_reduce_add_ps(acc1);
+  out[2] = _mm512_reduce_add_ps(acc2);
+  out[3] = _mm512_reduce_add_ps(acc3);
+}
+
+void ip_x4_avx512(const float* q, const float* b0, const float* b1, const float* b2, const float* b3,
+                  std::size_t dim, float out[4]) noexcept {
+  __m512 acc0 = _mm512_setzero_ps();
+  __m512 acc1 = _mm512_setzero_ps();
+  __m512 acc2 = _mm512_setzero_ps();
+  __m512 acc3 = _mm512_setzero_ps();
+  std::size_t i = 0;
+  for (; i + 16 <= dim; i += 16) {
+    const __m512 qv = _mm512_loadu_ps(q + i);
+    acc0 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(b0 + i), acc0);
+    acc1 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(b1 + i), acc1);
+    acc2 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(b2 + i), acc2);
+    acc3 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(b3 + i), acc3);
+  }
+  if (i < dim) {
+    const __mmask16 m = tail_mask(dim - i);
+    const __m512 qv = _mm512_maskz_loadu_ps(m, q + i);
+    acc0 = _mm512_fmadd_ps(qv, _mm512_maskz_loadu_ps(m, b0 + i), acc0);
+    acc1 = _mm512_fmadd_ps(qv, _mm512_maskz_loadu_ps(m, b1 + i), acc1);
+    acc2 = _mm512_fmadd_ps(qv, _mm512_maskz_loadu_ps(m, b2 + i), acc2);
+    acc3 = _mm512_fmadd_ps(qv, _mm512_maskz_loadu_ps(m, b3 + i), acc3);
+  }
+  out[0] = 1.0f - _mm512_reduce_add_ps(acc0);
+  out[1] = 1.0f - _mm512_reduce_add_ps(acc1);
+  out[2] = 1.0f - _mm512_reduce_add_ps(acc2);
+  out[3] = 1.0f - _mm512_reduce_add_ps(acc3);
+}
+
+void l2_half_x4_avx512(const float* q, const std::uint16_t* b0, const std::uint16_t* b1, const std::uint16_t* b2,
+                       const std::uint16_t* b3, std::size_t dim, float out[4]) noexcept {
+  __m512 acc0 = _mm512_setzero_ps();
+  __m512 acc1 = _mm512_setzero_ps();
+  __m512 acc2 = _mm512_setzero_ps();
+  __m512 acc3 = _mm512_setzero_ps();
+  std::size_t i = 0;
+  for (; i + 16 <= dim; i += 16) {
+    const __m512 qv = _mm512_loadu_ps(q + i);
+    const __m512 d0 = _mm512_sub_ps(qv, load_half_512(b0 + i));
+    const __m512 d1 = _mm512_sub_ps(qv, load_half_512(b1 + i));
+    const __m512 d2 = _mm512_sub_ps(qv, load_half_512(b2 + i));
+    const __m512 d3 = _mm512_sub_ps(qv, load_half_512(b3 + i));
+    acc0 = _mm512_fmadd_ps(d0, d0, acc0);
+    acc1 = _mm512_fmadd_ps(d1, d1, acc1);
+    acc2 = _mm512_fmadd_ps(d2, d2, acc2);
+    acc3 = _mm512_fmadd_ps(d3, d3, acc3);
+  }
+  float s0 = _mm512_reduce_add_ps(acc0);
+  float s1 = _mm512_reduce_add_ps(acc1);
+  float s2 = _mm512_reduce_add_ps(acc2);
+  float s3 = _mm512_reduce_add_ps(acc3);
+  for (; i < dim; ++i) {
+    const float qi = q[i];
+    const float d0 = qi - half::to_float(b0[i]);
+    const float d1 = qi - half::to_float(b1[i]);
+    const float d2 = qi - half::to_float(b2[i]);
+    const float d3 = qi - half::to_float(b3[i]);
+    s0 += d0 * d0;
+    s1 += d1 * d1;
+    s2 += d2 * d2;
+    s3 += d3 * d3;
+  }
+  out[0] = s0;
+  out[1] = s1;
+  out[2] = s2;
+  out[3] = s3;
+}
+
+void ip_half_x4_avx512(const float* q, const std::uint16_t* b0, const std::uint16_t* b1, const std::uint16_t* b2,
+                       const std::uint16_t* b3, std::size_t dim, float out[4]) noexcept {
+  __m512 acc0 = _mm512_setzero_ps();
+  __m512 acc1 = _mm512_setzero_ps();
+  __m512 acc2 = _mm512_setzero_ps();
+  __m512 acc3 = _mm512_setzero_ps();
+  std::size_t i = 0;
+  for (; i + 16 <= dim; i += 16) {
+    const __m512 qv = _mm512_loadu_ps(q + i);
+    acc0 = _mm512_fmadd_ps(qv, load_half_512(b0 + i), acc0);
+    acc1 = _mm512_fmadd_ps(qv, load_half_512(b1 + i), acc1);
+    acc2 = _mm512_fmadd_ps(qv, load_half_512(b2 + i), acc2);
+    acc3 = _mm512_fmadd_ps(qv, load_half_512(b3 + i), acc3);
+  }
+  float s0 = _mm512_reduce_add_ps(acc0);
+  float s1 = _mm512_reduce_add_ps(acc1);
+  float s2 = _mm512_reduce_add_ps(acc2);
+  float s3 = _mm512_reduce_add_ps(acc3);
+  for (; i < dim; ++i) {
+    const float qi = q[i];
+    s0 += qi * half::to_float(b0[i]);
+    s1 += qi * half::to_float(b1[i]);
+    s2 += qi * half::to_float(b2[i]);
+    s3 += qi * half::to_float(b3[i]);
+  }
+  out[0] = 1.0f - s0;
+  out[1] = 1.0f - s1;
+  out[2] = 1.0f - s2;
+  out[3] = 1.0f - s3;
+}
+
 }  // namespace epzero::kernels
 
 #endif

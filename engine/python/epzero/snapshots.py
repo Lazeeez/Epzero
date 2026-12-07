@@ -11,7 +11,7 @@ import stat
 from .collection_ids import unique_object
 
 GENERATION = re.compile(r"generation-[0-9a-f]{32}")
-COMPONENTS = {"vectors.epzero", "text.epzero", "ids.json"}
+COMPONENTS = {"vectors.epzero", "text.epzero", "metadata.epzero", "ids.json"}
 
 
 def _is_link(path):
@@ -59,6 +59,59 @@ def folder_lock(folder, *, write=False, create=False):
                 yield
             finally:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def acquire_exclusive_lock(folder, *, create=True):
+    """Non-blocking process-level exclusive lock for a long-lived durable Collection handle.
+
+    Returns an open stream holding the lock; release it with release_exclusive_lock(stream).
+    Raises RuntimeError immediately if another writer already holds the lock.
+    """
+    folder = Path(folder)
+    if create:
+        folder.mkdir(parents=True, exist_ok=True)
+    lock = folder / ".collection.lock"
+    if lock.is_symlink() or (lock.exists() and _is_link(lock)):
+        raise ValueError("collection lock must not be a symlink or reparse point")
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    except FileExistsError:
+        fd = os.open(lock, os.O_RDWR)
+    else:
+        os.write(fd, b"\0")
+    os.lseek(fd, 0, os.SEEK_SET)
+    stream = os.fdopen(fd, "rb", buffering=0)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        stream.close()
+        raise RuntimeError(f"durable collection is already open in another writer: {folder}") from exc
+    return stream
+
+
+def release_exclusive_lock(stream) -> None:
+    if stream is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
 
 
 def manifest(folder):

@@ -33,7 +33,7 @@ struct AutoFixed {
   std::optional<bool> nav_rotate;  // HnswParams::nav_rotate (otherwise on when code_bits is 4 and nav_dim is set)
   std::optional<bool> fast_build;
   std::optional<bool> refine;      // refine_links() after the build
-  std::optional<std::size_t> refine_ef;  // that pass's beam (default: efConstruction with directions, half without)
+  std::optional<std::size_t> refine_ef;  // that pass's beam (default: efConstruction for 8-bit walks on directions, half otherwise)
   std::optional<bool> fill_after;  // fill_free_links() after the build
   std::optional<std::size_t> rerank;
   std::optional<float> rerank_z;
@@ -41,7 +41,9 @@ struct AutoFixed {
   std::optional<std::pair<std::size_t, std::size_t>> prefetch;  // (depth, lines); skips timing
   std::optional<bool> half_vectors;  // 16-bit full vectors: half their memory (never chosen automatically)
   std::optional<std::size_t> extra_backlinks;  // HnswParams::extra_backlinks (0 unless set)
-  std::optional<std::size_t> code_bits;  // 8 or 4 (otherwise 8, or the faster of the two with measure_code_bits)
+  // 8 or 4 (otherwise 8, or the faster of the two with measure_code_bits). At 4, unless nav_dim is fixed, the
+  // 4-bit and 8-bit rules' direction counts are timed on a sample when they differ, and the faster is built.
+  std::optional<std::size_t> code_bits;
 };
 
 struct AutoOptions {
@@ -69,7 +71,10 @@ struct AutoOptions {
   // don't walk on the data's directions when that is slower. Cheaper than measure_nav: two small trials.
   bool check_walk = false;
   // Unless code_bits is fixed: time the walk on 8-bit and on 4-bit codes of the same graph and keep 4 bits
-  // only if at least 3% faster at the recall target. Opt-in: on the Gold 6226 the choice was within 3% of the
+  // only if at least 3% faster at the recall target. Where the variance rules give the two widths different
+  // numbers of principal directions, 8 bits on the 8-bit rule's count and 4 bits on both counts are each built
+  // on a sample and timed the same way (as measure_nav's trial is), and the full index is built with the
+  // fastest (4 bits again only if 3% faster). Opt-in: on the Gold 6226 the choice was within 3% of the
   // better one on 9 of 12 datasets, and 24% slower on GooAQ (round 14, docs/performance.md).
   bool measure_code_bits = false;
 };

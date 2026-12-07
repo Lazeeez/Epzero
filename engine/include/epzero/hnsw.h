@@ -223,8 +223,8 @@ class HnswIndex {
   HnswIndex& operator=(const HnswIndex&) = delete;
 
   // SQ8 only: learns per-dimension ranges from a representative sample. Must be called before
-  // the first add(); values outside the sampled range are clamped.
-  void train(const float* data, std::size_t n);
+  // the first add(); values outside the sampled range are clamped. `threads == 0` uses every core.
+  void train(const float* data, std::size_t n, std::size_t threads = 0);
   bool trained() const noexcept {
     return params_.quantization == Quantization::None || !sq8_scale_.empty() || !rbq_center_.empty();
   }
@@ -232,6 +232,9 @@ class HnswIndex {
   // Inserts a vector of params().dim floats. Throws std::length_error when the index is full
   // and std::invalid_argument when `label` is already present.
   void add(std::uint64_t label, const float* vector);
+  // Direct int8 quantized embedding ingestion: converts each int8 coordinate by `v * scale`
+  // (default 1/127) and inserts into the index.
+  void add_int8(std::uint64_t label, const std::int8_t* vector, float scale = 1.0f / 127.0f);
 
   // Tombstones `label`; returns false if it is not present. The label may be added again.
   bool remove(std::uint64_t label);
@@ -244,6 +247,10 @@ class HnswIndex {
   // Returns up to k nearest live neighbors, closest first.
   std::vector<SearchResult> search(const float* query, std::size_t k,
                                    const SearchOptions& options = {}) const;
+  // Zero-allocation search writing up to `k` labels and distances directly into caller buffers.
+  // Returns the number of results written (<= k).
+  std::size_t search_into(const float* query, std::size_t k, std::uint64_t* out_labels, float* out_distances,
+                          const SearchOptions& options = {}) const;
 
   // The exact top-k: scores every live vector (only the allowed ones, with a filter). It is the
   // ground truth that recall is measured against, at the cost of a full scan. Uses the
@@ -284,6 +291,16 @@ class HnswIndex {
   // index that keeps growing sets it again after load(). Must not run concurrently with add().
   void set_extra_backlinks(std::size_t count) { params_.extra_backlinks = count; }
 
+  // Payload-aware graph shortcut links (Qdrant / Filtered-Vamana style): for each group of labels
+  // sharing a categorical metadata value (e.g. tenant_id or category), connects nodes within the
+  // group to up to `m_per_node` intra-group neighbors. Dramatically improves filtered-search recall
+  // and latency in the 0.5-10% selectivity valley with zero cost on unfiltered searches.
+  // Must not run concurrently with add() or remove(). Returns the total directed shortcut edges built.
+  std::size_t build_payload_links(const std::vector<std::vector<std::uint64_t>>& groups,
+                                  std::size_t m_per_node = 8, std::size_t threads = 0);
+  void clear_payload_links();
+  std::size_t payload_link_count() const noexcept { return payload_edges_.size(); }
+
   // SQ8: the share of the vectors' variance (in code space, up to `sample` live vectors) that their
   // 8-bit codes miss. Rounding alone loses about 1e-4; a vector added outside the ranges train() saw is
   // clipped to them and loses far more. 0 for other quantizations, or without the full vectors.
@@ -293,6 +310,12 @@ class HnswIndex {
   // keeping the graph, for when vectors added since the build lie outside the ranges (code_error).
   // Not thread-safe: nothing else may use the index meanwhile.
   void requantize(std::size_t threads = 0);
+
+  // SQ8 with full vectors: refits the principal-direction basis (respecting nav_rotate) and code ranges
+  // on the live vectors and re-encodes every node in place without rebuilding the graph. If
+  // `new_nav_dim == 0`, keeps current nav_dim; otherwise reallocates layer 0 copying all graph links.
+  // Updates profile_.nav_variance. Not thread-safe: nothing else may use the index meanwhile.
+  void retrain_nav(std::size_t new_nav_dim = 0, std::size_t threads = 0);
 
   // SQ8 with full vectors: re-encodes every node's codes at `bits` (8 or 4) from its full vector, keeping
   // the graph and the code ranges, so a graph built on 8-bit codes can be walked on 4-bit ones (or back).
@@ -355,6 +378,7 @@ class HnswIndex {
   void set_profile(IndexProfile profile) { profile_ = std::move(profile); }
 
  private:
+  friend class GpuHnswIndex;
   using id_t = std::uint32_t;
   struct Candidate {
     float distance;
@@ -387,6 +411,14 @@ class HnswIndex {
   // The full-precision distance from `query` to node `id`, from whichever copy is kept.
   float full_distance(const float* query, id_t id) const noexcept {
     return half_ ? dist_half_(query, half_vector(id), params_.dim) : dist_(query, full_vector(id), params_.dim);
+  }
+  bool has_full_x4() const noexcept { return half_ ? dist_half_x4_ != nullptr : dist_x4_ != nullptr; }
+  void full_distance_x4(const float* query, id_t id0, id_t id1, id_t id2, id_t id3, float out[4]) const noexcept {
+    if (half_) {
+      dist_half_x4_(query, half_vector(id0), half_vector(id1), half_vector(id2), half_vector(id3), params_.dim, out);
+    } else {
+      dist_x4_(query, full_vector(id0), full_vector(id1), full_vector(id2), full_vector(id3), params_.dim, out);
+    }
   }
   const void* full_address(id_t id) const noexcept {
     return half_ ? static_cast<const void*>(half_vector(id)) : static_cast<const void*>(full_vector(id));
@@ -422,6 +454,18 @@ class HnswIndex {
   std::size_t max_links(int layer) const noexcept { return layer == 0 ? max_links0_ : params_.M; }
 
   float pair_distance(id_t a, id_t b) const noexcept;
+  // pair_distance split in two where it would decode 8-bit codes: one node folded into weights once (as a
+  // query is), then scored against other nodes' codes without decoding them.
+  struct FoldedNode {
+    id_t id = 0;
+    const float* weights = nullptr;  // nullptr: not folded, pair_distance(id, other) instead
+    float offset = 0.0f;
+    float norm = 0.0f;
+  };
+  bool folds_pairs() const noexcept;
+  // `weights` holds code_dim() floats and must outlive the result's use.
+  FoldedNode fold_node(id_t id, float* weights) const noexcept;
+  float pair_distance(const FoldedNode& a, id_t b) const noexcept;
   int random_level();
   void copy_links(id_t id, int layer, std::vector<id_t>& out) const;
   // Caller must hold node_locks_[id].
@@ -457,13 +501,19 @@ class HnswIndex {
   void connect(id_t id, const std::vector<Candidate>& neighbors, int layer);
   void add_extra_backlinks(id_t id, const std::vector<Candidate>& candidates, const std::vector<Candidate>& chosen);
 
+  std::size_t search_core(const float* query, std::size_t k, const SearchOptions& options,
+                          std::vector<Candidate>& candidates) const;
+
   HnswParams params_;
   SimdLevel simd_level_;
   DistanceFn dist_;
+  DistanceX4Fn dist_x4_ = nullptr;
   Sq8DotFn sq8_dot_;
   // SQ8 in integers (int8 per-query weights), where the CPU has a kernel faster than the float one.
   Sq8IntDotFn sq8_int_dot_;
-  Sq8IntDotFn sq4_int_dot_;  // 4-bit codes: always set (a scalar kernel at worst)
+  Sq8IntDotX4Fn sq8_int_dot_x4_;
+  Sq8IntMatvec4Fn sq8_int_matvec4_;
+  Sq4Kernels sq4_kernels_;  // 4-bit codes: 1-way + 4-way + optional AVX-512 VNNI weight prepack
   RabitqIpFn rabitq_ip_;
   std::size_t max_links0_;
   double level_mult_;
@@ -497,6 +547,7 @@ class HnswIndex {
   std::unique_ptr<float[], AlignedFree> full_;
   std::unique_ptr<std::uint16_t[], AlignedFree> half_;  // instead of full_, with half_vectors
   HalfDistanceFn dist_half_ = nullptr;
+  HalfDistanceX4Fn dist_half_x4_ = nullptr;
   HalfToFloatFn half_to_float_ = nullptr;  // widens a whole 16-bit vector (full_floats)
   FloatToHalfFn float_to_half_ = nullptr;  // narrows a whole 32-bit vector to 16-bit (add)
 
@@ -535,6 +586,10 @@ class HnswIndex {
   std::size_t prefetch_depth_ = std::numeric_limits<std::size_t>::max();  // everything up front
   std::size_t prefetch_lines_ = 1;
   IndexProfile profile_;
+
+  // Optional payload-aware shortcut edges (CSR format, indexed by internal slot id). Empty when unused.
+  std::vector<std::uint32_t> payload_offsets_;
+  std::vector<id_t> payload_edges_;
 };
 
 }  // namespace epzero

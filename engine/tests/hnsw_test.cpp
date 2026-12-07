@@ -12,10 +12,13 @@
 #include <thread>
 #include <vector>
 
+#include "epzero/auto.h"
 #include "epzero/brute_force.h"
 #include "epzero/dataset.h"
 #include "epzero/hnsw.h"
+#include "epzero/parallel.h"
 #include "../src/pca.h"
+#include "../src/visited_pool.h"
 
 namespace epzero {
 namespace {
@@ -725,6 +728,8 @@ TEST_F(HnswTest, RerankStopCapsAtTheBeamWidth) {
     index.search(data_.queries.row(q), kK, {.ef = 200, .rerank = 15, .stats = &fixed});
     index.search(data_.queries.row(q), kK, {.ef = 200, .rerank = 15, .rerank_z = 1e5f, .stats = &stopping});
     // The same walk in both searches; only the re-rank differs: 200 candidates against 15.
+    EXPECT_EQ(fixed.full_distance_computations, 15u);
+    EXPECT_EQ(stopping.full_distance_computations, 200u);
     EXPECT_EQ(stopping.full_distance_computations - fixed.full_distance_computations, 200u - 15u);
   }
 }
@@ -1328,6 +1333,188 @@ TEST_F(HnswTest, TombstoneBeamHandlesDeletionsAndPatience) {
   }
   EXPECT_GE(static_cast<double>(hits) / static_cast<double>(total), 0.94);
   EXPECT_GE(static_cast<double>(hits_patience) / static_cast<double>(total), 0.90);
+}
+
+TEST(Hnsw, CompactFourBitSq8BuildsAtEightBitsAndKeepsRecall) {
+  constexpr std::size_t n = 1200, dim = 64, k = 10;
+  auto data = make_clustered(n, 30, dim, 12, 19);
+  HnswParams p{.dim = dim, .metric = Metric::L2, .max_elements = n, .M = 16, .ef_construction = 120,
+               .quantization = Quantization::SQ8, .keep_vectors = true, .nav_dim = 32, .nav_rotate = true,
+               .fast_build = true, .code_bits = 4};
+  HnswIndex index(p);
+  index.train(data.base.data.data(), n, 2);
+  for (std::size_t i = 0; i < n; ++i) index.add(i, data.base.row(i));
+  for (std::size_t i = 0; i < n; i += 4) EXPECT_TRUE(index.remove(i));
+
+  auto compact = index.compacted(2, /*shrink_capacity=*/true);
+  EXPECT_EQ(compact->params().code_bits, 4u);
+  EXPECT_EQ(compact->live_count(), n - n / 4);
+  EXPECT_EQ(compact->size(), n - n / 4);
+  std::size_t hits = 0, total = 0;
+  for (std::size_t q = 0; q < data.queries.n; ++q) {
+    const auto truth = compact->exact_search(data.queries.row(q), k);
+    const auto got = compact->search(data.queries.row(q), k, {.ef = 96, .rerank = 48, .rerank_z = 3.0f});
+    for (const auto& r : got) {
+      for (const auto& t : truth) if (r.label == t.label) ++hits;
+    }
+    total += truth.size();
+  }
+  EXPECT_GE(static_cast<double>(hits) / static_cast<double>(total), 0.92);
+}
+
+TEST(Hnsw, NavRotateLargeSubspaceIsOrthonormalAndDeterministic) {
+  constexpr std::size_t n = 600, dim = 256, nav = 128;
+  auto data = make_clustered(n, 0, dim, 10, 71);
+  HnswParams p{.dim = dim, .metric = Metric::L2, .max_elements = n, .M = 16, .ef_construction = 64,
+               .quantization = Quantization::SQ8, .keep_vectors = true, .nav_dim = nav, .nav_rotate = true};
+  HnswIndex idx1(p), idx4(p);
+  idx1.train(data.base.data.data(), n, 1);
+  idx4.train(data.base.data.data(), n, 4);
+  const auto& b1 = idx1.nav_basis();
+  const auto& b4 = idx4.nav_basis();
+  ASSERT_EQ(b1.size(), nav * dim);
+  ASSERT_EQ(b4.size(), nav * dim);
+  // Deterministic across thread counts (up to tiny float accumulation tolerance).
+  for (std::size_t i = 0; i < b1.size(); ++i) EXPECT_NEAR(b1[i], b4[i], 1e-5f);
+  // Exact orthonormality: B * B^T == I_nav.
+  double max_err = 0.0;
+  for (std::size_t i = 0; i < nav; ++i) {
+    for (std::size_t j = i; j < nav; ++j) {
+      double dot = 0.0;
+      for (std::size_t d = 0; d < dim; ++d) {
+        dot += static_cast<double>(b1[i * dim + d]) * static_cast<double>(b1[j * dim + d]);
+      }
+      const double target = (i == j) ? 1.0 : 0.0;
+      max_err = std::max(max_err, std::abs(dot - target));
+    }
+  }
+  EXPECT_LT(max_err, 1e-4);
+}
+
+TEST(Hnsw, RetrainNavAdaptsToDriftedSubspaceInPlaceAndResizes) {
+  constexpr std::size_t n = 1000, dim = 128, k = 10, n_clusters = 20;
+  std::mt19937_64 rng(606);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  std::vector<float> centers_a(n_clusters * dim, 0.0f), centers_b(n_clusters * dim, 0.0f);
+  for (std::size_t c = 0; c < n_clusters; ++c) {
+    for (std::size_t d = 0; d < 24; ++d) centers_a[c * dim + d] = normal(rng) * 3.0f;
+    for (std::size_t d = 32; d < 64; ++d) centers_b[c * dim + d] = normal(rng) * 4.0f;
+  }
+  std::vector<float> sub_a(n * dim, 0.0f), sub_b(n * dim, 0.0f);
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::size_t c = i % n_clusters;
+    for (std::size_t d = 0; d < dim; ++d) {
+      sub_a[i * dim + d] = centers_a[c * dim + d] + normal(rng) * (d < 24 ? 0.35f : 0.03f);
+      sub_b[i * dim + d] = centers_b[c * dim + d] + normal(rng) * (d >= 32 && d < 64 ? 0.35f : 0.03f);
+    }
+  }
+  HnswParams p{.dim = dim, .metric = Metric::L2, .max_elements = 2 * n, .M = 16, .ef_construction = 96,
+               .quantization = Quantization::SQ8, .keep_vectors = true, .nav_dim = 32, .nav_rotate = true};
+  HnswIndex idx(p);
+  idx.train(sub_a.data(), n, 2);
+  for (std::size_t i = 0; i < n; ++i) idx.add(i, sub_a.data() + i * dim);
+  for (std::size_t i = 0; i < n; ++i) idx.add(n + i, sub_b.data() + i * dim);
+
+  auto eval_sub_b = [&] {
+    std::size_t hits = 0, total = 0;
+    for (std::size_t q = 0; q < 20; ++q) {
+      const float* qv = sub_b.data() + (q * 37 % n) * dim;
+      const auto truth = idx.exact_search(qv, k);
+      const auto got = idx.search(qv, k, {.ef = 80, .rerank = 40});
+      for (const auto& r : got) for (const auto& t : truth) if (r.label == t.label) ++hits;
+      total += truth.size();
+    }
+    return static_cast<double>(hits) / static_cast<double>(total);
+  };
+
+  const double var_before = nav_variance(idx, 2);
+  const double rec_before = eval_sub_b();
+  EXPECT_LT(var_before, 0.50);
+  EXPECT_LT(rec_before, 0.85);
+
+  // In-place refit keeping nav_dim=32, then resize to nav_dim=64 (covers both sub_a and sub_b).
+  idx.retrain_nav(0, 2);
+  EXPECT_EQ(idx.params().nav_dim, 32u);
+  EXPECT_GT(nav_variance(idx, 2), var_before + 0.25);
+
+  idx.retrain_nav(64, 2);
+  EXPECT_EQ(idx.params().nav_dim, 64u);
+  EXPECT_GT(nav_variance(idx, 2), 0.90);
+  EXPECT_NEAR(idx.profile().nav_variance, nav_variance(idx, 2), 0.03);
+  const double rec_after = eval_sub_b();
+  EXPECT_GT(rec_after, rec_before + 0.15);
+  EXPECT_GE(rec_after, 0.95);
+}
+
+TEST_F(HnswTest, SearchIntoMatchesSearchExactly) {
+  for (bool use_sq8 : {false, true}) {
+    HnswParams p = use_sq8 ? sq8_params(Metric::L2, true) : params_for(Metric::L2);
+    p.half_vectors = use_sq8;
+    HnswIndex idx(p);
+    if (use_sq8) idx.train(data_.base.data.data(), kBase);
+    for (std::size_t i = 0; i < kBase; ++i) idx.add(i, data_.base.row(i));
+    for (std::size_t i = 0; i < 400; i += 4) idx.remove(i);  // exercise TombstoneBeam 4-way path too
+    std::vector<std::uint64_t> labels(kK);
+    std::vector<float> dists(kK);
+    for (std::size_t q = 0; q < 10; ++q) {
+      for (float z : {0.0f, 3.0f}) {
+        const auto expected = idx.search(data_.queries.row(q), kK, {.ef = 80, .rerank = 40, .rerank_z = z});
+        const std::size_t got = idx.search_into(data_.queries.row(q), kK, labels.data(), dists.data(),
+                                                {.ef = 80, .rerank = 40, .rerank_z = z});
+        ASSERT_EQ(got, expected.size());
+        for (std::size_t i = 0; i < got; ++i) {
+          EXPECT_EQ(labels[i], expected[i].label);
+          EXPECT_FLOAT_EQ(dists[i], expected[i].distance);
+        }
+      }
+    }
+  }
+}
+
+TEST(VisitedListTest, HybridHashSpillAndResetAreExact) {
+  constexpr std::size_t kCap = detail::VisitedList::kHashThreshold + 500'000;
+  detail::VisitedList visited(kCap);
+  auto id_of = [](std::uint32_t i) {
+    return static_cast<std::uint32_t>((static_cast<std::uint64_t>(i) * 499u + 13u) % kCap);
+  };
+  // 1) Pure L1 hash mode (< kHashMaxLoad)
+  for (std::uint32_t i = 0; i < 1000; ++i) {
+    const std::uint32_t id = id_of(i);
+    EXPECT_FALSE(visited.test_and_set(id));
+    EXPECT_TRUE(visited.test_and_set(id));
+  }
+  // 2) Push past kHashMaxLoad to trigger seamless spill into bitset
+  const std::uint32_t total = static_cast<std::uint32_t>(detail::VisitedList::kHashMaxLoad + 500);
+  for (std::uint32_t i = 1000; i < total; ++i) {
+    EXPECT_FALSE(visited.test_and_set(id_of(i)));
+  }
+  // Every previously inserted id (both pre-spill and post-spill) must still test true!
+  for (std::uint32_t i = 0; i < total; ++i) {
+    EXPECT_TRUE(visited.test_and_set(id_of(i)));
+  }
+  // 3) Reset must clear both bitset and hash table cleanly
+  visited.reset();
+  for (std::uint32_t i = 0; i < 500; ++i) {
+    EXPECT_FALSE(visited.test_and_set(id_of(i)));
+  }
+}
+
+TEST(ParallelPoolTest, VariableThreadsNestedCallsAndExceptions) {
+  for (std::size_t threads : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+    std::vector<int> out(1000, 0);
+    parallel_for(0, out.size(), threads, [&](std::size_t i) {
+      // Nested parallel_for inside a worker runs inline without deadlock; outer threads==1 may parallelize inner.
+      std::atomic<int> sum{0};
+      parallel_for(0, 4, 2, [&](std::size_t j) { sum.fetch_add(static_cast<int>(j + 1), std::memory_order_relaxed); });
+      out[i] = static_cast<int>(i) * 10 + sum.load(std::memory_order_relaxed);
+    });
+    for (std::size_t i = 0; i < out.size(); ++i) EXPECT_EQ(out[i], static_cast<int>(i) * 10 + 10);
+  }
+  EXPECT_THROW(
+      parallel_for(0, 200, 4, [&](std::size_t i) {
+        if (i == 77) throw std::runtime_error("boom");
+      }),
+      std::runtime_error);
 }
 
 }  // namespace

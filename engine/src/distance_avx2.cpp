@@ -105,6 +105,78 @@ float ip_avx2(const float* a, const float* b, std::size_t dim) noexcept {
   return 1.0f - dot;
 }
 
+namespace {
+inline void hsum4_f32(__m256 a0, __m256 a1, __m256 a2, __m256 a3, float out[4]) noexcept {
+  const __m128 s0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+  const __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps(a1, 1));
+  const __m128 s2 = _mm_add_ps(_mm256_castps256_ps128(a2), _mm256_extractf128_ps(a2, 1));
+  const __m128 s3 = _mm_add_ps(_mm256_castps256_ps128(a3), _mm256_extractf128_ps(a3, 1));
+  const __m128 h01 = _mm_hadd_ps(s0, s1);
+  const __m128 h23 = _mm_hadd_ps(s2, s3);
+  _mm_storeu_ps(out, _mm_hadd_ps(h01, h23));
+}
+}  // namespace
+
+void l2_x4_avx2(const float* q, const float* b0, const float* b1, const float* b2, const float* b3,
+                std::size_t dim, float out[4]) noexcept {
+  __m256 acc0 = _mm256_setzero_ps();
+  __m256 acc1 = _mm256_setzero_ps();
+  __m256 acc2 = _mm256_setzero_ps();
+  __m256 acc3 = _mm256_setzero_ps();
+  std::size_t i = 0;
+  for (; i + 8 <= dim; i += 8) {
+    const __m256 qv = _mm256_loadu_ps(q + i);
+    const __m256 d0 = _mm256_sub_ps(qv, _mm256_loadu_ps(b0 + i));
+    const __m256 d1 = _mm256_sub_ps(qv, _mm256_loadu_ps(b1 + i));
+    const __m256 d2 = _mm256_sub_ps(qv, _mm256_loadu_ps(b2 + i));
+    const __m256 d3 = _mm256_sub_ps(qv, _mm256_loadu_ps(b3 + i));
+    acc0 = _mm256_fmadd_ps(d0, d0, acc0);
+    acc1 = _mm256_fmadd_ps(d1, d1, acc1);
+    acc2 = _mm256_fmadd_ps(d2, d2, acc2);
+    acc3 = _mm256_fmadd_ps(d3, d3, acc3);
+  }
+  hsum4_f32(acc0, acc1, acc2, acc3, out);
+  for (; i < dim; ++i) {
+    const float qi = q[i];
+    const float d0 = qi - b0[i];
+    const float d1 = qi - b1[i];
+    const float d2 = qi - b2[i];
+    const float d3 = qi - b3[i];
+    out[0] += d0 * d0;
+    out[1] += d1 * d1;
+    out[2] += d2 * d2;
+    out[3] += d3 * d3;
+  }
+}
+
+void ip_x4_avx2(const float* q, const float* b0, const float* b1, const float* b2, const float* b3,
+                std::size_t dim, float out[4]) noexcept {
+  __m256 acc0 = _mm256_setzero_ps();
+  __m256 acc1 = _mm256_setzero_ps();
+  __m256 acc2 = _mm256_setzero_ps();
+  __m256 acc3 = _mm256_setzero_ps();
+  std::size_t i = 0;
+  for (; i + 8 <= dim; i += 8) {
+    const __m256 qv = _mm256_loadu_ps(q + i);
+    acc0 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(b0 + i), acc0);
+    acc1 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(b1 + i), acc1);
+    acc2 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(b2 + i), acc2);
+    acc3 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(b3 + i), acc3);
+  }
+  hsum4_f32(acc0, acc1, acc2, acc3, out);
+  for (; i < dim; ++i) {
+    const float qi = q[i];
+    out[0] += qi * b0[i];
+    out[1] += qi * b1[i];
+    out[2] += qi * b2[i];
+    out[3] += qi * b3[i];
+  }
+  out[0] = 1.0f - out[0];
+  out[1] = 1.0f - out[1];
+  out[2] = 1.0f - out[2];
+  out[3] = 1.0f - out[3];
+}
+
 // The same as rabitq_ip_scalar, with the hardware POPCNT instruction (every AVX2 CPU has it).
 std::uint32_t rabitq_ip_popcnt(const std::uint64_t* bits, const std::uint64_t* planes, std::size_t words) noexcept {
   std::uint32_t sum = 0;
@@ -214,6 +286,200 @@ std::int32_t sq4_int_dot_avx2(const std::int8_t* w, const std::uint8_t* codes, s
   s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
   s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
   return _mm_cvtsi128_si32(s);
+}
+
+namespace {
+inline void hsum4_i32(__m256i a0, __m256i a1, __m256i a2, __m256i a3, __m128i t0, __m128i t1, __m128i t2, __m128i t3,
+                      std::int32_t out[4]) noexcept {
+  const __m128i s0 = _mm_add_epi32(_mm_add_epi32(_mm256_castsi256_si128(a0), _mm256_extracti128_si256(a0, 1)), t0);
+  const __m128i s1 = _mm_add_epi32(_mm_add_epi32(_mm256_castsi256_si128(a1), _mm256_extracti128_si256(a1, 1)), t1);
+  const __m128i s2 = _mm_add_epi32(_mm_add_epi32(_mm256_castsi256_si128(a2), _mm256_extracti128_si256(a2, 1)), t2);
+  const __m128i s3 = _mm_add_epi32(_mm_add_epi32(_mm256_castsi256_si128(a3), _mm256_extracti128_si256(a3, 1)), t3);
+  const __m128i h01 = _mm_hadd_epi32(s0, s1);
+  const __m128i h23 = _mm_hadd_epi32(s2, s3);
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_hadd_epi32(h01, h23));
+}
+}  // namespace
+
+// 4-way batched SQ8 dot product: reuses query weights across 4 neighbor code vectors (8 YMM live).
+void sq8_int_dot_x4_avx2(const std::int8_t* w, const std::uint8_t* c0, const std::uint8_t* c1,
+                         const std::uint8_t* c2, const std::uint8_t* c3, std::size_t dim,
+                         std::int32_t out[4]) noexcept {
+  const __m256i ones = _mm256_set1_epi16(1);
+  __m256i acc0 = _mm256_setzero_si256();
+  __m256i acc1 = _mm256_setzero_si256();
+  __m256i acc2 = _mm256_setzero_si256();
+  __m256i acc3 = _mm256_setzero_si256();
+  const auto load = [](const void* p) { return _mm256_loadu_si256(static_cast<const __m256i*>(p)); };
+  std::size_t i = 0;
+  for (; i + 32 <= dim; i += 32) {
+    const __m256i wv = load(w + i);
+    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(load(c0 + i), wv), ones));
+    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(load(c1 + i), wv), ones));
+    acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(_mm256_maddubs_epi16(load(c2 + i), wv), ones));
+    acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(_mm256_maddubs_epi16(load(c3 + i), wv), ones));
+  }
+  __m128i t0 = _mm_setzero_si128();
+  __m128i t1 = _mm_setzero_si128();
+  __m128i t2 = _mm_setzero_si128();
+  __m128i t3 = _mm_setzero_si128();
+  const __m128i ones128 = _mm_set1_epi16(1);
+  const auto dot128 = [&](__m128i& acc, __m128i c, __m128i x) {
+    acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_maddubs_epi16(c, x), ones128));
+  };
+  if (i + 16 <= dim) {
+    const __m128i wv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i));
+    dot128(t0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(c0 + i)), wv);
+    dot128(t1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(c1 + i)), wv);
+    dot128(t2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(c2 + i)), wv);
+    dot128(t3, _mm_loadu_si128(reinterpret_cast<const __m128i*>(c3 + i)), wv);
+    i += 16;
+  }
+  if (i + 8 <= dim) {
+    const __m128i wv = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + i));
+    dot128(t0, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(c0 + i)), wv);
+    dot128(t1, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(c1 + i)), wv);
+    dot128(t2, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(c2 + i)), wv);
+    dot128(t3, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(c3 + i)), wv);
+    i += 8;
+  }
+  if (i + 4 <= dim) {
+    std::int32_t x = 0, v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+    std::memcpy(&x, w + i, 4);
+    std::memcpy(&v0, c0 + i, 4);
+    std::memcpy(&v1, c1 + i, 4);
+    std::memcpy(&v2, c2 + i, 4);
+    std::memcpy(&v3, c3 + i, 4);
+    const __m128i wv = _mm_cvtsi32_si128(x);
+    dot128(t0, _mm_cvtsi32_si128(v0), wv);
+    dot128(t1, _mm_cvtsi32_si128(v1), wv);
+    dot128(t2, _mm_cvtsi32_si128(v2), wv);
+    dot128(t3, _mm_cvtsi32_si128(v3), wv);
+    i += 4;
+  }
+  hsum4_i32(acc0, acc1, acc2, acc3, t0, t1, t2, t3, out);
+  for (; i < dim; ++i) {
+    const std::int32_t wi = w[i];
+    out[0] += wi * c0[i];
+    out[1] += wi * c1[i];
+    out[2] += wi * c2[i];
+    out[3] += wi * c3[i];
+  }
+}
+
+// 4-row batched matvec for query projection: loads quantized query once per 32 dims across 4 basis rows.
+void sq8_int_matvec4_avx2(const std::int8_t* w0, const std::int8_t* w1, const std::int8_t* w2,
+                          const std::int8_t* w3, const std::uint8_t* codes, std::size_t dim,
+                          std::int32_t out[4]) noexcept {
+  const __m256i ones = _mm256_set1_epi16(1);
+  __m256i acc0 = _mm256_setzero_si256();
+  __m256i acc1 = _mm256_setzero_si256();
+  __m256i acc2 = _mm256_setzero_si256();
+  __m256i acc3 = _mm256_setzero_si256();
+  const auto load = [](const void* p) { return _mm256_loadu_si256(static_cast<const __m256i*>(p)); };
+  std::size_t i = 0;
+  for (; i + 32 <= dim; i += 32) {
+    const __m256i cv = load(codes + i);
+    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(cv, load(w0 + i)), ones));
+    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(cv, load(w1 + i)), ones));
+    acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(_mm256_maddubs_epi16(cv, load(w2 + i)), ones));
+    acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(_mm256_maddubs_epi16(cv, load(w3 + i)), ones));
+  }
+  __m128i t0 = _mm_setzero_si128();
+  __m128i t1 = _mm_setzero_si128();
+  __m128i t2 = _mm_setzero_si128();
+  __m128i t3 = _mm_setzero_si128();
+  const __m128i ones128 = _mm_set1_epi16(1);
+  const auto dot128 = [&](__m128i& acc, __m128i c, __m128i x) {
+    acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_maddubs_epi16(c, x), ones128));
+  };
+  if (i + 16 <= dim) {
+    const __m128i cv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + i));
+    dot128(t0, cv, _mm_loadu_si128(reinterpret_cast<const __m128i*>(w0 + i)));
+    dot128(t1, cv, _mm_loadu_si128(reinterpret_cast<const __m128i*>(w1 + i)));
+    dot128(t2, cv, _mm_loadu_si128(reinterpret_cast<const __m128i*>(w2 + i)));
+    dot128(t3, cv, _mm_loadu_si128(reinterpret_cast<const __m128i*>(w3 + i)));
+    i += 16;
+  }
+  if (i + 8 <= dim) {
+    const __m128i cv = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(codes + i));
+    dot128(t0, cv, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(w0 + i)));
+    dot128(t1, cv, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(w1 + i)));
+    dot128(t2, cv, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(w2 + i)));
+    dot128(t3, cv, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(w3 + i)));
+    i += 8;
+  }
+  if (i + 4 <= dim) {
+    std::int32_t c = 0, x0 = 0, x1 = 0, x2 = 0, x3 = 0;
+    std::memcpy(&c, codes + i, 4);
+    std::memcpy(&x0, w0 + i, 4);
+    std::memcpy(&x1, w1 + i, 4);
+    std::memcpy(&x2, w2 + i, 4);
+    std::memcpy(&x3, w3 + i, 4);
+    const __m128i cv = _mm_cvtsi32_si128(c);
+    dot128(t0, cv, _mm_cvtsi32_si128(x0));
+    dot128(t1, cv, _mm_cvtsi32_si128(x1));
+    dot128(t2, cv, _mm_cvtsi32_si128(x2));
+    dot128(t3, cv, _mm_cvtsi32_si128(x3));
+    i += 4;
+  }
+  hsum4_i32(acc0, acc1, acc2, acc3, t0, t1, t2, t3, out);
+  for (; i < dim; ++i) {
+    const std::int32_t ci = codes[i];
+    out[0] += static_cast<std::int32_t>(w0[i]) * ci;
+    out[1] += static_cast<std::int32_t>(w1[i]) * ci;
+    out[2] += static_cast<std::int32_t>(w2[i]) * ci;
+    out[3] += static_cast<std::int32_t>(w3[i]) * ci;
+  }
+}
+
+// 4-way batched SQ4 dot product: loads query weights wl/wh once per 64 codes (10 YMM live).
+void sq4_int_dot_x4_avx2(const std::int8_t* w, const std::uint8_t* c0, const std::uint8_t* c1,
+                         const std::uint8_t* c2, const std::uint8_t* c3, std::size_t dim,
+                         std::int32_t out[4]) noexcept {
+  const __m256i ones = _mm256_set1_epi16(1);
+  const __m256i mask = _mm256_set1_epi8(0x0F);
+  __m256i acc0 = _mm256_setzero_si256();
+  __m256i acc1 = _mm256_setzero_si256();
+  __m256i acc2 = _mm256_setzero_si256();
+  __m256i acc3 = _mm256_setzero_si256();
+  const auto load = [](const void* p) { return _mm256_loadu_si256(static_cast<const __m256i*>(p)); };
+  const auto step = [&](__m256i& acc, const std::uint8_t* p, __m256i wl, __m256i wh) {
+    const __m256i v = load(p);
+    acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(v, mask), wl), ones));
+    acc = _mm256_add_epi32(
+        acc, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(v, 4), mask), wh), ones));
+  };
+  std::size_t i = 0;
+  std::size_t off = 0;
+  for (; i + 64 <= dim; i += 64, off += 32) {
+    const __m256i wl = load(w + i);
+    const __m256i wh = load(w + i + 32);
+    step(acc0, c0 + off, wl, wh);
+    step(acc1, c1 + off, wl, wh);
+    step(acc2, c2 + off, wl, wh);
+    step(acc3, c3 + off, wl, wh);
+  }
+  __m128i t0 = _mm_setzero_si128();
+  __m128i t1 = _mm_setzero_si128();
+  __m128i t2 = _mm_setzero_si128();
+  __m128i t3 = _mm_setzero_si128();
+  if (i < dim) {
+    const __m128i m = _mm_set1_epi8(0x0F);
+    const __m128i one = _mm_set1_epi16(1);
+    const __m128i wl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i));
+    const __m128i wh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i + 16));
+    const auto tail32 = [&](const std::uint8_t* p) {
+      const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+      return _mm_add_epi32(_mm_madd_epi16(_mm_maddubs_epi16(_mm_and_si128(v, m), wl), one),
+                           _mm_madd_epi16(_mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(v, 4), m), wh), one));
+    };
+    t0 = tail32(c0 + off);
+    t1 = tail32(c1 + off);
+    t2 = tail32(c2 + off);
+    t3 = tail32(c3 + off);
+  }
+  hsum4_i32(acc0, acc1, acc2, acc3, t0, t1, t2, t3, out);
 }
 
 }  // namespace epzero::kernels

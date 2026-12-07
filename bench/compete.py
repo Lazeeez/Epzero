@@ -326,6 +326,63 @@ class EpzeroAutoBits8Rot(EpzeroAutoBits4Rot):
     code_bits = 8
 
 
+class EpzeroAtK8(EpzeroAuto):
+    """Round 18's arms: epzero.build calibrated and tried at the run's k (the classes above calibrate at the
+    planner's default k = 10 whatever --k is). This one fixes 8-bit codes: the default walk."""
+
+    name = "epzero-k-8bit"
+    settings = {"code_bits": 8}
+
+    def build(self, base):
+        settings = self.settings_for(base)
+        self.index = self.mod.build(base, "l2", M=self.args.M, ef_construction=self.args.efc, threads=self.args.threads,
+                                    queries=self.calibration_queries(), k=self.args.k, **settings)
+        self._describe()
+
+    def settings_for(self, base):
+        return dict(self.settings)
+
+    def _describe(self):
+        super()._describe()
+        reasons = self.index.plan.reasons
+        print(f"{'':12s} nav_dim: {reasons.get('nav_dim')} | code_bits: {reasons.get('code_bits')}")
+
+
+class EpzeroAtK4(EpzeroAtK8):
+    """4-bit codes fixed: since the direction-count trial, the 4-bit and 8-bit rules' counts are timed on a
+    sample when they differ, and the faster is built."""
+
+    name = "epzero-k-4bit"
+    settings = {"code_bits": 4}
+
+
+class EpzeroAtK4On8(EpzeroAtK8):
+    """4-bit codes on the 8-bit rule's direction count, fixed (no trial): one of the trial's two candidates."""
+
+    name = "epzero-k-4bit-n8"
+    rule_bits = 8
+
+    def settings_for(self, base):
+        nav = self.mod.plan(base, "l2", code_bits=self.rule_bits).nav_dim
+        print(f"{self.name:12s} nav_dim fixed to the {self.rule_bits}-bit rule's {nav}")
+        return {"code_bits": 4, "nav_dim": nav}
+
+
+class EpzeroAtK4On4(EpzeroAtK4On8):
+    """4-bit codes on the 4-bit rule's direction count, fixed (no trial): the trial's other candidate."""
+
+    name = "epzero-k-4bit-n4"
+    rule_bits = 4
+
+
+class EpzeroAtKMeasured(EpzeroAtK8):
+    """measure_code_bits: 8 bits on the 8-bit rule's count and 4 bits on both counts, timed on a sample when
+    the counts differ (otherwise both widths timed on the same graph); the fastest is built."""
+
+    name = "epzero-k-mcb"
+    settings = {"measure_code_bits": True}
+
+
 class EpzeroAutoRefine100(EpzeroAuto):
     """epzero.build with 8-bit codes and the refine pass at width 100 instead of efConstruction (200) on walks
     over principal directions: 27% less build time with recall unchanged on the AG News pilot, against the
@@ -563,7 +620,7 @@ class EpzeroSq8Avx512(EpzeroSq8):
             del os.environ["EPZERO_SQ8_KERNEL"]
 
 
-LIBRARIES = {cls.name: cls for cls in (*COMPARED, EpzeroAuto, EpzeroAutoOod, EpzeroAutoDeep, EpzeroAutoNav90, EpzeroAutoHalf, EpzeroAutoBits8, EpzeroAutoBits4, EpzeroAutoBits4Rot, EpzeroAutoBits8Rot, EpzeroAutoRefine100, EpzeroAutoOodCheckWalk, EpzeroSq8Default, EpzeroSq8Adaptive, EpzeroSq8Avx512)}
+LIBRARIES = {cls.name: cls for cls in (*COMPARED, EpzeroAuto, EpzeroAutoOod, EpzeroAutoDeep, EpzeroAutoNav90, EpzeroAutoHalf, EpzeroAutoBits8, EpzeroAutoBits4, EpzeroAutoBits4Rot, EpzeroAutoBits8Rot, EpzeroAtK8, EpzeroAtK4, EpzeroAtK4On8, EpzeroAtK4On4, EpzeroAtKMeasured, EpzeroAutoRefine100, EpzeroAutoOodCheckWalk, EpzeroSq8Default, EpzeroSq8Adaptive, EpzeroSq8Avx512)}
 
 
 def experiment(name):
