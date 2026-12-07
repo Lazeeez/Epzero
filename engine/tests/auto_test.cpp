@@ -585,5 +585,19 @@ TEST(Auto, PlainIndexesKeepTheOlderFormat) {
   EXPECT_EQ(version, 2u);  // readable by older builds
 }
 
+TEST(Auto, FixedEfSkipsTrialAndBuildsCleanly) {
+  const auto base = low_rank(1200, 256, 24, 31);
+  AutoOptions opts;
+  opts.threads = 2;
+  opts.fixed.ef = 64;
+  opts.fixed.code_bits = 4;
+  opts.fixed.prefetch = std::make_pair<std::size_t, std::size_t>(8, 1);
+  opts.measure_nav = true;
+  const auto index = build_auto(base.data(), nullptr, 1200, 256, opts);
+  EXPECT_EQ(index->profile().ef, 64u);
+  EXPECT_EQ(index->params().code_bits, 4u);
+  EXPECT_EQ(index->live_count(), 1200u);
+}
+
 }  // namespace
 }  // namespace epzero

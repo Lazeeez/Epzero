@@ -273,12 +273,12 @@ class Index {
 
   explicit Index(std::unique_ptr<epzero::HnswIndex> index) : index_(std::move(index)) {}
 
-  void train(const FloatArray& data) {
+  void train(const FloatArray& data, std::size_t threads) {
     std::size_t n;
     const float* rows = rows_of(data, index_->params().dim, n);
     py::gil_scoped_release release;
     std::unique_lock exclusive(sync_->lock);
-    index_->train(rows, n);
+    index_->train(rows, n, threads);
   }
 
   // Grows the capacity when the rows don't fit (at least doubling, so a stream of small adds stays
@@ -1031,7 +1031,8 @@ PYBIND11_MODULE(_core, m) {
            py::arg("keep_vectors") = true, py::arg("nav_dim") = 0, py::arg("fill_links") = false,
            py::arg("fast_build") = false, py::arg("half_vectors") = false, py::arg("extra_backlinks") = 0,
            py::arg("code_bits") = 8, py::arg("nav_rotate") = false)
-      .def("train", &Index::train, py::arg("data"), "SQ8: learn per-dimension ranges before the first add().")
+      .def("train", &Index::train, py::arg("data"), py::arg("threads") = 0,
+           "SQ8: learn per-dimension ranges before the first add().")
       .def("add", &Index::add, py::arg("data"), py::arg("labels") = py::none(), py::arg("threads") = 0,
            "Insert rows of `data`; labels default to consecutive ids starting at the number of slots used.")
       .def("remove", &Index::remove, py::arg("label"), "Tombstone a label; returns False if it is absent.")

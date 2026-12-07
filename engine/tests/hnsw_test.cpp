@@ -1330,5 +1330,61 @@ TEST_F(HnswTest, TombstoneBeamHandlesDeletionsAndPatience) {
   EXPECT_GE(static_cast<double>(hits_patience) / static_cast<double>(total), 0.90);
 }
 
+TEST(Hnsw, CompactFourBitSq8BuildsAtEightBitsAndKeepsRecall) {
+  constexpr std::size_t n = 1200, dim = 64, k = 10;
+  auto data = make_clustered(n, 30, dim, 12, 19);
+  HnswParams p{.dim = dim, .metric = Metric::L2, .max_elements = n, .M = 16, .ef_construction = 120,
+               .quantization = Quantization::SQ8, .keep_vectors = true, .nav_dim = 32, .nav_rotate = true,
+               .fast_build = true, .code_bits = 4};
+  HnswIndex index(p);
+  index.train(data.base.data.data(), n, 2);
+  for (std::size_t i = 0; i < n; ++i) index.add(i, data.base.row(i));
+  for (std::size_t i = 0; i < n; i += 4) EXPECT_TRUE(index.remove(i));
+
+  auto compact = index.compacted(2, /*shrink_capacity=*/true);
+  EXPECT_EQ(compact->params().code_bits, 4u);
+  EXPECT_EQ(compact->live_count(), n - n / 4);
+  EXPECT_EQ(compact->size(), n - n / 4);
+  std::size_t hits = 0, total = 0;
+  for (std::size_t q = 0; q < data.queries.n; ++q) {
+    const auto truth = compact->exact_search(data.queries.row(q), k);
+    const auto got = compact->search(data.queries.row(q), k, {.ef = 96, .rerank = 48, .rerank_z = 3.0f});
+    for (const auto& r : got) {
+      for (const auto& t : truth) if (r.label == t.label) ++hits;
+    }
+    total += truth.size();
+  }
+  EXPECT_GE(static_cast<double>(hits) / static_cast<double>(total), 0.92);
+}
+
+TEST(Hnsw, NavRotateLargeSubspaceIsOrthonormalAndDeterministic) {
+  constexpr std::size_t n = 600, dim = 256, nav = 128;
+  auto data = make_clustered(n, 0, dim, 10, 71);
+  HnswParams p{.dim = dim, .metric = Metric::L2, .max_elements = n, .M = 16, .ef_construction = 64,
+               .quantization = Quantization::SQ8, .keep_vectors = true, .nav_dim = nav, .nav_rotate = true};
+  HnswIndex idx1(p), idx4(p);
+  idx1.train(data.base.data.data(), n, 1);
+  idx4.train(data.base.data.data(), n, 4);
+  const auto& b1 = idx1.nav_basis();
+  const auto& b4 = idx4.nav_basis();
+  ASSERT_EQ(b1.size(), nav * dim);
+  ASSERT_EQ(b4.size(), nav * dim);
+  // Deterministic across thread counts (up to tiny float accumulation tolerance).
+  for (std::size_t i = 0; i < b1.size(); ++i) EXPECT_NEAR(b1[i], b4[i], 1e-5f);
+  // Exact orthonormality: B * B^T == I_nav.
+  double max_err = 0.0;
+  for (std::size_t i = 0; i < nav; ++i) {
+    for (std::size_t j = i; j < nav; ++j) {
+      double dot = 0.0;
+      for (std::size_t d = 0; d < dim; ++d) {
+        dot += static_cast<double>(b1[i * dim + d]) * static_cast<double>(b1[j * dim + d]);
+      }
+      const double target = (i == j) ? 1.0 : 0.0;
+      max_err = std::max(max_err, std::abs(dot - target));
+    }
+  }
+  EXPECT_LT(max_err, 1e-4);
+}
+
 }  // namespace
 }  // namespace epzero

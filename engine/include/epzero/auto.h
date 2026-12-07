@@ -33,7 +33,7 @@ struct AutoFixed {
   std::optional<bool> nav_rotate;  // HnswParams::nav_rotate (otherwise on when code_bits is 4 and nav_dim is set)
   std::optional<bool> fast_build;
   std::optional<bool> refine;      // refine_links() after the build
-  std::optional<std::size_t> refine_ef;  // that pass's beam (default: efConstruction with directions, half without)
+  std::optional<std::size_t> refine_ef;  // that pass's beam (default: efConstruction for 8-bit walks on directions, half otherwise)
   std::optional<bool> fill_after;  // fill_free_links() after the build
   std::optional<std::size_t> rerank;
   std::optional<float> rerank_z;

@@ -764,7 +764,7 @@ bool HnswIndex::is_ready(id_t id) const noexcept {
 // ---------------------------------------------------------------------------------------------
 // Scalar quantization
 
-void HnswIndex::train(const float* data, std::size_t n) {
+void HnswIndex::train(const float* data, std::size_t n, std::size_t threads) {
   if (!quantized()) return;
   if (size() > 0) throw std::logic_error("train() must be called before the first add()");
   if (n == 0) throw std::invalid_argument("train() needs at least one vector");
@@ -788,11 +788,11 @@ void HnswIndex::train(const float* data, std::size_t n) {
     if (params_.metric == Metric::Cosine) normalize(out, dim);
   };
   if (params_.nav_dim != 0) {
-    nav_basis_ = pca::top_directions(stored, n, dim, params_.nav_dim, params_.seed);
-    if (params_.nav_rotate) nav_basis_ = pca::rotate(nav_basis_, params_.nav_dim, dim, params_.seed);
+    nav_basis_ = pca::top_directions(stored, n, dim, params_.nav_dim, params_.seed, threads);
+    if (params_.nav_rotate) nav_basis_ = pca::rotate(nav_basis_, params_.nav_dim, dim, params_.seed, threads);
     prepare_query_projection();
   }
-  fit_code_ranges(n, [&](std::size_t r, float* out) { stored(r, out); return true; }, 0);
+  fit_code_ranges(n, [&](std::size_t r, float* out) { stored(r, out); return true; }, threads);
 }
 
 void HnswIndex::fit_code_ranges(std::size_t n, const std::function<bool(std::size_t, float*)>& row_of, std::size_t threads) {
@@ -1812,8 +1812,8 @@ void HnswIndex::connect(id_t id, const std::vector<Candidate>& neighbors, int la
     copy_links(id, layer, existing);
     std::vector<Candidate> merged = neighbors;
     thread_local std::vector<float> weights;
-    weights.resize(code_dim());
-    const FoldedNode node = existing.empty() ? FoldedNode{id} : fold_node(id, weights.data());
+    if (!existing.empty() && folds_pairs()) weights.resize(code_dim());
+    const FoldedNode node = existing.empty() ? FoldedNode{id} : fold_node(id, folds_pairs() ? weights.data() : nullptr);
     for (const id_t e : existing) {
       const bool duplicate = std::any_of(merged.begin(), merged.end(), [&](const Candidate& c) { return c.id == e; });
       if (!duplicate) merged.push_back({pair_distance(node, e), e});
@@ -1837,8 +1837,8 @@ void HnswIndex::connect(id_t id, const std::vector<Candidate>& neighbors, int la
     pool.reserve(existing.size() + 1);
     pool.push_back({neighbor.distance, id});
     thread_local std::vector<float> weights;
-    weights.resize(code_dim());
-    const FoldedNode full = fold_node(neighbor.id, weights.data());
+    if (folds_pairs()) weights.resize(code_dim());
+    const FoldedNode full = fold_node(neighbor.id, folds_pairs() ? weights.data() : nullptr);
     for (const id_t e : existing) pool.push_back({pair_distance(full, e), e});
     write_links(neighbor.id, layer, select_neighbors(pool, capacity));
   }
@@ -1869,8 +1869,8 @@ void HnswIndex::add_extra_backlinks(id_t id, const std::vector<Candidate>& candi
     list.clear();
     list.reserve(existing.size());
     thread_local std::vector<float> weights;
-    weights.resize(code_dim());
-    const FoldedNode full = fold_node(candidate.id, weights.data());
+    if (folds_pairs()) weights.resize(code_dim());
+    const FoldedNode full = fold_node(candidate.id, folds_pairs() ? weights.data() : nullptr);
     for (const id_t e : existing) list.push_back({pair_distance(full, e), e});
     auto farthest = std::max_element(list.begin(), list.end(),
                                      [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; });
@@ -2176,9 +2176,15 @@ std::vector<SearchResult> HnswIndex::search(const float* query, std::size_t k, c
 std::unique_ptr<HnswIndex> HnswIndex::compacted(std::size_t threads, bool shrink_capacity) const {
   auto parameters = params_;
   if (shrink_capacity) parameters.max_elements = std::max<std::size_t>(1, live_count());
+  // 4-bit SQ8 indexes build their graph on 8-bit codes (using folded-node pruning) and switch to 4 bits afterward.
+  const bool build_on_8bit = sq8() && four_bit() && has_full_vectors();
+  if (build_on_8bit) parameters.code_bits = 8;
   auto out = std::make_unique<HnswIndex>(parameters);
   out->sq8_min_ = sq8_min_;
   out->sq8_scale_ = sq8_scale_;
+  if (build_on_8bit) {
+    for (float& s : out->sq8_scale_) s *= 15.0f / 255.0f;
+  }
   out->nav_basis_ = nav_basis_;
   out->prepare_query_projection();
   out->rbq_center_ = rbq_center_;
@@ -2200,8 +2206,14 @@ std::unique_ptr<HnswIndex> HnswIndex::compacted(std::size_t threads, bool shrink
     }
   });
   // The same configuration: the build passes the profile records, its settings and prefetching.
-  if (profile_.refined) out->refine_links(threads);
+  if (profile_.refined) {
+    const bool half = params_.nav_dim == 0 || four_bit();
+    const std::size_t refine_ef =
+        half ? std::max<std::size_t>(params_.ef_construction / 2, 2 * params_.M) : params_.ef_construction;
+    out->refine_links(threads, refine_ef);
+  }
   if (profile_.filled) out->fill_free_links(threads);
+  if (build_on_8bit) out->set_code_bits(4, threads);
   out->profile_ = profile_;
   out->set_prefetch(prefetch_depth_, prefetch_lines_);
   return out;
@@ -2280,8 +2292,8 @@ std::size_t HnswIndex::fill_free_links(std::size_t threads) {
     scored.clear();
     scored.reserve(pool.size());
     thread_local std::vector<float> weights;
-    weights.resize(code_dim());
-    const FoldedNode node = fold_node(id, weights.data());
+    if (folds_pairs()) weights.resize(code_dim());
+    const FoldedNode node = fold_node(id, folds_pairs() ? weights.data() : nullptr);
     for (const id_t other : pool) {
       if (other == id || is_deleted(other) || std::find(links.begin(), links.end(), other) != links.end()) continue;
       scored.push_back({pair_distance(node, other), other});

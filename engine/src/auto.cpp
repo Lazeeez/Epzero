@@ -243,8 +243,9 @@ struct TrialResult {
 };
 
 // Builds a trial index on a sample of the data for each arm (build_auto with that count and width fixed,
-// the default prefetch), calibrated on the timing queries' first half (or all of them, if they are the
-// caller's), then timed on all of them on one thread: the fastest arm that reaches the recall target.
+// tuning prefetch per arm unless the caller fixed it), calibrated on the timing queries' first half (or all
+// of them, if they are the caller's), then timed on all of them on one thread: the fastest arm that reaches
+// the recall target.
 TrialResult run_trial(const float* data, std::size_t n, std::size_t dim, const AutoOptions& options,
                       const std::vector<TrialArm>& arms, std::size_t sample_rows_wanted,
                       const std::function<std::string(const TrialArm&)>& name) {
@@ -272,7 +273,6 @@ TrialResult run_trial(const float* data, std::size_t n, std::size_t dim, const A
     o.capacity = 0;
     o.fixed.nav_dim = arms[a].nav;
     o.fixed.code_bits = arms[a].bits;
-    o.fixed.prefetch = std::make_pair(std::numeric_limits<std::size_t>::max(), std::size_t{1});
     o.queries = timing;
     o.query_count = calibration_count;
     const auto index = build_auto(sample.data(), nullptr, kept.size(), dim, o);
@@ -463,44 +463,90 @@ AutoPlan plan_auto(const float* data, std::size_t n, std::size_t dim, const Auto
 std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* labels, std::size_t n, std::size_t dim,
                                       const AutoOptions& options) {
   const bool own_queries_given = options.queries != nullptr && options.query_count > 0;
-  const bool trial_allowed = !options.fixed.nav_dim && dim >= kNavMinDim && n >= kTrialMinRows &&
+  // Trials calibrate each arm to the recall target, so they only run when ef is not fixed by the caller.
+  const bool trial_allowed = !options.fixed.nav_dim && !options.fixed.ef && dim >= kNavMinDim && n >= kTrialMinRows &&
                              options.fixed.quantization.value_or(Quantization::SQ8) == Quantization::SQ8;
-  // The direction counts the variance rules give 8-bit and 4-bit walks (the 4-bit one is only a candidate:
-  // kNav4Variance). Only for 8-bit quantization, the codes both widths come from.
-  const auto rule_counts = [&]() -> std::pair<std::size_t, std::size_t> {
-    AutoOptions o = options;
-    o.fixed.code_bits = 8;
-    const AutoPlan eight = plan_auto(data, n, dim, o);
-    if (eight.params.quantization != Quantization::SQ8) return {eight.params.nav_dim, eight.params.nav_dim};
-    o.fixed.code_bits = 4;
-    return {eight.params.nav_dim, plan_auto(data, n, dim, o).params.nav_dim};
-  };
+  // Compute both variance-rule direction counts from a single PCA covariance pass whenever a trial needs them.
+  const bool mcb_trial = trial_allowed && options.measure_code_bits && !options.fixed.code_bits && !options.measure_nav;
+  const bool four_fixed = options.fixed.code_bits == 4 && !options.measure_nav;
+  const bool need_counts = trial_allowed && (mcb_trial || four_fixed || options.measure_nav || (options.check_walk && own_queries_given));
+  std::size_t nav8 = 0, nav4 = 0;
+  if (need_counts) {
+    const auto row = [&](std::size_t i, float* out) {
+      std::copy_n(data + i * dim, dim, out);
+      if (options.metric == Metric::Cosine) normalize(out, dim);
+    };
+    const std::size_t max_k = (mcb_trial || four_fixed) ? (dim / kNav4MinSaving) : (dim / kNavMinSaving);
+    const auto held = pca::variance_held(row, n, dim, max_k, options.seed, options.threads);
+    const auto nav_from_held = [&](bool four_bit) -> std::size_t {
+      const double share = four_bit ? kNav4Variance : kNavVariance;
+      const std::size_t saving = four_bit ? kNav4MinSaving : kNavMinSaving;
+      const std::size_t most = std::min(held.size(), dim / saving);
+      const auto enough = std::find_if(held.begin(), held.begin() + static_cast<std::ptrdiff_t>(most),
+                                       [&](double h) { return h >= share; });
+      if (enough == held.begin() + static_cast<std::ptrdiff_t>(most)) return 0;
+      const std::size_t needed = static_cast<std::size_t>(enough - held.begin()) + 1;
+      std::size_t nav = std::min(dim, (needed + kNavRound - 1) / kNavRound * kNavRound);
+      if (nav * saving > dim) nav = std::max<std::size_t>(kNavRound, dim / saving / kNavRound * kNavRound);
+      return nav;
+    };
+    nav8 = nav_from_held(false);
+    nav4 = (mcb_trial || four_fixed) ? nav_from_held(true) : nav8;
+  }
   // measure_code_bits on directions: 4-bit walks may want more of them than 8-bit ones, so one graph can't serve
-  // both widths. A trial on a sample times 8 bits on the 8-bit count and 4 bits on both counts, and the build
-  // fixes the winner.
-  if (trial_allowed && options.measure_code_bits && !options.fixed.code_bits && !options.measure_nav && !options.fixed.ef) {
-    const auto [nav8, nav4] = rule_counts();
-    if (nav4 != nav8) {
-      const std::vector<TrialArm> arms = {{nav8, 8}, {nav8, 4}, {nav4, 4}};
+  // both widths. A trial on a sample times 8 bits on the 8-bit count and 4 bits on eligible counts (>= kCodeBitsMinCodes),
+  // plus full-dim arms when check_walk detects query shift so OOD workloads can still drop the direction walk.
+  if (mcb_trial && nav4 != nav8) {
+    const bool check_ood = options.check_walk && own_queries_given && (nav8 != 0 || nav4 != 0);
+    const double shift = check_ood ? query_shift(data, n, dim, options.metric, options.queries, options.query_count,
+                                                 options.seed, options.threads)
+                                   : 0.0;
+    const bool ood_shift = check_ood && shift > kShiftRatio;
+    std::vector<TrialArm> arms;
+    auto push_arm = [&](std::size_t nav, std::size_t bits) {
+      for (const auto& a : arms) {
+        if (a.nav == nav && a.bits == bits) return;
+      }
+      arms.push_back({nav, bits});
+    };
+    push_arm(nav8, 8);
+    if (ood_shift) push_arm(0, 8);
+    push_arm(nav8, 4);
+    push_arm(nav4, 4);
+    if (ood_shift && dim >= kCodeBitsMinCodes) push_arm(0, 4);
+    const bool has_four = std::any_of(arms.begin(), arms.end(), [](const TrialArm& a) { return a.bits == 4; });
+    if (has_four) {
       const TrialResult r = run_trial(data, n, dim, options, arms, kTrialRows, [](const TrialArm& arm) {
         return std::to_string(arm.bits) + " bits on " + std::to_string(arm.nav) + " directions";
       });
-      const bool more = r.seconds[2] > 0.0 && (r.seconds[1] == 0.0 || r.seconds[2] < r.seconds[1]);
-      const double seconds4 = more ? r.seconds[2] : r.seconds[1];
-      const bool keep = seconds4 > 0.0 && (r.seconds[0] == 0.0 || seconds4 < r.seconds[0] * (1.0 - kCodeBitsMinGain));
+      std::size_t best8 = arms.size(), best4 = arms.size();
+      for (std::size_t i = 0; i < arms.size(); ++i) {
+        if (r.seconds[i] <= 0.0) continue;
+        if (arms[i].bits == 8 && (best8 == arms.size() || r.seconds[i] < r.seconds[best8])) best8 = i;
+        if (arms[i].bits == 4 && (best4 == arms.size() || r.seconds[i] < r.seconds[best4])) best4 = i;
+      }
+      const bool none_reached = (best8 == arms.size() && best4 == arms.size());
+      const bool keep = best4 < arms.size() &&
+                        (best8 == arms.size() || r.seconds[best4] < r.seconds[best8] * (1.0 - kCodeBitsMinGain));
+      const TrialArm chosen_arm = none_reached ? TrialArm{ood_shift ? 0 : nav8, 8}
+                                  : keep       ? arms[best4]
+                                               : arms[best8];
       AutoOptions o = options;
       o.measure_code_bits = false;
-      o.fixed.code_bits = keep ? 4 : 8;
-      o.fixed.nav_dim = keep && more ? nav4 : nav8;
+      o.check_walk = false;
+      o.fixed.code_bits = chosen_arm.bits;
+      o.fixed.nav_dim = chosen_arm.nav;
       auto index = build_auto(data, labels, n, dim, o);
       IndexProfile profile = index->profile();
       for (auto& [setting, text] : profile.notes) {
         if (setting == "code_bits") {
-          text = std::string(keep ? "4" : "8") + ": faster at the recall target on " + trial_place(r) + " (" + r.tried +
-                 "; 4 bits kept only if 3% faster)";
+          text = none_reached
+                     ? "8: no arm reached the recall target on " + trial_place(r) + " (" + r.tried + ")"
+                     : std::string(keep ? "4" : "8") + ": faster at the recall target on " + trial_place(r) + " (" +
+                           r.tried + "; 4 bits kept only if 3% faster)";
         } else if (setting == "nav_dim") {
           const std::size_t chosen = *o.fixed.nav_dim;
-          text = chosen == 0 ? std::string("off: the code_bits trial's fastest arm walks every dimension")
+          text = chosen == 0 ? std::string("off: walking every dimension won, from the code_bits trial")
                              : std::to_string(chosen) + " directions (the " + (chosen == nav8 ? "8" : "4") +
                                    "-bit rule's count), from the code_bits trial";
         }
@@ -510,19 +556,10 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
     }
   }
   // 4-bit walks chosen by the caller: the 4-bit rule's count is timed against the 8-bit rule's on a sample when
-  // they differ. More directions won on 768-1024 dimensions (arXiv, AG News, CC-News: 1.4-1.9x at k = 100), but
-  // on Simple Wikipedia (3072) projecting each query onto the 4-bit rule's 1248 cost more than the walk saved:
-  // 0.85x at k = 100 and 0.57x at k = 10 against the 8-bit rule's 448 (laptop, recall 0.95). No fixed cap fit
-  // all of them (twice the 8-bit count: 0.58x there at k = 10; 512: 0.88x).
-  const bool four_fixed = options.fixed.code_bits == 4 && !options.measure_nav;
-  const auto [nav8, nav4] = trial_allowed && four_fixed ? rule_counts() : std::pair<std::size_t, std::size_t>{0, 0};
+  // they differ.
   const bool count_trial = trial_allowed && four_fixed && nav8 != nav4;
-  const std::size_t rule = count_trial ? nav4
-                           : trial_allowed && (options.measure_nav || (options.check_walk && own_queries_given))
-                               ? plan_auto(data, n, dim, options).params.nav_dim : 0;
-  // check_walk pays for its trial only when the queries look unlike the data (text against images): queries
-  // like it walk well on its directions (AG News: 37 us walking, 54 us without), and the trial cost them 41%
-  // of the build for nothing.
+  const std::size_t rule = count_trial ? nav4 : (four_fixed ? nav4 : nav8);
+  // check_walk pays for its trial only when the queries look unlike the data (text against images).
   const double shift = !options.measure_nav && options.check_walk && own_queries_given && rule != 0 && trial_allowed
                            ? query_shift(data, n, dim, options.metric, options.queries, options.query_count, options.seed,
                                          options.threads)
@@ -566,7 +603,7 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
   for (const std::size_t r : held) is_held[r] = 1;
 
   auto index = std::make_unique<HnswIndex>(plan.params);
-  index->train(data, n);
+  index->train(data, n, threads);
   parallel_for(0, n, threads, [&](std::size_t i) {
     if (!is_held[i]) index->add(label(i), data + i * dim);
   });
@@ -593,6 +630,7 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
     four_bit_rerank(profile);
   }
 
+  bool prefetch_tuned = false;
   if (plan.calibrate) {
     const std::vector<float> rows = gather(data, dim, held);
     const float* queries = own_queries ? options.queries : rows.data();
@@ -608,15 +646,16 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
     }
     if (count > 0 && plan.measure_code_bits) {
       // The same graph walked on 4-bit codes, calibrated to the same target and timed against the
-      // 8-bit walk on one thread, each with its own prefetch setting: the default (one line) hid most of
-      // the 4-bit walk's gain on GooAQ (timed 45 us against 45, searched 29 against 40 once tuned).
-      const auto prefetch_for = [&](const IndexProfile& p) {
+      // 8-bit walk on one thread, each with its own prefetch setting.
+      const auto prefetch_for = [&](IndexProfile& p) {
         if (!plan.tune) {
           index->set_prefetch(p.prefetch_depth, p.prefetch_lines);
           return;
         }
         const std::size_t tune = std::min(count, std::max(kMinTuneQueries, kTuneQueries * kTuneEf / std::max(kTuneEf, p.ef)));
-        index->tune_prefetch(queries, tune, p.k, p.ef, p.rerank, p.rerank_z);
+        const auto [depth, lines] = index->tune_prefetch(queries, tune, p.k, p.ef, p.rerank, p.rerank_z);
+        p.prefetch_depth = depth;
+        p.prefetch_lines = lines;
       };
       prefetch_for(profile);
       const double seconds8 = time_search(*index, queries, count, profile.k,
@@ -641,7 +680,9 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
         profile = std::move(four);
       } else {
         index->set_code_bits(8, threads);
+        index->set_prefetch(profile.prefetch_depth, profile.prefetch_lines);
       }
+      prefetch_tuned = plan.tune;
       for (auto& [setting, text] : profile.notes) {
         if (setting == "code_bits") text = why;
       }
@@ -649,7 +690,7 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
   }
   parallel_for(0, held.size(), threads, [&](std::size_t i) { index->add(label(held[i]), data + held[i] * dim); });
 
-  if (plan.tune) {
+  if (plan.tune && !prefetch_tuned) {
     const std::size_t queries = std::max(kMinTuneQueries, kTuneQueries * kTuneEf / std::max(kTuneEf, profile.ef));
     const std::vector<float> rows =
         own_queries ? std::vector<float>{} : gather(data, dim, sample_rows(n, queries, options.seed + 2));
@@ -659,7 +700,7 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
         index->tune_prefetch(tune_queries, tune_count, profile.k, profile.ef, profile.rerank, profile.rerank_z);
     profile.prefetch_depth = depth;
     profile.prefetch_lines = lines;
-  } else {
+  } else if (!prefetch_tuned) {
     index->set_prefetch(profile.prefetch_depth, profile.prefetch_lines);
   }
   profile.machine = machine_name();

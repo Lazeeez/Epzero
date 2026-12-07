@@ -223,8 +223,8 @@ class HnswIndex {
   HnswIndex& operator=(const HnswIndex&) = delete;
 
   // SQ8 only: learns per-dimension ranges from a representative sample. Must be called before
-  // the first add(); values outside the sampled range are clamped.
-  void train(const float* data, std::size_t n);
+  // the first add(); values outside the sampled range are clamped. `threads == 0` uses every core.
+  void train(const float* data, std::size_t n, std::size_t threads = 0);
   bool trained() const noexcept {
     return params_.quantization == Quantization::None || !sq8_scale_.empty() || !rbq_center_.empty();
   }
