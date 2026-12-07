@@ -28,12 +28,14 @@ constexpr std::size_t kNavMinDim = 256;
 constexpr double kNavVariance = 0.80;
 // Below a 4x smaller record, the walk saves too little to pay for projecting the query and re-ranking.
 constexpr std::size_t kNavMinSaving = 4;
-// 4-bit walks need more directions: each code carries less, and their records are half as long, so walking on
-// half the dimensions still saves as much. Tuned on arXiv-1M and AG News (laptop, recall 0.95): 352 and 416
+// 4-bit walks often want more directions: each code carries less, and their records are half as long, so walking
+// on half the dimensions still saves as much. Tuned on arXiv-1M and AG News (laptop, recall 0.95): 352 and 416
 // directions searched 1.9x and 1.6x as fast at k = 100 as the 8-bit rule's 160 and 192, and 1.3x and 1.0x at
 // k = 10. On datasets held out of the tuning, GIST and COCO's text queries reached recall 0.95 at k = 100,
 // which 4-bit walks on the 8-bit rule's directions never did. GooAQ needs 388 of its 768 for 95%, so it walks
 // on every dimension, as with 8 bits (at 384 directions it was 1.25x as fast at k = 100, 0.93x at k = 10).
+// It failed on fresh data at 3072 dimensions (Simple Wikipedia, see build_auto), so its count is a candidate
+// that a trial times against the 8-bit rule's.
 constexpr double kNav4Variance = 0.95;
 constexpr std::size_t kNav4MinSaving = 2;
 constexpr std::size_t kNavRound = 32;  // whole SIMD blocks
@@ -463,37 +465,60 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
   const bool own_queries_given = options.queries != nullptr && options.query_count > 0;
   const bool trial_allowed = !options.fixed.nav_dim && dim >= kNavMinDim && n >= kTrialMinRows &&
                              options.fixed.quantization.value_or(Quantization::SQ8) == Quantization::SQ8;
-  // measure_code_bits on directions: 4-bit walks want more of them than 8-bit ones (kNav4Variance), so one graph
-  // can't serve both widths. A trial on a sample times each width on its own count, and the build fixes the winner.
+  // The direction counts the variance rules give 8-bit and 4-bit walks (the 4-bit one is only a candidate:
+  // kNav4Variance). Only for 8-bit quantization, the codes both widths come from.
+  const auto rule_counts = [&]() -> std::pair<std::size_t, std::size_t> {
+    AutoOptions o = options;
+    o.fixed.code_bits = 8;
+    const AutoPlan eight = plan_auto(data, n, dim, o);
+    if (eight.params.quantization != Quantization::SQ8) return {eight.params.nav_dim, eight.params.nav_dim};
+    o.fixed.code_bits = 4;
+    return {eight.params.nav_dim, plan_auto(data, n, dim, o).params.nav_dim};
+  };
+  // measure_code_bits on directions: 4-bit walks may want more of them than 8-bit ones, so one graph can't serve
+  // both widths. A trial on a sample times 8 bits on the 8-bit count and 4 bits on both counts, and the build
+  // fixes the winner.
   if (trial_allowed && options.measure_code_bits && !options.fixed.code_bits && !options.measure_nav && !options.fixed.ef) {
-    const AutoPlan eight = plan_auto(data, n, dim, options);
-    AutoOptions four = options;
-    four.fixed.code_bits = 4;
-    const std::size_t nav8 = eight.params.nav_dim;
-    // Only for 8-bit quantization (the codes both widths come from).
-    const std::size_t nav4 = eight.params.quantization == Quantization::SQ8 ? plan_auto(data, n, dim, four).params.nav_dim : nav8;
+    const auto [nav8, nav4] = rule_counts();
     if (nav4 != nav8) {
-      const std::vector<TrialArm> arms = {{nav8, 8}, {nav4, 4}};
+      const std::vector<TrialArm> arms = {{nav8, 8}, {nav8, 4}, {nav4, 4}};
       const TrialResult r = run_trial(data, n, dim, options, arms, kTrialRows, [](const TrialArm& arm) {
         return std::to_string(arm.bits) + " bits on " + std::to_string(arm.nav) + " directions";
       });
-      const bool keep = r.seconds[1] > 0.0 && (r.seconds[0] == 0.0 || r.seconds[1] < r.seconds[0] * (1.0 - kCodeBitsMinGain));
+      const bool more = r.seconds[2] > 0.0 && (r.seconds[1] == 0.0 || r.seconds[2] < r.seconds[1]);
+      const double seconds4 = more ? r.seconds[2] : r.seconds[1];
+      const bool keep = seconds4 > 0.0 && (r.seconds[0] == 0.0 || seconds4 < r.seconds[0] * (1.0 - kCodeBitsMinGain));
       AutoOptions o = options;
       o.measure_code_bits = false;
       o.fixed.code_bits = keep ? 4 : 8;
+      o.fixed.nav_dim = keep && more ? nav4 : nav8;
       auto index = build_auto(data, labels, n, dim, o);
       IndexProfile profile = index->profile();
       for (auto& [setting, text] : profile.notes) {
         if (setting == "code_bits") {
           text = std::string(keep ? "4" : "8") + ": faster at the recall target on " + trial_place(r) + " (" + r.tried +
                  "; 4 bits kept only if 3% faster)";
+        } else if (setting == "nav_dim") {
+          const std::size_t chosen = *o.fixed.nav_dim;
+          text = chosen == 0 ? std::string("off: the code_bits trial's fastest arm walks every dimension")
+                             : std::to_string(chosen) + " directions (the " + (chosen == nav8 ? "8" : "4") +
+                                   "-bit rule's count), from the code_bits trial";
         }
       }
       index->set_profile(std::move(profile));
       return index;
     }
   }
-  const std::size_t rule = trial_allowed && (options.measure_nav || (options.check_walk && own_queries_given))
+  // 4-bit walks chosen by the caller: the 4-bit rule's count is timed against the 8-bit rule's on a sample when
+  // they differ. More directions won on 768-1024 dimensions (arXiv, AG News, CC-News: 1.4-1.9x at k = 100), but
+  // on Simple Wikipedia (3072) projecting each query onto the 4-bit rule's 1248 cost more than the walk saved:
+  // 0.85x at k = 100 and 0.57x at k = 10 against the 8-bit rule's 448 (laptop, recall 0.95). No fixed cap fit
+  // all of them (twice the 8-bit count: 0.58x there at k = 10; 512: 0.88x).
+  const bool four_fixed = options.fixed.code_bits == 4 && !options.measure_nav;
+  const auto [nav8, nav4] = trial_allowed && four_fixed ? rule_counts() : std::pair<std::size_t, std::size_t>{0, 0};
+  const bool count_trial = trial_allowed && four_fixed && nav8 != nav4;
+  const std::size_t rule = count_trial ? nav4
+                           : trial_allowed && (options.measure_nav || (options.check_walk && own_queries_given))
                                ? plan_auto(data, n, dim, options).params.nav_dim : 0;
   // check_walk pays for its trial only when the queries look unlike the data (text against images): queries
   // like it walk well on its directions (AG News: 37 us walking, 54 us without), and the trial cost them 41%
@@ -502,14 +527,18 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
                            ? query_shift(data, n, dim, options.metric, options.queries, options.query_count, options.seed,
                                          options.threads)
                            : 0.0;
-  if (trial_allowed && (options.measure_nav || (options.check_walk && own_queries_given && rule != 0 && shift > kShiftRatio))) {
-    std::vector<std::size_t> counts = {0, rule};
+  const bool walk_check = options.check_walk && own_queries_given && rule != 0 && shift > kShiftRatio;
+  if (trial_allowed && (options.measure_nav || count_trial || walk_check)) {
+    std::vector<std::size_t> counts = {rule};
+    if (options.measure_nav || walk_check) counts.push_back(0);
+    if (count_trial) counts.push_back(nav8);
     if (options.measure_nav) {
       for (const std::size_t c : kTrialCounts) {
         if (c <= dim / 2) counts.push_back(c);
       }
     }
-    const NavTrial trial = nav_by_trial(data, n, dim, options, rule, counts, options.measure_nav ? kTrialRows : kWalkTrialRows);
+    const NavTrial trial = nav_by_trial(data, n, dim, options, rule, counts,
+                                        options.measure_nav || count_trial ? kTrialRows : kWalkTrialRows);
     AutoOptions o = options;
     o.measure_nav = false;
     o.check_walk = false;
@@ -517,7 +546,7 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
     auto index = build_auto(data, labels, n, dim, o);
     IndexProfile profile = index->profile();
     for (auto& [setting, text] : profile.notes) {
-      if (setting == "nav_dim") text = trial.why;
+      if (setting == "nav_dim") text = (count_trial ? "4-bit walks on the 4-bit and 8-bit rules' counts: " : "") + trial.why;
     }
     index->set_profile(std::move(profile));
     return index;
