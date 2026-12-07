@@ -18,6 +18,7 @@
 #include <random>
 #include <vector>
 
+#include "epzero/gpu.h"
 #include "epzero/parallel.h"
 
 namespace epzero::pca {
@@ -113,6 +114,15 @@ std::vector<double> covariance(RowFn row, std::size_t n, std::size_t dim, std::s
     float* v = x.data() + i * dim;
     for (std::size_t d = 0; d < dim; ++d) v[d] -= centred_mean[d];
   });
+  // When a CUDA GPU is present and the sample matrix is large, offload X^T X to cuBLAS.
+  if (sample * dim >= 2'000'000 && gpu_available()) {
+    std::vector<float> gram_f32(dim * dim);
+    if (gpu_gram_xtx(x.data(), sample, dim, gram_f32.data())) {
+      std::vector<double> cov(dim * dim);
+      for (std::size_t i = 0; i < dim * dim; ++i) cov[i] = static_cast<double>(gram_f32[i]);
+      return cov;
+    }
+  }
   // The upper triangle, a block of rows per task (each sample row is read once per block, 4 rows
   // accumulated in parallel so v[b] is loaded once per 4 rows), then mirrored.
   std::vector<double> cov(dim * dim, 0.0);

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <string_view>
 
@@ -134,6 +135,23 @@ HalfDistanceFn get_half_distance_fn(Metric metric, SimdLevel level) noexcept {
   return l2 ? kernels::l2_half_scalar : kernels::ip_half_scalar;
 }
 
+HalfDistanceX4Fn get_half_distance_x4_fn(Metric metric, SimdLevel level) noexcept {
+  const bool l2 = metric == Metric::L2;
+#if defined(__x86_64__) || defined(_M_X64)
+  if (level == SimdLevel::AVX512 && simd_level_supported(SimdLevel::AVX512) && platform::cpu().f16c) {
+    return l2 ? kernels::l2_half_x4_avx512 : kernels::ip_half_x4_avx512;
+  }
+  if ((level == SimdLevel::AVX2 || level == SimdLevel::AVX512) && simd_level_supported(level) &&
+      platform::cpu().f16c) {
+    return l2 ? kernels::l2_half_x4_f16c : kernels::ip_half_x4_f16c;
+  }
+#elif defined(__aarch64__)
+  if (level == SimdLevel::NEON) return l2 ? kernels::l2_half_x4_neon : kernels::ip_half_x4_neon;
+#endif
+  (void)level;
+  return l2 ? kernels::l2_half_x4_scalar : kernels::ip_half_x4_scalar;
+}
+
 HalfToFloatFn get_half_to_float_fn(SimdLevel level) noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
   if (level == SimdLevel::AVX512 && simd_level_supported(SimdLevel::AVX512) && platform::cpu().f16c) {
@@ -188,6 +206,26 @@ DistanceFn get_distance_fn(Metric metric) noexcept {
   return get_distance_fn(metric, active_simd_level());
 }
 
+DistanceX4Fn get_distance_x4_fn(Metric metric, SimdLevel level) noexcept {
+  if (!simd_level_supported(level)) return nullptr;
+  const bool l2 = metric == Metric::L2;
+  switch (level) {
+    case SimdLevel::Scalar: return l2 ? kernels::l2_x4_scalar : kernels::ip_x4_scalar;
+#if defined(__x86_64__) || defined(_M_X64)
+    case SimdLevel::AVX2: return l2 ? kernels::l2_x4_avx2 : kernels::ip_x4_avx2;
+    case SimdLevel::AVX512: return l2 ? kernels::l2_x4_avx512 : kernels::ip_x4_avx512;
+#endif
+#if defined(__aarch64__)
+    case SimdLevel::NEON: return l2 ? kernels::l2_x4_neon : kernels::ip_x4_neon;
+#endif
+    default: return l2 ? kernels::l2_x4_scalar : kernels::ip_x4_scalar;
+  }
+}
+
+DistanceX4Fn get_distance_x4_fn(Metric metric) noexcept {
+  return get_distance_x4_fn(metric, active_simd_level());
+}
+
 Sq8DotFn get_sq8_dot_fn(SimdLevel level) noexcept {
   if (!simd_level_supported(level)) return nullptr;
   switch (level) {
@@ -213,6 +251,8 @@ namespace {
 // The level's own check already covers the OS saving the vector registers.
 bool cpu_has_avx_vnni() noexcept { return platform::cpu().avx_vnni; }
 bool cpu_has_avx512_vnni() noexcept { return platform::cpu().avx512vnni; }  // with AVX512BW
+#elif defined(__aarch64__)
+bool cpu_has_neon_dotprod() noexcept { return platform::arm_cpu().dotprod; }
 #endif
 
 }  // namespace
@@ -230,7 +270,116 @@ std::vector<std::pair<std::string_view, Sq8IntDotFn>> sq8_int_dot_variants() {
   }
 #endif
 #endif
+#if defined(__aarch64__) && defined(EPZERO_HAVE_NEON_DOTPROD)
+  if (cpu_has_neon_dotprod()) out.emplace_back("neon-dotprod", kernels::sq8_int_dot_neon_dotprod);
+#endif
   return out;
+}
+
+std::vector<std::pair<std::string_view, Sq8IntDotX4Fn>> sq8_int_dot_x4_variants() {
+  std::vector<std::pair<std::string_view, Sq8IntDotX4Fn>> out = {{"scalar", kernels::sq8_int_dot_x4_scalar}};
+#if defined(__x86_64__) || defined(_M_X64)
+  if (simd_level_supported(SimdLevel::AVX2)) out.emplace_back("avx2", kernels::sq8_int_dot_x4_avx2);
+#if defined(EPZERO_HAVE_AVXVNNI)
+  if (simd_level_supported(SimdLevel::AVX2) && cpu_has_avx_vnni()) {
+    out.emplace_back("avx-vnni", kernels::sq8_int_dot_x4_avxvnni);
+  }
+#endif
+#if defined(EPZERO_HAVE_AVX512VNNI)
+  if (simd_level_supported(SimdLevel::AVX512) && cpu_has_avx512_vnni()) {
+    out.emplace_back("avx512-vnni", kernels::sq8_int_dot_x4_avx512vnni);
+  }
+#endif
+#endif
+#if defined(__aarch64__) && defined(EPZERO_HAVE_NEON_DOTPROD)
+  if (cpu_has_neon_dotprod()) out.emplace_back("neon-dotprod", kernels::sq8_int_dot_x4_neon_dotprod);
+#endif
+  return out;
+}
+
+std::vector<std::pair<std::string_view, Sq8IntMatvec4Fn>> sq8_int_matvec4_variants() {
+  std::vector<std::pair<std::string_view, Sq8IntMatvec4Fn>> out = {{"scalar", kernels::sq8_int_matvec4_scalar}};
+#if defined(__x86_64__) || defined(_M_X64)
+  if (simd_level_supported(SimdLevel::AVX2)) out.emplace_back("avx2", kernels::sq8_int_matvec4_avx2);
+#if defined(EPZERO_HAVE_AVXVNNI)
+  if (simd_level_supported(SimdLevel::AVX2) && cpu_has_avx_vnni()) {
+    out.emplace_back("avx-vnni", kernels::sq8_int_matvec4_avxvnni);
+  }
+#endif
+#if defined(EPZERO_HAVE_AVX512VNNI)
+  if (simd_level_supported(SimdLevel::AVX512) && cpu_has_avx512_vnni()) {
+    out.emplace_back("avx512-vnni", kernels::sq8_int_matvec4_avx512vnni);
+  }
+#endif
+#endif
+#if defined(__aarch64__) && defined(EPZERO_HAVE_NEON_DOTPROD)
+  if (cpu_has_neon_dotprod()) out.emplace_back("neon-dotprod", kernels::sq8_int_matvec4_neon_dotprod);
+#endif
+  return out;
+}
+
+Sq8IntDotX4Fn get_sq8_int_dot_x4_fn(SimdLevel level, [[maybe_unused]] std::size_t dim) noexcept {
+  if (!simd_level_supported(level)) return nullptr;
+  switch (level) {
+    case SimdLevel::Scalar: return kernels::sq8_int_dot_x4_scalar;
+#if defined(__x86_64__) || defined(_M_X64)
+    case SimdLevel::AVX512:
+#if defined(EPZERO_HAVE_AVX512VNNI)
+      if (cpu_has_avx512_vnni()) {
+        const char* forced = std::getenv("EPZERO_SQ8_KERNEL");
+        const bool whole_blocks = dim > 0 && dim % 64 == 0;
+        const std::string_view choice = forced != nullptr ? forced : "";
+        if (choice != "avx2" && (avx512_runs_at_full_clock() || whole_blocks || choice == "avx512")) {
+          return kernels::sq8_int_dot_x4_avx512vnni;
+        }
+      }
+#endif
+      [[fallthrough]];
+    case SimdLevel::AVX2:
+#if defined(EPZERO_HAVE_AVXVNNI)
+      if (cpu_has_avx_vnni()) return kernels::sq8_int_dot_x4_avxvnni;
+#endif
+      return kernels::sq8_int_dot_x4_avx2;
+#endif
+#if defined(__aarch64__) && defined(EPZERO_HAVE_NEON_DOTPROD)
+    case SimdLevel::NEON:
+      if (cpu_has_neon_dotprod()) return kernels::sq8_int_dot_x4_neon_dotprod;
+      return nullptr;
+#endif
+    default: return nullptr;
+  }
+}
+
+Sq8IntMatvec4Fn get_sq8_int_matvec4_fn(SimdLevel level, [[maybe_unused]] std::size_t dim) noexcept {
+  if (!simd_level_supported(level)) return nullptr;
+  switch (level) {
+    case SimdLevel::Scalar: return kernels::sq8_int_matvec4_scalar;
+#if defined(__x86_64__) || defined(_M_X64)
+    case SimdLevel::AVX512:
+#if defined(EPZERO_HAVE_AVX512VNNI)
+      if (cpu_has_avx512_vnni()) {
+        const char* forced = std::getenv("EPZERO_SQ8_KERNEL");
+        const bool whole_blocks = dim > 0 && dim % 64 == 0;
+        const std::string_view choice = forced != nullptr ? forced : "";
+        if (choice != "avx2" && (avx512_runs_at_full_clock() || whole_blocks || choice == "avx512")) {
+          return kernels::sq8_int_matvec4_avx512vnni;
+        }
+      }
+#endif
+      [[fallthrough]];
+    case SimdLevel::AVX2:
+#if defined(EPZERO_HAVE_AVXVNNI)
+      if (cpu_has_avx_vnni()) return kernels::sq8_int_matvec4_avxvnni;
+#endif
+      return kernels::sq8_int_matvec4_avx2;
+#endif
+#if defined(__aarch64__) && defined(EPZERO_HAVE_NEON_DOTPROD)
+    case SimdLevel::NEON:
+      if (cpu_has_neon_dotprod()) return kernels::sq8_int_matvec4_neon_dotprod;
+      return nullptr;
+#endif
+    default: return nullptr;
+  }
 }
 
 Sq8IntDotFn get_sq8_int_dot_fn(SimdLevel level, [[maybe_unused]] std::size_t dim) noexcept {
@@ -261,7 +410,12 @@ Sq8IntDotFn get_sq8_int_dot_fn(SimdLevel level, [[maybe_unused]] std::size_t dim
 #endif
       return kernels::sq8_int_dot_avx2;
 #endif
-    default: return nullptr;  // NEON and WebAssembly: the float kernel is as fast
+#if defined(__aarch64__) && defined(EPZERO_HAVE_NEON_DOTPROD)
+    case SimdLevel::NEON:
+      if (cpu_has_neon_dotprod()) return kernels::sq8_int_dot_neon_dotprod;
+      return nullptr;
+#endif
+    default: return nullptr;  // Base ARMv8 (no dotprod) and WebAssembly: float kernel is as fast
   }
 }
 
@@ -280,8 +434,79 @@ std::vector<std::pair<std::string_view, Sq8IntDotFn>> sq4_int_dot_variants() {
 #endif
 #if defined(__aarch64__)
   out.emplace_back("neon", kernels::sq4_int_dot_neon);
+#if defined(EPZERO_HAVE_NEON_DOTPROD)
+  if (cpu_has_neon_dotprod()) out.emplace_back("neon-dotprod", kernels::sq4_int_dot_neon_dotprod);
+#endif
 #endif
   return out;
+}
+
+std::vector<std::pair<std::string_view, Sq8IntDotX4Fn>> sq4_int_dot_x4_variants() {
+  std::vector<std::pair<std::string_view, Sq8IntDotX4Fn>> out = {{"scalar", kernels::sq4_int_dot_x4_scalar}};
+#if defined(__x86_64__) || defined(_M_X64)
+  if (simd_level_supported(SimdLevel::AVX2)) out.emplace_back("avx2", kernels::sq4_int_dot_x4_avx2);
+#if defined(EPZERO_HAVE_AVXVNNI)
+  if (simd_level_supported(SimdLevel::AVX2) && cpu_has_avx_vnni()) {
+    out.emplace_back("avx-vnni", kernels::sq4_int_dot_x4_avxvnni);
+  }
+#endif
+#if defined(EPZERO_HAVE_AVX512VNNI)
+  if (simd_level_supported(SimdLevel::AVX512) && cpu_has_avx512_vnni()) {
+    out.emplace_back("avx512-vnni", kernels::sq4_int_dot_x4_avx512vnni);
+  }
+#endif
+#endif
+#if defined(__aarch64__)
+  out.emplace_back("neon", kernels::sq4_int_dot_x4_neon);
+#if defined(EPZERO_HAVE_NEON_DOTPROD)
+  if (cpu_has_neon_dotprod()) out.emplace_back("neon-dotprod", kernels::sq4_int_dot_x4_neon_dotprod);
+#endif
+#endif
+  return out;
+}
+
+void sq4_prepack_weights_avx512(std::int8_t* w, std::size_t dim) noexcept {
+  for (std::size_t i = 0; i + 128 <= dim; i += 128) {
+    std::int8_t tmp[32];
+    std::memcpy(tmp, w + i + 32, 32);
+    std::memcpy(w + i + 32, w + i + 64, 32);
+    std::memcpy(w + i + 64, tmp, 32);
+  }
+}
+
+Sq4Kernels get_sq4_kernels(SimdLevel level, [[maybe_unused]] std::size_t dim) noexcept {
+  if (!simd_level_supported(level)) return {kernels::sq4_int_dot_scalar, kernels::sq4_int_dot_x4_scalar, false};
+  switch (level) {
+#if defined(__x86_64__) || defined(_M_X64)
+    case SimdLevel::AVX512:
+#if defined(EPZERO_HAVE_AVX512VNNI)
+      if (cpu_has_avx512_vnni()) {
+        const char* forced = std::getenv("EPZERO_SQ8_KERNEL");
+        const std::string_view choice = forced != nullptr ? forced : "";
+        const bool whole_blocks = dim > 0 && dim % 128 == 0;
+        if (choice != "avx2" && (avx512_runs_at_full_clock() || whole_blocks || choice == "avx512")) {
+          return {kernels::sq4_int_dot_avx512vnni_prepacked, kernels::sq4_int_dot_x4_avx512vnni_prepacked, true};
+        }
+      }
+#endif
+      [[fallthrough]];
+    case SimdLevel::AVX2:
+#if defined(EPZERO_HAVE_AVXVNNI)
+      if (cpu_has_avx_vnni()) return {kernels::sq4_int_dot_avxvnni, kernels::sq4_int_dot_x4_avxvnni, false};
+#endif
+      return {kernels::sq4_int_dot_avx2, kernels::sq4_int_dot_x4_avx2, false};
+#endif
+#if defined(__aarch64__)
+    case SimdLevel::NEON:
+#if defined(EPZERO_HAVE_NEON_DOTPROD)
+      if (cpu_has_neon_dotprod()) {
+        return {kernels::sq4_int_dot_neon_dotprod, kernels::sq4_int_dot_x4_neon_dotprod, false};
+      }
+#endif
+      return {kernels::sq4_int_dot_neon, kernels::sq4_int_dot_x4_neon, false};
+#endif
+    default: return {kernels::sq4_int_dot_scalar, kernels::sq4_int_dot_x4_scalar, false};
+  }
 }
 
 // As for 8-bit codes: on the first AVX-512 Xeons, which lower their clock under 512-bit work, the AVX-512
@@ -309,7 +534,11 @@ Sq8IntDotFn get_sq4_int_dot_fn(SimdLevel level, [[maybe_unused]] std::size_t dim
       return kernels::sq4_int_dot_avx2;
 #endif
 #if defined(__aarch64__)
-    case SimdLevel::NEON: return kernels::sq4_int_dot_neon;
+    case SimdLevel::NEON:
+#if defined(EPZERO_HAVE_NEON_DOTPROD)
+      if (cpu_has_neon_dotprod()) return kernels::sq4_int_dot_neon_dotprod;
+#endif
+      return kernels::sq4_int_dot_neon;
 #endif
     default: return kernels::sq4_int_dot_scalar;
   }

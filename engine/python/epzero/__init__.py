@@ -1,4 +1,4 @@
-"""Epzero: an HNSW vector database written from scratch in C++20.
+"""Epzero: an HNSW vector database written from scratch in C++20 with optional native CUDA GPU acceleration.
 
     import numpy as np
     import epzero
@@ -9,34 +9,65 @@
 
 `build` chooses compression, the build passes, the re-rank and the beam width from the data, and
 times prefetching on this CPU (see epzero.auto); the settings are saved with the index. `Index` is
-the same engine configured by hand:
-the in-memory HNSW index (filtered search, 8-bit quantization, exact search and miss
-explanations); `Database` adds a write-ahead log and crash recovery; `RecallGuard` measures recall
-on a sample of live queries and moves the search effort to hold a target. `TextIndex` is keyword
-search (BM25), and `hybrid_search` merges it with vector search. A LangChain vector store is in
-`epzero.langchain` (pip install "epzero[langchain]").
+the same engine configured by hand (with payload-aware shortcut links, 4-bit Extended RaBitQ, and
+direct int8 ingestion); `Database` adds a write-ahead log and crash recovery; `RecallGuard` holds
+live recall targets; `TextIndex` (BM25), `SparseIndex` (SPLADE / Block-Max WAND), `MultiVectorIndex`
+(ColBERT MaxSim), and `BinaryIndex` (32x bit-packed Hamming HNSW) cover modern RAG modalities;
+`GpuIndex` and `GpuHnswIndex` provide native CUDA Tensor-Core and CAGRA-style GPU search.
 """
 
 from importlib.metadata import PackageNotFoundError, version
 
-from ._core import Database, Filter, Index, Metadata, RecallGuard, TextIndex, fuse_rankings, hybrid_search, machine, simd_level
+from ._core import (
+    BinaryIndex,
+    Database,
+    Filter,
+    GpuHnswIndex,
+    GpuIndex,
+    Index,
+    Metadata,
+    MultiVectorIndex,
+    RecallGuard,
+    SparseIndex,
+    TextIndex,
+    fuse_rankings,
+    gpu_available,
+    gpu_device_count,
+    gpu_device_info,
+    hybrid_search,
+    machine,
+    simd_level,
+)
 from .auto import Plan, build, plan
+from .ir import Collection
 
 try:
     __version__ = version("epzero")
 except PackageNotFoundError:  # running from a source tree
-    __version__ = "1.1.0"
+    __version__ = "1.2.0"
+
+from .server import EpzeroServer  # noqa: E402
 
 __all__ = [
+    "BinaryIndex",
+    "Collection",
     "Database",
+    "EpzeroServer",
     "Filter",
+    "GpuHnswIndex",
+    "GpuIndex",
     "Index",
     "Metadata",
+    "MultiVectorIndex",
     "Plan",
     "RecallGuard",
+    "SparseIndex",
     "TextIndex",
     "build",
     "fuse_rankings",
+    "gpu_available",
+    "gpu_device_count",
+    "gpu_device_info",
     "hybrid_search",
     "machine",
     "plan",

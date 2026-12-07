@@ -523,6 +523,54 @@ std::vector<SearchResult> Database::search(const float* query, std::size_t k, co
   return index_->search(query, k, options);
 }
 
+std::size_t Database::search_into(const float* query, std::size_t k, std::uint64_t* out_labels, float* out_distances,
+                                  const SearchOptions& options) const {
+  std::shared_lock lock(index_lock_);
+  return index_->search_into(query, k, out_labels, out_distances, options);
+}
+
+std::vector<SearchResult> Database::search_filtered(const float* query, std::size_t k,
+                                                    const std::uint64_t* allowed_labels, std::size_t n_allowed,
+                                                    const SearchOptions& options) const {
+  std::shared_lock lock(index_lock_);
+  const SearchFilter flt = index_->make_filter(allowed_labels, n_allowed);
+  SearchOptions opts = options;
+  opts.filter = &flt;
+  return index_->search(query, k, opts);
+}
+
+void Database::search_batch_into(const float* queries, std::size_t n_queries, std::size_t k, std::int64_t* out_labels,
+                                 float* out_distances, const SearchOptions& options,
+                                 const std::uint64_t* allowed_labels, std::size_t n_allowed,
+                                 std::size_t threads) const {
+  std::shared_lock lock(index_lock_);
+  std::optional<SearchFilter> compiled;
+  SearchOptions opts = options;
+  if (allowed_labels != nullptr) {
+    compiled.emplace(index_->make_filter(allowed_labels, n_allowed));
+    opts.filter = &*compiled;
+  }
+  const std::size_t dim = index_->params().dim;
+  parallel_for(0, n_queries, threads, [&](std::size_t q) {
+    constexpr std::size_t kStackK = 256;
+    std::uint64_t stack_lbl[kStackK];
+    thread_local std::vector<std::uint64_t> heap_lbl;
+    std::uint64_t* lbl_buf = stack_lbl;
+    if (k > kStackK) {
+      heap_lbl.resize(k);
+      lbl_buf = heap_lbl.data();
+    }
+    float* dst_dist = out_distances + q * k;
+    std::int64_t* dst_lbl = out_labels + q * k;
+    const std::size_t found = index_->search_into(queries + q * dim, k, lbl_buf, dst_dist, opts);
+    for (std::size_t i = 0; i < found; ++i) dst_lbl[i] = static_cast<std::int64_t>(lbl_buf[i]);
+    for (std::size_t i = found; i < k; ++i) {
+      dst_lbl[i] = -1;
+      dst_dist[i] = std::numeric_limits<float>::infinity();
+    }
+  });
+}
+
 void Database::flush() {
   std::lock_guard lock(write_lock_);
   sync_fd(wal_fd_);
@@ -531,6 +579,44 @@ void Database::flush() {
 void Database::checkpoint() {
   std::lock_guard lock(write_lock_);
   checkpoint_locked();
+}
+
+std::size_t Database::compact(std::size_t threads, bool shrink_capacity) {
+  std::lock_guard lock(write_lock_);
+  const std::size_t before_deleted = index_->deleted_count();
+  if (before_deleted == 0 && !shrink_capacity) return 0;
+  // Build the compacted graph without holding index_lock_ so concurrent searches never stall.
+  auto compacted = index_->compacted(threads, shrink_capacity);
+  {
+    std::unique_lock exclusive(index_lock_);
+    index_ = std::move(compacted);
+    params_ = index_->params();
+  }
+  checkpoint_locked();
+  return before_deleted;
+}
+
+IndexHealth Database::health(std::size_t threads) const {
+  std::shared_lock lock(index_lock_);
+  return check_health(*index_, threads);
+}
+
+std::size_t Database::refine_links(std::size_t threads, std::size_t ef, std::size_t first, bool around) {
+  std::lock_guard lock(write_lock_);
+  std::size_t refined = 0;
+  {
+    std::unique_lock exclusive(index_lock_);
+    refined = index_->refine_links(threads, ef, false, first, around);
+  }
+  checkpoint_locked();
+  return refined;
+}
+
+void Database::set_extra_backlinks(std::size_t count) {
+  std::lock_guard lock(write_lock_);
+  std::unique_lock exclusive(index_lock_);
+  index_->set_extra_backlinks(count);
+  params_.extra_backlinks = count;
 }
 
 void Database::maybe_checkpoint() {
@@ -590,6 +676,26 @@ std::uint64_t Database::last_lsn() const {
 std::size_t Database::size() const {
   std::shared_lock lock(index_lock_);
   return index_->live_count();
+}
+
+std::size_t Database::deleted_count() const {
+  std::shared_lock lock(index_lock_);
+  return index_->deleted_count();
+}
+
+std::size_t Database::memory_bytes() const {
+  std::shared_lock lock(index_lock_);
+  return index_->memory_bytes();
+}
+
+bool Database::contains(std::uint64_t label) const {
+  std::shared_lock lock(index_lock_);
+  return index_->contains(label);
+}
+
+bool Database::get_vector(std::uint64_t label, float* out) const {
+  std::shared_lock lock(index_lock_);
+  return index_->get_vector(label, out);
 }
 
 }  // namespace epzero

@@ -18,6 +18,11 @@
 #if !defined(EPZERO_MSVC) && (defined(__x86_64__) || defined(_M_X64))
 #include <cpuid.h>
 #endif
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#elif defined(__aarch64__) && defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 namespace epzero::platform {
 
@@ -148,6 +153,38 @@ inline std::string cpu_brand() {
   std::string brand(reinterpret_cast<const char*>(words), sizeof(words));
   brand.erase(brand.find('\0') == std::string::npos ? brand.size() : brand.find('\0'));
   return brand;
+}
+#elif defined(__aarch64__) || defined(_M_ARM64)
+struct ArmFeatures {
+  bool dotprod = false;
+};
+
+namespace detail {
+inline ArmFeatures detect_arm() noexcept {
+  ArmFeatures f;
+#if defined(__ARM_FEATURE_DOTPROD)
+  f.dotprod = true;
+#elif defined(__linux__)
+  // Linux AArch64 ABI: HWCAP_ASIMDDP = (1UL << 20).
+  f.dotprod = (getauxval(AT_HWCAP) & (1UL << 20)) != 0;
+#elif defined(__APPLE__)
+  int val = 0;
+  std::size_t sz = sizeof(val);
+  if (sysctlbyname("hw.optional.arm.FEAT_DotProd", &val, &sz, nullptr, 0) == 0 && val != 0) {
+    f.dotprod = true;
+  } else {
+    val = 0;
+    sz = sizeof(val);
+    if (sysctlbyname("hw.optional.arm.FEAT_I8MM", &val, &sz, nullptr, 0) == 0 && val != 0) f.dotprod = true;
+  }
+#endif
+  return f;
+}
+}  // namespace detail
+
+inline const ArmFeatures& arm_cpu() noexcept {
+  static const ArmFeatures features = detail::detect_arm();
+  return features;
 }
 #endif
 

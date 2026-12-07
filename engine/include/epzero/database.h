@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "epzero/auto.h"
 #include "epzero/hnsw.h"
 
 namespace epzero {
@@ -101,13 +102,38 @@ class Database {
   void import_snapshot(std::uint64_t lsn, const std::string& bytes);
 
   std::vector<SearchResult> search(const float* query, std::size_t k, const SearchOptions& options = {}) const;
+  std::size_t search_into(const float* query, std::size_t k, std::uint64_t* out_labels, float* out_distances,
+                          const SearchOptions& options = {}) const;
+  // Filtered search under the database's read lock (safe across concurrent online compactions).
+  std::vector<SearchResult> search_filtered(const float* query, std::size_t k, const std::uint64_t* allowed_labels,
+                                            std::size_t n_allowed, const SearchOptions& options = {}) const;
+  // Batch search (optionally filtered) holding the read lock once, compiling any filter once, and
+  // writing results directly into caller buffers (labels padded with `kMissingLabel`, distances with +inf).
+  void search_batch_into(const float* queries, std::size_t n_queries, std::size_t k, std::int64_t* out_labels,
+                         float* out_distances, const SearchOptions& options = {},
+                         const std::uint64_t* allowed_labels = nullptr, std::size_t n_allowed = 0,
+                         std::size_t threads = 0) const;
 
   void flush();       // makes every write so far durable (SyncMode::Batch group commit)
   void checkpoint();  // snapshot + log truncation (+ compaction if many tombstones)
+  // Online compaction: rebuilds the graph without tombstones off the read lock, swaps atomically,
+  // and checkpoints. Returns the number of reclaimed tombstones.
+  std::size_t compact(std::size_t threads = 0, bool shrink_capacity = false);
+  // Diagnostics on growth, tombstones, navigation variance, and quantization error.
+  IndexHealth health(std::size_t threads = 0) const;
+  // Reconnects links (optionally from `first` onward / `around` them) to repair incremental arrival bias,
+  // then checkpoints durably. Returns how many nodes were refined.
+  std::size_t refine_links(std::size_t threads = 0, std::size_t ef = 0, std::size_t first = 0, bool around = false);
+  // Links each future insertion from this many nearby nodes it did not choose (arrival-bias mitigation).
+  void set_extra_backlinks(std::size_t count);
 
   const RecoveryInfo& recovery() const noexcept { return recovery_; }
   std::uint64_t last_lsn() const;
-  std::size_t size() const;  // live vectors
+  std::size_t size() const;           // live vectors
+  std::size_t deleted_count() const;  // tombstone slots awaiting compaction
+  std::size_t memory_bytes() const;
+  bool contains(std::uint64_t label) const;
+  bool get_vector(std::uint64_t label, float* out) const;
   const HnswIndex& index() const { return *index_; }
 
  private:

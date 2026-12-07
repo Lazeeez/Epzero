@@ -18,7 +18,9 @@ from __future__ import annotations
 import json
 import math
 import os
+import struct
 import uuid
+import zlib
 from functools import wraps
 from threading import RLock
 from collections.abc import Iterable, Sequence
@@ -28,7 +30,7 @@ import numpy as np
 from . import auto
 from . import snapshots
 from . import collection_ids
-from ._core import Index, TextIndex, fuse_rankings
+from ._core import Database, Index, Metadata, TextIndex, fuse_rankings
 
 Run = dict[str, list[tuple[str, float]]]   # query id -> [(document id, score)], best first
 Qrels = dict[str, dict[str, int]]           # query id -> {document id: relevance}
@@ -61,39 +63,351 @@ def _sync_directory(path: str) -> None:
             os.close(fd)
 
 
-class Collection:
-    """Documents with string ids, their vectors and optionally their text, searchable by vector, by keyword
-    or by both (reciprocal rank fusion). Documents can be added and removed after the build.
+def _write_json_atomically(path: str, payload: dict) -> None:
+    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    _sync_directory(os.path.dirname(path) or ".")
 
-    Wrapper operations are serialized per object. Direct access to `index` and `text` requires
-    caller coordination. Independent loaded objects do not share in-memory updates; saving uses
-    last-writer-wins publication, not a multi-process document transaction.
+
+def _frame_wal_record(payload: dict) -> bytes:
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    crc = zlib.crc32(raw) & 0xFFFFFFFF
+    return struct.pack("<II", len(raw), crc) + raw
+
+
+def _read_wal_records(path: str) -> tuple[list[dict], int, int]:
+    """Reads framed CRC32 WAL records, returning (records, valid_bytes, truncated_bytes)."""
+    if not os.path.exists(path):
+        return [], 0, 0
+    with open(path, "rb") as f:
+        data = f.read()
+    pos = 0
+    records = []
+    n = len(data)
+    while pos + 8 <= n:
+        length, crc = struct.unpack_from("<II", data, pos)
+        if pos + 8 + length > n:
+            break
+        raw = data[pos + 8:pos + 8 + length]
+        if (zlib.crc32(raw) & 0xFFFFFFFF) != crc:
+            break
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            break
+        if not isinstance(obj, dict):
+            break
+        records.append(obj)
+        pos += 8 + length
+    return records, pos, n - pos
+
+
+class Collection:
+    """Documents with string ids, their vectors, optional BM25 text, and optional structured metadata,
+    searchable by vector, keyword, or hybrid RRF with full metadata filtering and aggregations.
+
+    Two storage modes:
+    - In-memory + atomic snapshots: ``Collection.build(...)``, ``save()``, ``load()``.
+    - Crash-safe WAL-backed directory: ``Collection.open(folder, dim=..., ...)`` backed by
+      ``epzero.Database`` (C++ CRC32C WAL for vectors) plus a CRC32-framed document/text/metadata WAL.
     """
 
-    def __init__(self, index: Index, text: TextIndex | None, doc_ids: list[str | None]):
+    def __init__(self, index: Index | Database, text: TextIndex | None, doc_ids: list[str | None],
+                 metadata: Metadata | None = None):
         self._lock = RLock()
         self.index = index
         self.text = text
+        self.metadata = metadata if metadata is not None else Metadata()
         self._ids, self._next_label = collection_ids.decode(doc_ids, 1)  # Live label -> document ID only.
         self._labels = {doc: label for label, doc in self._ids.items()}
+        self._durable_dir: str | None = None
+        self._wal_fd: int | None = None
+        self._wal_seq: int = 0
+        self._wal_bytes: int = 0
+        self._checkpoint_bytes: int = 0
+        self._wal_sync: str = "always"
+        self._lock_stream = None
+        self._recovery: dict | None = None
+        self._loaded_generation: str | None = None
+        self._loaded_folder: str | None = None
+
+    @property
+    def is_durable(self) -> bool:
+        return self._durable_dir is not None
+
+    @property
+    def recovery(self) -> dict | None:
+        return None if self._recovery is None else dict(self._recovery)
+
+    def __enter__(self) -> Collection:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    @_serialized
+    def close(self) -> None:
+        if self._wal_fd is not None:
+            try:
+                os.fsync(self._wal_fd)
+            except OSError:
+                pass
+            os.close(self._wal_fd)
+            self._wal_fd = None
+        if self._lock_stream is not None:
+            snapshots.release_exclusive_lock(self._lock_stream)
+            self._lock_stream = None
+
+    def __del__(self) -> None:
+        fd = getattr(self, "_wal_fd", None)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            self._wal_fd = None
+        lock_stream = getattr(self, "_lock_stream", None)
+        if lock_stream is not None:
+            snapshots.release_exclusive_lock(lock_stream)
+            self._lock_stream = None
+
+    @classmethod
+    def open(cls, folder: str, *, dim: int | None = None, metric: str = "cosine", text: bool = False,
+             sync: str = "always", checkpoint_mb: float = 256.0, quantization: str = "none",
+             max_elements: int = 65_536, M: int = 16, ef_construction: int = 200,
+             lock: bool = True, **db_kwargs) -> Collection:
+        """Opens (or creates) a crash-safe WAL-backed Collection directory.
+
+        Vectors are stored in a C++ WAL-backed ``epzero.Database`` (with ``auto_grow=True`` by default)
+        and document IDs, BM25 text, and metadata are logged in a CRC32-checksummed ``docs.wal``.
+        An exclusive non-blocking process lock prevents concurrent writers from corrupting the WAL
+        (released on ``close()`` or context-manager exit). Both WALs auto-checkpoint at ``checkpoint_mb``.
+        """
+        root = os.fspath(folder)
+        os.makedirs(root, exist_ok=True)
+        lock_stream = snapshots.acquire_exclusive_lock(root, create=True) if lock else None
+        try:
+            meta_path = os.path.join(root, "durable.json")
+            vec_dir = os.path.join(root, "vectors")
+            wal_path = os.path.join(root, "docs.wal")
+            docs_snap = os.path.join(root, "docs.snapshot.json")
+            text_snap = os.path.join(root, "text.epzero")
+            meta_snap = os.path.join(root, "metadata.epzero")
+
+            checkpoint_seq = 0
+            if os.path.exists(meta_path):
+                with open(meta_path, encoding="utf-8") as f:
+                    cfg = json.load(f)
+                dim = int(cfg["dim"])
+                metric = str(cfg["metric"])
+                text = bool(cfg["text"])
+                checkpoint_seq = int(cfg.get("checkpoint_seq", 0))
+            else:
+                if dim is None or dim < 1:
+                    raise ValueError("dim must be a positive integer when creating a new durable Collection")
+                _write_json_atomically(meta_path, {
+                    "version": 1, "dim": int(dim), "metric": metric, "text": bool(text), "checkpoint_seq": 0,
+                })
+
+            db_kwargs.setdefault("auto_grow", True)
+            db = Database.open(vec_dir, dim=dim, metric=metric, max_elements=max_elements, M=M,
+                               ef_construction=ef_construction, quantization=quantization, sync=sync,
+                               checkpoint_mb=checkpoint_mb, **db_kwargs)
+
+            txt = TextIndex.load(text_snap) if (text and os.path.exists(text_snap)) else (TextIndex() if text else None)
+            md = Metadata.load(meta_snap) if os.path.exists(meta_snap) else Metadata()
+            if os.path.exists(docs_snap):
+                with open(docs_snap, encoding="utf-8") as f:
+                    ids, next_label = collection_ids.decode(json.load(f, object_pairs_hook=collection_ids.unique_object), 2)
+            else:
+                ids, next_label = {}, 0
+
+            col = cls(db, txt, [], metadata=md)
+            col._ids = ids
+            col._next_label = next_label
+            col._labels = {doc: label for label, doc in ids.items()}
+            col._durable_dir = root
+            col._wal_sync = sync
+            col._wal_seq = checkpoint_seq
+            col._checkpoint_bytes = int(checkpoint_mb * (1 << 20)) if checkpoint_mb > 0 else 0
+            col._lock_stream = lock_stream
+
+            records, valid_bytes, truncated = _read_wal_records(wal_path)
+            replayed = 0
+            for rec in records:
+                seq = int(rec.get("seq", 0))
+                if seq <= checkpoint_seq:
+                    continue
+                op = rec.get("op")
+                if op == "add":
+                    new_labels = [int(x) for x in rec["labels"]]
+                    new_ids = [str(x) for x in rec["ids"]]
+                    replaced = [int(x) for x in rec.get("replaced", [])]
+                    rec_texts = rec.get("texts")
+                    rec_metas = rec.get("metadatas")
+                    for old_l in replaced:
+                        old_doc = col._ids.pop(old_l, None)
+                        if old_doc is not None and col._labels.get(old_doc) == old_l:
+                            col._labels.pop(old_doc, None)
+                        if col.text is not None:
+                            col.text.remove(old_l)
+                        col.metadata.remove(old_l)
+                        if old_l in db:
+                            db.remove(old_l)
+                    for i, (lbl, doc_id) in enumerate(zip(new_labels, new_ids)):
+                        col._ids[lbl] = doc_id
+                        col._labels[doc_id] = lbl
+                        col._next_label = max(col._next_label, lbl + 1)
+                        if col.text is not None and rec_texts is not None:
+                            col.text.add(np.array([lbl], dtype=np.int64), [rec_texts[i]])
+                        if rec_metas is not None and rec_metas[i]:
+                            col.metadata.set(lbl, rec_metas[i])
+                    replayed += 1
+                elif op == "remove":
+                    for lbl in [int(x) for x in rec["labels"]]:
+                        old_doc = col._ids.pop(lbl, None)
+                        if old_doc is not None and col._labels.get(old_doc) == lbl:
+                            col._labels.pop(old_doc, None)
+                        if col.text is not None:
+                            col.text.remove(lbl)
+                        col.metadata.remove(lbl)
+                        if lbl in db:
+                            db.remove(lbl)
+                    replayed += 1
+                elif op == "patch_meta":
+                    lbl = int(rec["label"])
+                    if lbl in col._ids:
+                        col.metadata.patch(lbl, rec.get("updates", {}), rec.get("unset", []))
+                    replayed += 1
+                elif op == "patch_meta_many":
+                    for entry in rec.get("entries", []):
+                        lbl = int(entry["label"])
+                        if lbl in col._ids:
+                            col.metadata.patch(lbl, entry.get("updates", {}), entry.get("unset", []))
+                    replayed += 1
+                col._wal_seq = max(col._wal_seq, seq)
+
+            # Reconcile crash windows between docs.wal and vectors Database WAL:
+            # 1) Labels committed in docs.wal whose vector is absent from db (e.g., torn vectors WAL).
+            orphan_labels = [lbl for lbl in list(col._ids) if lbl not in db]
+            for lbl in orphan_labels:
+                doc_id = col._ids.pop(lbl)
+                if col._labels.get(doc_id) == lbl:
+                    col._labels.pop(doc_id, None)
+                if col.text is not None:
+                    col.text.remove(lbl)
+                col.metadata.remove(lbl)
+            # 2) Uncommitted vector labels written before a crash prior to docs.wal commit.
+            uncommitted_vectors = 0
+            while col._next_label in db:
+                db.remove(col._next_label)
+                col._next_label += 1
+                uncommitted_vectors += 1
+
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0)
+            wal_fd = os.open(wal_path, flags, 0o644)
+            if truncated > 0:
+                os.ftruncate(wal_fd, valid_bytes)
+                os.fsync(wal_fd)
+            os.lseek(wal_fd, valid_bytes, os.SEEK_SET)
+            col._wal_fd = wal_fd
+            col._wal_bytes = valid_bytes
+            col._recovery = {
+                "vectors": db.recovery(),
+                "docs_replayed": replayed,
+                "docs_truncated_bytes": truncated,
+                "reconciled_orphans": len(orphan_labels),
+                "reconciled_uncommitted_vectors": uncommitted_vectors,
+            }
+            return col
+        except BaseException:
+            snapshots.release_exclusive_lock(lock_stream)
+            raise
+
+    def _append_wal(self, payload: dict) -> None:
+        if self._wal_fd is None:
+            return
+        self._wal_seq += 1
+        payload["seq"] = self._wal_seq
+        framed = _frame_wal_record(payload)
+        view = memoryview(framed)
+        written = 0
+        while written < len(framed):
+            written += os.write(self._wal_fd, view[written:])
+        self._wal_bytes += len(framed)
+        if self._wal_sync == "always":
+            os.fsync(self._wal_fd)
+
+    def _maybe_checkpoint(self) -> None:
+        if self._durable_dir is not None and self._checkpoint_bytes > 0 and self._wal_bytes >= self._checkpoint_bytes:
+            self.checkpoint()
+
+    @_serialized
+    def flush(self) -> None:
+        """Flushes pending WAL writes to disk (for durable collections opened with Collection.open)."""
+        if self._durable_dir is None:
+            return
+        if self._wal_fd is not None:
+            os.fsync(self._wal_fd)
+        self.index.flush()
+
+    @_serialized
+    def checkpoint(self) -> None:
+        """Checkpoints vectors, text, metadata, and document IDs atomically, truncating both WALs."""
+        if self._durable_dir is None:
+            raise RuntimeError("checkpoint() applies only to durable collections opened with Collection.open()")
+        root = self._durable_dir
+        self.index.checkpoint()
+        if self.text is not None:
+            tmp_t = os.path.join(root, f".text.{uuid.uuid4().hex}.tmp")
+            self.text.save(tmp_t)
+            _sync_file(tmp_t)
+            os.replace(tmp_t, os.path.join(root, "text.epzero"))
+        tmp_m = os.path.join(root, f".meta.{uuid.uuid4().hex}.tmp")
+        self.metadata.save(tmp_m)
+        _sync_file(tmp_m)
+        os.replace(tmp_m, os.path.join(root, "metadata.epzero"))
+        _write_json_atomically(os.path.join(root, "docs.snapshot.json"),
+                               collection_ids.encode(self._ids, self._next_label))
+        _write_json_atomically(os.path.join(root, "durable.json"), {
+            "version": 1,
+            "dim": int(self.index.dim),
+            "metric": str(self.index.params["metric"]),
+            "text": self.text is not None,
+            "checkpoint_seq": self._wal_seq,
+        })
+        if self._wal_fd is not None:
+            os.ftruncate(self._wal_fd, 0)
+            os.lseek(self._wal_fd, 0, os.SEEK_SET)
+            os.fsync(self._wal_fd)
+        self._wal_bytes = 0
 
     @classmethod
     def build(cls, doc_ids: Sequence[str], vectors: np.ndarray, texts: Sequence[str] | None = None,
-              metric: str = "cosine", **settings) -> Collection:
-        """Indexes `vectors` with epzero.build (settings such as recall=, queries= or M= pass through), and
-        `texts` with BM25 when given."""
+              metric: str = "cosine", metadatas: Sequence[dict] | None = None, **settings) -> Collection:
+        """Indexes `vectors` with epzero.build (settings such as recall=, queries= or M= pass through),
+        `texts` with BM25 when given, and `metadatas` in epzero.Metadata when given."""
         doc_ids = [str(d) for d in doc_ids]
         if len(set(doc_ids)) != len(doc_ids):
             raise ValueError("document ids must be unique")
         vectors = np.ascontiguousarray(vectors, dtype=np.float32)
         if len(vectors) != len(doc_ids) or (texts is not None and len(texts) != len(doc_ids)):
             raise ValueError("one vector (and text) per document id")
+        if metadatas is not None and len(metadatas) != len(doc_ids):
+            raise ValueError("one metadata dict per document id")
         index = auto.build(vectors, metric=metric, **settings)
         text = None
         if texts is not None:
             text = TextIndex()
             text.add(np.arange(len(doc_ids), dtype=np.int64), list(texts))
-        return cls(index, text, list(doc_ids))
+        md = Metadata()
+        if metadatas is not None:
+            md.set_many(np.arange(len(doc_ids), dtype=np.int64), [dict(m or {}) for m in metadatas])
+        return cls(index, text, list(doc_ids), metadata=md)
 
     @_serialized
     def __len__(self) -> int:
@@ -104,7 +418,149 @@ class Collection:
         return doc_id in self._labels
 
     @_serialized
-    def add(self, doc_ids: Sequence[str], vectors: np.ndarray, texts: Sequence[str] | None = None) -> None:
+    def get_vector(self, doc_id: str) -> np.ndarray | None:
+        """Returns the stored float32 vector for `doc_id` (normalized for cosine), or None if absent."""
+        label = self._labels.get(str(doc_id))
+        if label is None:
+            return None
+        if self._durable_dir is not None:
+            return self.index.get_vector(label)
+        try:
+            return self.index.get_vector(label)
+        except KeyError:
+            return None
+
+    @_serialized
+    def get_metadata(self, doc_id: str) -> dict:
+        label = self._labels.get(str(doc_id))
+        return {} if label is None else self.metadata.get(label)
+
+    @_serialized
+    def update_metadata(self, doc_id: str, updates: dict | None = None, unset: Sequence[str] = ()) -> bool:
+        """Partially updates a document's metadata without re-embedding its vector."""
+        label = self._labels.get(str(doc_id))
+        if label is None:
+            return False
+        upd = dict(updates or {})
+        drop = [str(k) for k in unset]
+        self.metadata.patch(label, upd, drop)
+        if self._durable_dir is not None:
+            self._append_wal({"op": "patch_meta", "label": label, "updates": upd, "unset": drop})
+            self._maybe_checkpoint()
+        return True
+
+    @_serialized
+    def update_metadata_many(self, updates: dict[str, dict] | None = None,
+                             unset: dict[str, Sequence[str]] | None = None) -> int:
+        """Atomically patches metadata for many documents with a single WAL record/fsync."""
+        upd_map = {str(k): dict(v or {}) for k, v in (updates or {}).items()}
+        unset_map = {str(k): [str(f) for f in v] for k, v in (unset or {}).items()}
+        all_docs = list(dict.fromkeys([*upd_map.keys(), *unset_map.keys()]))
+        entries = []
+        for doc_id in all_docs:
+            label = self._labels.get(doc_id)
+            if label is None:
+                continue
+            u = upd_map.get(doc_id, {})
+            d = unset_map.get(doc_id, [])
+            self.metadata.patch(label, u, d)
+            entries.append({"label": label, "updates": u, "unset": d})
+        if entries and self._durable_dir is not None:
+            self._append_wal({"op": "patch_meta_many", "entries": entries})
+            self._maybe_checkpoint()
+        return len(entries)
+
+    @_serialized
+    def health(self, threads: int = 0) -> dict:
+        """Diagnostics on live/deleted counts, growth, nav variance, code error, and advice."""
+        return self.index.health(threads=threads)
+
+    @_serialized
+    def refine_links(self, threads: int = 0, ef: int = 0, first: int = 0, around: bool = False) -> int:
+        """Reconnects graph links to repair incremental arrival bias (checkpoints automatically if durable)."""
+        return self.index.refine_links(threads=threads, ef=ef, first=first, around=around)
+
+    @_serialized
+    def set_extra_backlinks(self, count: int) -> None:
+        """Links each future insertion from `count` nearby nodes it did not choose (arrival-bias mitigation)."""
+        self.index.set_extra_backlinks(count)
+
+    @_serialized
+    def to_durable(self, folder: str, *, sync: str = "always", checkpoint_mb: float = 256.0,
+                   **db_kwargs) -> Collection:
+        """Migrates this Collection losslessly into a new crash-safe WAL-backed Collection at `folder`."""
+        root = os.fspath(folder)
+        if os.path.exists(os.path.join(root, "durable.json")) or os.path.exists(os.path.join(root, "collection.json")):
+            raise FileExistsError(f"target folder already holds a collection: {root}")
+        os.makedirs(root, exist_ok=True)
+        params = self.index.params
+        dim = int(self.index.dim)
+        metric = str(params["metric"])
+        vec_dir = os.path.join(root, "vectors")
+        db_kwargs.setdefault("auto_grow", True)
+        db_kwargs.setdefault("max_elements", max(64, len(self._ids) * 2))
+        db_kwargs.setdefault("M", int(params.get("M", 16)))
+        db_kwargs.setdefault("ef_construction", int(params.get("ef_construction", 200)))
+        db = Database.open(vec_dir, dim=dim, metric=metric, sync=sync, checkpoint_mb=checkpoint_mb, **db_kwargs)
+        live_labels = sorted(self._ids.keys())
+        if live_labels:
+            vecs = np.empty((len(live_labels), dim), dtype=np.float32)
+            for i, lbl in enumerate(live_labels):
+                v = self.index.get_vector(lbl)
+                if v is None:
+                    raise RuntimeError(f"missing vector for live label {lbl}")
+                vecs[i] = v
+            if db_kwargs.get("quantization", "none") != "none":
+                db.train(vecs)
+            db.upsert(vecs, labels=np.asarray(live_labels, dtype=np.int64))
+        db.checkpoint()
+        del db
+        if self.text is not None:
+            t_path = os.path.join(root, "text.epzero")
+            self.text.save(t_path)
+            _sync_file(t_path)
+        if len(self.metadata) > 0:
+            m_path = os.path.join(root, "metadata.epzero")
+            self.metadata.save(m_path)
+            _sync_file(m_path)
+        _write_json_atomically(os.path.join(root, "docs.snapshot.json"),
+                               collection_ids.encode(self._ids, self._next_label))
+        _write_json_atomically(os.path.join(root, "durable.json"), {
+            "version": 1, "dim": dim, "metric": metric, "text": self.text is not None, "checkpoint_seq": 0,
+        })
+        return Collection.open(root, sync=sync, checkpoint_mb=checkpoint_mb)
+
+    @_serialized
+    def count(self, where: dict | None = None) -> int:
+        if not where:
+            return len(self._labels)
+        return sum(1 for lbl in self.metadata.select(where).tolist() if lbl in self._ids)
+
+    @_serialized
+    def facets(self, field: str, where: dict | None = None, limit: int = 0) -> list[tuple]:
+        return self.metadata.facets(field, where or {}, limit)
+
+    @_serialized
+    def stats(self, field: str, where: dict | None = None) -> dict:
+        return self.metadata.stats(field, where or {})
+
+    @_serialized
+    def train(self, vectors: np.ndarray, threads: int = 0) -> None:
+        """Trains quantizer ranges (for quantized collections opened with Collection.open(..., quantization='sq8'))."""
+        vectors = np.ascontiguousarray(vectors, dtype=np.float32)
+        self.index.train(vectors, threads=threads)
+
+    @_serialized
+    def retrain_nav(self, nav_dim: int | None = None, threads: int = 0) -> None:
+        """Refits SQ8 principal-direction basis and code ranges in place."""
+        if self._durable_dir is not None:
+            self.index.retrain_nav(nav_dim=nav_dim, threads=threads)
+        else:
+            self.index.retrain_nav(nav_dim=nav_dim, threads=threads)
+
+    @_serialized
+    def add(self, doc_ids: Sequence[str], vectors: np.ndarray, texts: Sequence[str] | None = None,
+            metadatas: Sequence[dict] | None = None) -> None:
         """Adds documents; an id already present is replaced. The index grows as needed.
 
         Input is validated before mutation, and old documents remain live until their replacements
@@ -128,52 +584,86 @@ class Collection:
                 if not isinstance(text, str):
                     raise TypeError("texts must contain strings")
                 text.encode("utf-8")  # pybind11's conversion must not fail after vectors are inserted
+        parsed_metas = None
+        if metadatas is not None:
+            parsed_metas = [dict(m or {}) for m in metadatas]
+            if len(parsed_metas) != len(doc_ids):
+                raise ValueError("one metadata dict per document id")
         if not doc_ids:
             return
         first = self._next_label
         if len(doc_ids) > collection_ids.LABEL_LIMIT - first:
             raise OverflowError("collection label space exhausted")
         labels = np.arange(len(doc_ids), dtype=np.int64) + first
+        replaced_docs = [d for d in doc_ids if d in self._labels]
+        replaced_labels = [self._labels[d] for d in replaced_docs]
         # Reserve labels even if native insertion fails partway through: tombstoned labels must
         # never be reused. Keeping the old labels live also protects failed replacements.
         self._next_label += len(doc_ids)
         try:
-            self.index.add(vectors, labels=labels)
+            if self._durable_dir is not None:
+                # Commit vectors first (old replaced labels stay untouched), then commit docs.wal as the
+                # atomic publication point; a crash before docs.wal leaves old labels intact and uncommitted
+                # vector slots are cleaned on reopen.
+                self.index.upsert(vectors, labels=labels)
+                self._append_wal({
+                    "op": "add",
+                    "labels": labels.tolist(),
+                    "ids": doc_ids,
+                    "replaced": replaced_labels,
+                    "texts": texts,
+                    "metadatas": parsed_metas,
+                })
+            else:
+                self.index.add(vectors, labels=labels)
             if self.text is not None:
                 self.text.add(labels, texts)
+            if parsed_metas is not None:
+                self.metadata.set_many(labels, parsed_metas)
         except Exception:
             for label in labels:
                 self.index.remove(int(label))
                 if self.text is not None:
                     self.text.remove(int(label))
+                self.metadata.remove(int(label))
             raise
-        self.remove([d for d in doc_ids if d in self._labels])
+        if replaced_labels:
+            for d, old_l in zip(replaced_docs, replaced_labels):
+                self._labels.pop(d, None)
+                self._ids.pop(old_l, None)
+                self.index.remove(old_l)
+                if self.text is not None:
+                    self.text.remove(old_l)
+                self.metadata.remove(old_l)
         self._ids.update({int(label): doc for label, doc in zip(labels, doc_ids)})
         self._labels.update({d: int(l) for d, l in zip(doc_ids, labels)})
+        self._maybe_checkpoint()
 
     @_serialized
     def remove(self, doc_ids: Iterable[str]) -> int:
         """Removes documents; returns how many were present."""
-        removed = 0
+        removed_labels = []
         for doc_id in doc_ids:
             label = self._labels.pop(str(doc_id), None)
             if label is None:
                 continue
+            removed_labels.append(label)
+            self._ids.pop(label)
+        if not removed_labels:
+            return 0
+        if self._durable_dir is not None:
+            self._append_wal({"op": "remove", "labels": removed_labels})
+        for label in removed_labels:
             self.index.remove(label)
             if self.text is not None:
                 self.text.remove(label)
-            self._ids.pop(label)
-            removed += 1
-        return removed
+            self.metadata.remove(label)
+        self._maybe_checkpoint()
+        return len(removed_labels)
 
     @_serialized
     def compact(self, *, threads: int = 1, shrink_capacity: bool = False) -> dict:
-        """Rebuild the native graph without tombstones; publish with save() when ready.
-
-        Keeps document labels and keyword scores intact, removing unused text storage.
-        Native capacity is retained unless shrink_capacity=True. Rebuilding can change approximate search results and temporarily holds
-        both graphs. A failure constructing the replacement leaves the original graph in use.
-        """
+        """Rebuild the native graph without tombstones; publish with save() (or auto-checkpointed if durable)."""
         if type(threads) is not int or threads < 1:
             raise ValueError("threads must be a positive integer")
         if type(shrink_capacity) is not bool:
@@ -181,6 +671,18 @@ class Collection:
         before_bytes = int(self.index.memory_bytes)
         before_deleted = int(self.index.deleted_count)
         before_text = None if self.text is None else self.text.storage_stats
+        if self._durable_dir is not None:
+            self.index.compact(threads=threads, shrink_capacity=shrink_capacity)
+            if self.text is not None:
+                self.text = self.text.compact()
+            self.checkpoint()
+            after_bytes = int(self.index.memory_bytes)
+            return {"removed_tombstones": before_deleted, "native_bytes_before": before_bytes,
+                    "native_bytes_after": after_bytes, "peak_native_bytes_lower_bound": before_bytes + after_bytes,
+                    "native_capacity": self.index.capacity, "historical_label_slots": self._next_label,
+                    "live_label_entries": len(self._ids), "shrink_capacity": shrink_capacity,
+                    "text_before": before_text,
+                    "text_after": None if self.text is None else self.text.storage_stats}
         replacement = self.index.compact(threads=threads, shrink_capacity=shrink_capacity)
         replacement_text = None if self.text is None else self.text.compact()
         if len(replacement) != len(self._labels) or replacement.deleted_count != 0:
@@ -203,48 +705,78 @@ class Collection:
     @_serialized
     def retrieve(self, query_ids: Sequence[str], vectors: np.ndarray | None = None, texts: Sequence[str] | None = None,
                  k: int = 100, mode: str = "dense", candidates: int | None = None, rrf_k: float = 60.0,
-                 weights: tuple[float, float] = (1.0, 1.0), ef: int | None = None, threads: int = 0) -> Run:
-        """A run: for each query, the k best documents. mode "dense" uses `vectors`, "keyword" uses `texts`
-        (BM25), and "hybrid" fuses both by reciprocal rank fusion, each contributing `candidates` results
-        (default 2k), weighted by `weights` (dense, keyword)."""
+                 weights: tuple[float, float] = (1.0, 1.0), ef: int | None = None, threads: int = 0,
+                 where: dict | None = None, offset: int = 0) -> Run:
+        """A run: for each query, the k best documents (skipping `offset` for pagination).
+        mode "dense" uses `vectors`, "keyword" uses `texts` (BM25), and "hybrid" fuses both by
+        reciprocal rank fusion. `where` applies epzero.Metadata filters natively to both retrievers."""
         query_ids = [str(q) for q in query_ids]
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
         if mode not in ("dense", "keyword", "hybrid"):
             raise ValueError("mode must be 'dense', 'keyword' or 'hybrid'")
         if mode != "keyword" and (vectors is None or len(vectors) != len(query_ids)):
             raise ValueError(f"mode '{mode}' needs one query vector per query id")
         if mode != "dense" and (texts is None or len(texts) != len(query_ids) or self.text is None):
             raise ValueError(f"mode '{mode}' needs query texts and a collection built with texts")
-        depth = k if mode == "dense" else max(k, candidates or 2 * k)
+        allowed = None
+        if where is not None:
+            allowed = self.metadata.select(where)
+            if len(allowed) == 0:
+                return {qid: [] for qid in query_ids}
+        need = k + offset
+        depth = need if mode == "dense" else max(need, candidates or 2 * need)
         dense = None
         if mode != "keyword":
-            # ef None: the calibrated beam width (at least the depth), with the profile's re-rank.
-            dense = self.index.search(np.ascontiguousarray(vectors, dtype=np.float32), k=depth, threads=threads,
-                                      ef=None if ef is None else max(ef, depth))
+            q_arr = np.ascontiguousarray(vectors, dtype=np.float32)
+            if self._durable_dir is not None:
+                dense = self.index.search(q_arr, k=depth, ef=max(64, depth) if ef is None else max(ef, depth),
+                                          threads=max(1, threads) if threads > 0 else 0, filter=allowed)
+            else:
+                flt = None if allowed is None else self.index.filter(allowed)
+                dense = self.index.search(q_arr, k=depth, threads=threads,
+                                          ef=None if ef is None else max(ef, depth), filter=flt)
         run: Run = {}
         for i, qid in enumerate(query_ids):
             if mode == "dense":
                 pairs = [(int(l), -float(d)) for l, d in zip(*[x[i] for x in dense]) if l >= 0]
             else:
-                keyword_labels, keyword_scores = self.text.search(texts[i], k=depth)
+                keyword_labels, keyword_scores = self.text.search(texts[i], k=depth, filter=allowed)
                 if mode == "keyword":
                     pairs = list(zip(keyword_labels.tolist(), keyword_scores.tolist()))
                 else:
                     dense_labels = [int(l) for l in dense[0][i] if l >= 0]
-                    fused, scores = fuse_rankings([dense_labels, keyword_labels.tolist()], k=k, rrf_k=rrf_k,
+                    fused, scores = fuse_rankings([dense_labels, keyword_labels.tolist()], k=need, rrf_k=rrf_k,
                                                   weights=list(weights))
                     pairs = list(zip(fused.tolist(), scores.tolist()))
-            run[qid] = [(self._ids[l], s) for l, s in pairs[:k] if l in self._ids]
+            run[qid] = [(self._ids[l], s) for l, s in pairs[offset:need] if l in self._ids]
         return run
 
     @_serialized
-    def save(self, folder: str) -> None:
+    def save(self, folder: str, *, if_unmodified: bool = False) -> None:
         """Publishes a complete snapshot through an atomically replaced collection.json manifest.
 
         Previous and interrupted generations are retained, so existing readers can finish loading.
-        Folder locks coordinate cooperating readers/writers. A failure before publication preserves the previous
-        snapshot; a failure after publication may leave the new, complete snapshot visible.
+        Folder locks coordinate cooperating readers/writers. With ``if_unmodified=True``, raises
+        ``RuntimeError`` if another writer published a newer generation since this object was loaded
+        or last saved to ``folder``, preventing silent concurrent overwrites.
         """
+        if self._durable_dir is not None:
+            if os.path.abspath(os.fspath(folder)) == os.path.abspath(self._durable_dir):
+                self.checkpoint()
+                return
+            raise RuntimeError("durable collections persist via WAL and checkpoint(), not save(folder)")
         with snapshots.folder_lock(folder, write=True, create=True):
+            if if_unmodified:
+                try:
+                    current = snapshots.manifest(folder)["generation"]
+                except FileNotFoundError:
+                    current = None
+                same_folder = (self._loaded_folder is not None
+                               and os.path.abspath(os.fspath(folder)) == os.path.abspath(self._loaded_folder))
+                expected = self._loaded_generation if same_folder else None
+                if current is not None and current != expected:
+                    raise RuntimeError("collection on disk was modified by another writer since it was loaded; reload and retry")
             self._save_snapshot(folder)
 
     def _save_snapshot(self, folder):
@@ -258,6 +790,9 @@ class Collection:
         if self.text is not None:
             self.text.save(os.path.join(path, "text.epzero"))
             _sync_file(os.path.join(path, "text.epzero"))
+        if len(self.metadata) > 0:
+            self.metadata.save(os.path.join(path, "metadata.epzero"))
+            _sync_file(os.path.join(path, "metadata.epzero"))
         with open(os.path.join(path, "ids.json"), "w", encoding="utf-8") as f:
             json.dump(collection_ids.encode(self._ids, self._next_label), f)
             f.flush()
@@ -272,6 +807,8 @@ class Collection:
             os.fsync(f.fileno())
         os.replace(temporary, os.path.join(folder, "collection.json"))
         _sync_directory(folder)
+        self._loaded_generation = generation
+        self._loaded_folder = folder
 
     @classmethod
     def load(cls, folder: str) -> Collection:
@@ -279,6 +816,9 @@ class Collection:
 
         An invalid manifest is an error; it never causes a fallback to an older snapshot.
         """
+        root = os.fspath(folder)
+        if os.path.exists(os.path.join(root, "durable.json")) and not os.path.exists(os.path.join(root, "collection.json")):
+            raise ValueError("folder is a durable WAL-backed collection; use Collection.open(folder)")
         with snapshots.folder_lock(folder):
             return cls._load_snapshot(folder)
 
@@ -294,7 +834,8 @@ class Collection:
 
     @classmethod
     def _load_snapshot(cls, folder):
-        folder = os.fspath(folder)
+        root = os.fspath(folder)
+        folder = root
         try:
             manifest = snapshots.manifest(folder)
         except FileNotFoundError:
@@ -307,6 +848,8 @@ class Collection:
         text_path = os.path.join(folder, "text.epzero")
         has_text = manifest["text"] if manifest is not None else os.path.exists(text_path)
         text = TextIndex.load(text_path) if has_text else None
+        meta_path = os.path.join(folder, "metadata.epzero")
+        md = Metadata.load(meta_path) if os.path.exists(meta_path) else Metadata()
         index = Index.load(os.path.join(folder, "vectors.epzero"))
         if len(index) != len(ids) or (text is not None and len(text) != len(ids)):
             raise ValueError("collection document counts do not match")
@@ -314,9 +857,11 @@ class Collection:
             raise ValueError("collection next_label is behind native insertion history")
         if any(label not in index or (text is not None and label not in text) for label in ids):
             raise ValueError("collection live labels do not match native components")
-        result = cls(index, text, [])
+        result = cls(index, text, [], metadata=md)
         result._ids, result._next_label = ids, next_label
         result._labels = {doc: label for label, doc in ids.items()}
+        result._loaded_generation = manifest["generation"] if manifest is not None else None
+        result._loaded_folder = root
         return result
 
 

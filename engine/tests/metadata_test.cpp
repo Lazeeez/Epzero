@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -128,6 +130,99 @@ TEST(Metadata, CompoundSelectiveAndBroadRangeMatchesBruteForce) {
     if (i >= 100 && (i % 50) == 7 && (i % 4) != 0) expected.push_back(i);
   }
   EXPECT_EQ(got, expected);
+}
+
+TEST(Metadata, PrefixContainsCaseInsensitiveAndMissing) {
+  MetadataIndex m;
+  m.set(1, {{"path", std::string("/Docs/API/v1")}, {"tag", std::string("Release")}});
+  m.set(2, {{"path", std::string("/docs/guide/intro")}, {"tag", std::string("draft")}});
+  m.set(3, {{"path", std::string("/blog/2026")}});
+
+  EXPECT_EQ(m.select({{.field = "path", .prefix = std::string("/docs/")}}), (L{2}));
+  EXPECT_EQ(m.select({{.field = "path", .prefix = std::string("/docs/"), .case_insensitive = true}}), (L{1, 2}));
+  EXPECT_EQ(m.select({{.field = "path", .contains = std::string("api"), .case_insensitive = true}}), (L{1}));
+  EXPECT_EQ(m.select({{.field = "tag", .any_of = {std::string("release")}, .case_insensitive = true}}), (L{1}));
+  EXPECT_EQ(m.select({{.field = "tag", .missing = true}}), (L{3}));
+  EXPECT_EQ(m.select({{.field = "tag", .negate = true, .missing = true}}), (L{1, 2}));
+}
+
+TEST(Metadata, BooleanExpressionsPatchFacetsAndStats) {
+  auto m = sample();
+  // (source == "docs") OR (source == "faq" AND year >= 2024)
+  const auto expr = MetaExpr::any({
+      MetaExpr::leaf({.field = "source", .any_of = {std::string("docs")}}),
+      MetaExpr::all({
+          MetaExpr::leaf({.field = "source", .any_of = {std::string("faq")}}),
+          MetaExpr::leaf({.field = "year", .min = 2024.0}),
+      }),
+  });
+  EXPECT_EQ(m.select_expr(expr), (L{3, 4}));
+  EXPECT_EQ(m.count_expr(expr), 2u);
+  // NOT (source == "faq") includes labels without "faq" (2, 4)
+  EXPECT_EQ(m.select_expr(MetaExpr::invert(MetaExpr::leaf({.field = "source", .any_of = {std::string("faq")}}))),
+            (L{2, 4}));
+
+  // Partial patch preserves untouched fields and drops unset fields
+  m.patch(1, {{"score", 0.8}}, {"public"});
+  EXPECT_EQ(m.select({{.field = "source", .any_of = {std::string("faq")}}, {.field = "score", .min = 0.7}}), (L{1}));
+  EXPECT_EQ(m.select({{.field = "public", .missing = true}}), (L{1, 2, 4}));
+
+  // Facets & numeric stats
+  const auto fac = m.facets("source");
+  ASSERT_EQ(fac.size(), 3u);
+  EXPECT_EQ(std::get<std::string>(fac[0].first), "faq");
+  EXPECT_EQ(fac[0].second, 2u);
+  EXPECT_EQ(m.facets("source", {}, 1).size(), 1u);
+
+  const auto st = m.stats("score");
+  EXPECT_EQ(st.count, 3u);
+  EXPECT_DOUBLE_EQ(st.min, 0.5);
+  EXPECT_DOUBLE_EQ(st.max, 0.9);
+  EXPECT_NEAR(st.avg, (0.5 + 0.8 + 0.9) / 3.0, 1e-9);
+}
+
+TEST(Metadata, IndexedPrefixIcaseCacheInvalidationAndConcurrency) {
+  MetadataIndex m;
+  for (std::uint64_t i = 0; i < 2000; ++i) {
+    const std::string bucket = (i % 10 == 0) ? "Alpha/" : ((i % 10 == 1) ? "alpha/" : "Beta/");
+    m.set(i, {{"path", bucket + "doc_" + std::to_string(i)}});
+  }
+  // Mixed-type value in the same field: numeric value must NOT match prefix, MUST match negated prefix.
+  m.set(9999, {{"path", std::int64_t{42}}});
+
+  const auto exact_alpha = m.select({{.field = "path", .prefix = std::string("Alpha/")}});
+  EXPECT_EQ(exact_alpha.size(), 200u);
+
+  // Concurrent readers trigger lazy icase index build safely without data races.
+  std::vector<std::thread> readers;
+  std::atomic<int> failures{0};
+  for (int t = 0; t < 4; ++t) {
+    readers.emplace_back([&] {
+      for (int rep = 0; rep < 20; ++rep) {
+        const auto ic = m.select({{.field = "path", .prefix = std::string("ALPHA/"), .case_insensitive = true}});
+        if (ic.size() != 400u) failures.fetch_add(1);
+        const auto eq = m.select({{.field = "path", .any_of = {std::string("ALPHA/DOC_10")}, .case_insensitive = true}});
+        if (eq.size() != 1u || eq[0] != 10u) failures.fetch_add(1);
+      }
+    });
+  }
+  for (auto& th : readers) th.join();
+  EXPECT_EQ(failures.load(), 0);
+
+  // Negated prefix includes mixed-type non-string values in the field.
+  const auto neg = m.select({{.field = "path", .negate = true, .prefix = std::string("alpha/"), .case_insensitive = true}});
+  EXPECT_EQ(neg.size(), 1601u);  // 1600 Beta/ + label 9999 (int64)
+  EXPECT_TRUE(std::binary_search(neg.begin(), neg.end(), std::uint64_t{9999}));
+
+  // Mutations invalidate the icase index cleanly.
+  m.patch(10, {{"path", std::string("Gamma/doc_10")}});
+  m.remove(1);
+  m.set(5000, {{"path", std::string("aLpHa/doc_5000")}});
+  const auto after = m.select({{.field = "path", .prefix = std::string("alpha/"), .case_insensitive = true}});
+  EXPECT_EQ(after.size(), 399u);  // 400 - 10 - 1 + 5000
+  EXPECT_FALSE(std::binary_search(after.begin(), after.end(), std::uint64_t{10}));
+  EXPECT_FALSE(std::binary_search(after.begin(), after.end(), std::uint64_t{1}));
+  EXPECT_TRUE(std::binary_search(after.begin(), after.end(), std::uint64_t{5000}));
 }
 
 }  // namespace

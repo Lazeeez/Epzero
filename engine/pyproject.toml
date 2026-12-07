@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "epzero"
-version = "1.1.0"
+version = "1.2.0"
 description = "A fast HNSW vector database in C++20 that configures itself: SIMD search, filtered search, recall monitoring, crash-safe storage"
 readme = "python/README.md"
 requires-python = ">=3.10"
@@ -27,6 +27,7 @@ dependencies = ["numpy"]
 
 [project.scripts]
 epzero-collection = "epzero.collection_cli:main"
+epzero-serve = "epzero.server:main"
 
 [project.optional-dependencies]
 embeddings = ["sentence-transformers>=3"]
@@ -65,3 +66,6 @@ manylinux-aarch64-image = "manylinux_2_28"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+filterwarnings = [
+  "ignore:Unknown config option.*asyncio_:pytest.PytestConfigWarning",
+]

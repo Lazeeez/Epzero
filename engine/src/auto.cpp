@@ -1,4 +1,5 @@
 #include "epzero/auto.h"
+#include "epzero/gpu.h"
 
 #include <algorithm>
 #include <atomic>
@@ -121,6 +122,28 @@ using Truth = std::vector<std::vector<std::uint64_t>>;
 Truth exact_truth(const HnswIndex& index, const float* queries, std::size_t count, std::size_t k, std::size_t threads) {
   const std::size_t dim = index.params().dim;
   Truth truth(count);
+  const std::size_t live = index.live_count();
+  if (count > 0 && k > 0 && k <= 256 && live * dim >= 2'000'000 && gpu_available()) {
+    const std::vector<std::uint64_t> labels = index.live_labels();
+    if (labels.size() == live) {
+      std::vector<float> base(live * dim);
+      parallel_for(0, live, threads, [&](std::size_t i) { (void)index.get_vector(labels[i], base.data() + i * dim); });
+      std::vector<std::uint32_t> idxs(count * k);
+      std::vector<float> dists(count * k);
+      if (gpu_exact_knn(base.data(), live, queries, count, dim, index.params().metric, k, idxs.data(), dists.data(),
+                        /*use_fp16=*/false)) {
+        for (std::size_t q = 0; q < count; ++q) {
+          truth[q].reserve(k);
+          for (std::size_t j = 0; j < k; ++j) {
+            const std::uint32_t slot = idxs[q * k + j];
+            if (slot < live) truth[q].push_back(labels[slot]);
+          }
+          std::sort(truth[q].begin(), truth[q].end());
+        }
+        return truth;
+      }
+    }
+  }
   parallel_for(0, count, threads, [&](std::size_t q) {
     for (const auto& r : index.exact_search(queries + q * dim, k)) truth[q].push_back(r.label);
     std::sort(truth[q].begin(), truth[q].end());
@@ -395,7 +418,13 @@ AutoPlan plan_auto(const float* data, std::size_t n, std::size_t dim, const Auto
     note(profile, "code_bits", "8: below " + std::to_string(kCodeBitsMinCodes) +
                                    " codes a node's record takes as many cache lines at 4 bits");
   } else if (!options.measure_code_bits) {
-    note(profile, "code_bits", "8: set code_bits=4 to walk on 4-bit codes, or measure_code_bits to time both");
+    if (nav == 0 && dim >= 256 && options.recall <= 0.96f && !fixed.ef) {
+      plan.code_bits = 4;
+      note(profile, "code_bits",
+           "4: flat high-dim spectrum at moderate recall (halves code traffic; set code_bits=8 for 8-bit)");
+    } else {
+      note(profile, "code_bits", "8: set code_bits=4 to walk on 4-bit codes, or measure_code_bits to time both");
+    }
   } else if (fixed.ef) {
     note(profile, "code_bits", "8: choosing 4 bits needs the beam width calibrated");
   } else {

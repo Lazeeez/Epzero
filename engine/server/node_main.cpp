@@ -42,11 +42,28 @@ struct Config {
   std::string advertise;  // address peers use to reach this node (default: listen)
   std::string name = "node";
   std::string data = "/var/lib/epzero/data";
-  std::string token;      // required by Crash
+  std::string token;       // required by Crash
+  std::string auth_token;  // optional Bearer token required on every RPC (Authorization: Bearer <token>)
+  std::string tls_cert;    // optional PEM certificate chain for gRPC TLS
+  std::string tls_key;     // optional PEM private key for gRPC TLS
   epzero::HnswParams params{.dim = 512, .metric = epzero::Metric::Cosine, .max_elements = 200'000, .M = 16,
                           .ef_construction = 128};
   epzero::SyncMode sync = epzero::SyncMode::Always;
+  bool auto_grow = true;
 };
+
+std::string read_file_all(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) throw std::runtime_error("cannot read file: " + path);
+  return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+bool constant_time_equal(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) return false;
+  unsigned char diff = 0;
+  for (std::size_t i = 0; i < a.size(); ++i) diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+  return diff == 0;
+}
 
 pb::Record to_proto(const epzero::LogRecord& r) {
   pb::Record out;
@@ -75,6 +92,7 @@ class Shard {
   Shard(std::uint32_t id, const Config& config) : id_(id), dir_(fs::path(config.data) / ("shard-" + std::to_string(id))) {
     epzero::DatabaseOptions options;
     options.sync = config.sync;
+    options.auto_grow = config.auto_grow;
     db_ = epzero::Database::open(dir_.string(), config.params, options);
     std::ifstream in(dir_ / "ASSIGNMENT");
     int role = 0;
@@ -131,7 +149,20 @@ class NodeService final : public pb::Node::Service {
     }
   }
 
-  grpc::Status Upsert(ServerContext*, const pb::UpsertRequest* req, pb::WriteReply* reply) override {
+  grpc::Status check_auth(const ServerContext* ctx) const {
+    if (config_.auth_token.empty()) return grpc::Status::OK;
+    if (ctx == nullptr) return {StatusCode::UNAUTHENTICATED, "missing auth context"};
+    const auto& md = ctx->client_metadata();
+    const auto it = md.find("authorization");
+    if (it == md.end()) return {StatusCode::UNAUTHENTICATED, "missing authorization header"};
+    const std::string expected = "Bearer " + config_.auth_token;
+    const std::string_view got(it->second.data(), it->second.size());
+    if (!constant_time_equal(got, expected)) return {StatusCode::UNAUTHENTICATED, "invalid bearer token"};
+    return grpc::Status::OK;
+  }
+
+  grpc::Status Upsert(ServerContext* ctx, const pb::UpsertRequest* req, pb::WriteReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
     Shard* s = shard(req->shard(), false);
     if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
     const std::size_t dim = config_.params.dim;
@@ -142,6 +173,9 @@ class NodeService final : public pb::Node::Service {
     std::unique_lock lock(s->mu);
     if (grpc::Status st = check_primary(*s, req->epoch()); !st.ok()) return st;
     try {
+      if (!s->db().index().trained()) {
+        s->db().train(req->vectors().data(), n);
+      }
       std::vector<epzero::LogRecord> records;
       if (n == 1) {
         records.push_back(s->db().upsert(req->labels(0), req->vectors().data()));
@@ -156,7 +190,8 @@ class NodeService final : public pb::Node::Service {
     return grpc::Status::OK;
   }
 
-  grpc::Status Remove(ServerContext*, const pb::RemoveRequest* req, pb::WriteReply* reply) override {
+  grpc::Status Remove(ServerContext* ctx, const pb::RemoveRequest* req, pb::WriteReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
     Shard* s = shard(req->shard(), false);
     if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
     std::unique_lock lock(s->mu);
@@ -167,7 +202,8 @@ class NodeService final : public pb::Node::Service {
     return grpc::Status::OK;
   }
 
-  grpc::Status Search(ServerContext*, const pb::SearchRequest* req, pb::SearchReply* reply) override {
+  grpc::Status Search(ServerContext* ctx, const pb::SearchRequest* req, pb::SearchReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
     Shard* s = shard(req->shard(), false);
     if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
     if (static_cast<std::size_t>(req->query_size()) != config_.params.dim) {
@@ -413,6 +449,31 @@ Config parse(int argc, char** argv) {
     } else if (arg == "--sync") {
       const std::string m = value();
       c.sync = m == "none" ? epzero::SyncMode::None : m == "batch" ? epzero::SyncMode::Batch : epzero::SyncMode::Always;
+    } else if (arg == "--quantization") {
+      const std::string q = value();
+      if (q == "none") c.params.quantization = epzero::Quantization::None;
+      else if (q == "sq8") c.params.quantization = epzero::Quantization::SQ8;
+      else if (q == "rabitq") c.params.quantization = epzero::Quantization::RaBitQ;
+      else throw std::invalid_argument("unknown quantization: " + q);
+    } else if (arg == "--nav-dim") {
+      c.params.nav_dim = std::stoul(value());
+    } else if (arg == "--code-bits") {
+      c.params.code_bits = std::stoul(value());
+    } else if (arg == "--half-vectors") {
+      c.params.half_vectors = true;
+    } else if (arg == "--no-keep-vectors") {
+      c.params.keep_vectors = false;
+    } else if (arg == "--auth-token") {
+      c.auth_token = value();
+    } else if (arg == "--auth-token-file") {
+      std::ifstream in(value());
+      std::getline(in, c.auth_token);
+    } else if (arg == "--tls-cert") {
+      c.tls_cert = value();
+    } else if (arg == "--tls-key") {
+      c.tls_key = value();
+    } else if (arg == "--no-auto-grow") {
+      c.auto_grow = false;
     } else {
       throw std::invalid_argument("unknown argument " + arg);
     }
@@ -432,7 +493,16 @@ int main(int argc, char** argv) try {
   fs::create_directories(config.data);
   NodeService service(config);
   grpc::ServerBuilder builder;
-  builder.AddListeningPort(config.listen, grpc::InsecureServerCredentials());
+  std::shared_ptr<grpc::ServerCredentials> creds = grpc::InsecureServerCredentials();
+  if (!config.tls_cert.empty() || !config.tls_key.empty()) {
+    if (config.tls_cert.empty() || config.tls_key.empty()) {
+      throw std::invalid_argument("--tls-cert and --tls-key must both be provided");
+    }
+    grpc::SslServerCredentialsOptions ssl_opts;
+    ssl_opts.pem_key_cert_pairs.push_back({read_file_all(config.tls_key), read_file_all(config.tls_cert)});
+    creds = grpc::SslServerCredentials(ssl_opts);
+  }
+  builder.AddListeningPort(config.listen, creds);
   builder.SetMaxReceiveMessageSize(256 << 20);  // snapshots and batch upserts
   builder.SetMaxSendMessageSize(256 << 20);
   builder.RegisterService(&service);

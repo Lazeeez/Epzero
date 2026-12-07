@@ -35,7 +35,7 @@ void half_to_float_f16c(const std::uint16_t* in, float* out, std::size_t n) noex
 }
 
 void float_to_half_f16c(const float* in, std::uint16_t* out, std::size_t n) noexcept {
-  constexpr int kRound = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+  constexpr int kRound = _MM_FROUND_TO_NEAREST_INT;
   std::size_t i = 0;
   for (; i + 8 <= n; i += 8) {
     _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm256_cvtps_ph(_mm256_loadu_ps(in + i), kRound));
@@ -103,6 +103,78 @@ float ip_half_f16c(const float* a, const std::uint16_t* b, std::size_t dim) noex
   float dot = hsum(_mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3)));
   for (; i < dim; ++i) dot += a[i] * half_to_float(b[i]);
   return 1.0f - dot;
+}
+
+namespace {
+inline void hsum4_f32(__m256 a0, __m256 a1, __m256 a2, __m256 a3, float out[4]) noexcept {
+  const __m128 s0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+  const __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps(a1, 1));
+  const __m128 s2 = _mm_add_ps(_mm256_castps256_ps128(a2), _mm256_extractf128_ps(a2, 1));
+  const __m128 s3 = _mm_add_ps(_mm256_castps256_ps128(a3), _mm256_extractf128_ps(a3, 1));
+  const __m128 h01 = _mm_hadd_ps(s0, s1);
+  const __m128 h23 = _mm_hadd_ps(s2, s3);
+  _mm_storeu_ps(out, _mm_hadd_ps(h01, h23));
+}
+}  // namespace
+
+void l2_half_x4_f16c(const float* q, const std::uint16_t* b0, const std::uint16_t* b1, const std::uint16_t* b2,
+                     const std::uint16_t* b3, std::size_t dim, float out[4]) noexcept {
+  __m256 acc0 = _mm256_setzero_ps();
+  __m256 acc1 = _mm256_setzero_ps();
+  __m256 acc2 = _mm256_setzero_ps();
+  __m256 acc3 = _mm256_setzero_ps();
+  std::size_t i = 0;
+  for (; i + 8 <= dim; i += 8) {
+    const __m256 qv = _mm256_loadu_ps(q + i);
+    const __m256 d0 = _mm256_sub_ps(qv, load_half(b0 + i));
+    const __m256 d1 = _mm256_sub_ps(qv, load_half(b1 + i));
+    const __m256 d2 = _mm256_sub_ps(qv, load_half(b2 + i));
+    const __m256 d3 = _mm256_sub_ps(qv, load_half(b3 + i));
+    acc0 = _mm256_fmadd_ps(d0, d0, acc0);
+    acc1 = _mm256_fmadd_ps(d1, d1, acc1);
+    acc2 = _mm256_fmadd_ps(d2, d2, acc2);
+    acc3 = _mm256_fmadd_ps(d3, d3, acc3);
+  }
+  hsum4_f32(acc0, acc1, acc2, acc3, out);
+  for (; i < dim; ++i) {
+    const float qi = q[i];
+    const float d0 = qi - half_to_float(b0[i]);
+    const float d1 = qi - half_to_float(b1[i]);
+    const float d2 = qi - half_to_float(b2[i]);
+    const float d3 = qi - half_to_float(b3[i]);
+    out[0] += d0 * d0;
+    out[1] += d1 * d1;
+    out[2] += d2 * d2;
+    out[3] += d3 * d3;
+  }
+}
+
+void ip_half_x4_f16c(const float* q, const std::uint16_t* b0, const std::uint16_t* b1, const std::uint16_t* b2,
+                     const std::uint16_t* b3, std::size_t dim, float out[4]) noexcept {
+  __m256 acc0 = _mm256_setzero_ps();
+  __m256 acc1 = _mm256_setzero_ps();
+  __m256 acc2 = _mm256_setzero_ps();
+  __m256 acc3 = _mm256_setzero_ps();
+  std::size_t i = 0;
+  for (; i + 8 <= dim; i += 8) {
+    const __m256 qv = _mm256_loadu_ps(q + i);
+    acc0 = _mm256_fmadd_ps(qv, load_half(b0 + i), acc0);
+    acc1 = _mm256_fmadd_ps(qv, load_half(b1 + i), acc1);
+    acc2 = _mm256_fmadd_ps(qv, load_half(b2 + i), acc2);
+    acc3 = _mm256_fmadd_ps(qv, load_half(b3 + i), acc3);
+  }
+  hsum4_f32(acc0, acc1, acc2, acc3, out);
+  for (; i < dim; ++i) {
+    const float qi = q[i];
+    out[0] += qi * half_to_float(b0[i]);
+    out[1] += qi * half_to_float(b1[i]);
+    out[2] += qi * half_to_float(b2[i]);
+    out[3] += qi * half_to_float(b3[i]);
+  }
+  out[0] = 1.0f - out[0];
+  out[1] = 1.0f - out[1];
+  out[2] = 1.0f - out[2];
+  out[3] = 1.0f - out[3];
 }
 
 }  // namespace epzero::kernels

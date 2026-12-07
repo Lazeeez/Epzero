@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.2.0 (2026-12-07)
+
+Major engineering and feature release (backward-compatible snapshot & metadata binary formats):
+
+- **4-way batched SIMD kernels & hot-path speedups:** 4-way batched SQ8/SQ4/FP32/FP16 kernels across AVX-512,
+  AVX-512 VNNI (with pre-permuted 4-bit weights), AVX-VNNI, AVX2, F16C, and NEON; runtime-dispatched ARMv8.2
+  NEON dotprod (`vdotq_s32`) SQ8/SQ4 kernels (`getauxval` / `sysctlbyname`); persistent C++20 `ParallelPool`
+  with guided chunk stealing; hybrid L1-resident hash `VisitedList` for >2M indexes; zero-allocation
+  `HnswIndex::search_into()` / `Database::search_batch_into()`; 4-way batched `fill_free_links()`.
+- **Crash-safe WAL-backed `epzero.Collection.open()`:** Pairs C++ `Database` (`auto_grow=True` by default)
+  with an exclusively locked, auto-checkpointing CRC32-framed `docs.wal`, atomic `checkpoint()`, torn-WAL
+  recovery, bidirectional crash reconciliation, `update_metadata_many()`, `get_vector()`, `health()`,
+  `refine_links()`, `set_extra_backlinks()`, and lossless `Collection.to_durable()`.
+- **Rich `Metadata` engine & snapshot safety:** Added `$and`/`$or`/`$not` boolean trees, `O(log U + K)`
+  sorted `$prefix` and lazy thread-safe `$icase` indexing, `$contains`, `$exists: False`, partial `patch()`,
+  `count()`, `facets()`, numeric `stats()`, `Collection.retrieve(where=..., offset=...)` pagination, and
+  optimistic snapshot conflict checks (`Collection.save(..., if_unmodified=True)`).
+- **Database & cluster upgrades:** Added `Database` filtered search (`search_filtered`, `search_batch_into`),
+  online compaction (`Database.compact()` off the read lock), `health()`, `refine_links()`, `set_extra_backlinks()`,
+  `get_vector()`, and default shard auto-grow in `epzero-node` (`--no-auto-grow` to opt out), plus `--quantization`,
+  `--nav-dim`, `--code-bits`, `--half-vectors`, `--no-keep-vectors`, Bearer `--auth-token`, and `--tls-cert`/`--tls-key`.
+- **Native CUDA C++ GPU backend (`EPZERO_BUILD_CUDA=AUTO|ON|OFF`):** `GpuIndex` (VRAM-resident FP32/FP16 Tensor-Core
+  cuBLAS GEMM + fused warp Top-K + optional filter mask), `GpuHnswIndex` (`Index.to_gpu()`, CAGRA-style warp-cooperative
+  GPU HNSW graph search), and automatic cuBLAS offload in `pca::covariance()` and `build_auto()` exact ground truth.
+- **Native modern vector modalities:** `SparseIndex` (Block-Max WAND for SPLADE/BGE-M3/BM42), `MultiVectorIndex`
+  (ColBERT/ColPali MaxSim in FP32 and 4x SQ8 with 2-stage centroid pre-filter & filtered rerank), `BinaryIndex`
+  (32x bit-packed Hamming HNSW with hardware POPCNT), and direct `Index.add_int8()`.
+- **Metadata v2, payload-aware graph links, 4-bit Extended RaBitQ & REST server:** Added array metadata
+  (`$contains_any`, `$contains_all`), `GeoPoint` (`$geo_radius` with latitude-band pruning + exact Haversine),
+  opt-in 3-gram inverted index (`Metadata.enable_trigram_index()`), Qdrant-style `Index.build_payload_links()`,
+  zero-rerank 4-bit Extended RaBitQ (`Quantization::RaBitQ` + `code_bits=4` + `keep_vectors=False`, ~7.5x compression),
+  smart auto-4bit on flat high-dim spaces (`dim >= 256`, `recall <= 0.96`), and zero-dependency `epzero-serve` /
+  `EpzeroServer` HTTP/REST server with OpenAPI 3.0 and Bearer auth.
+
 ## 1.1.0 (2026-12-06)
 
 Minor release: rotated principal directions for 4-bit walks. The default 8-bit walk, the file format and every

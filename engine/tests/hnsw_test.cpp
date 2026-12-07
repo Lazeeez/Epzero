@@ -16,7 +16,9 @@
 #include "epzero/brute_force.h"
 #include "epzero/dataset.h"
 #include "epzero/hnsw.h"
+#include "epzero/parallel.h"
 #include "../src/pca.h"
+#include "../src/visited_pool.h"
 
 namespace epzero {
 namespace {
@@ -726,6 +728,8 @@ TEST_F(HnswTest, RerankStopCapsAtTheBeamWidth) {
     index.search(data_.queries.row(q), kK, {.ef = 200, .rerank = 15, .stats = &fixed});
     index.search(data_.queries.row(q), kK, {.ef = 200, .rerank = 15, .rerank_z = 1e5f, .stats = &stopping});
     // The same walk in both searches; only the re-rank differs: 200 candidates against 15.
+    EXPECT_EQ(fixed.full_distance_computations, 15u);
+    EXPECT_EQ(stopping.full_distance_computations, 200u);
     EXPECT_EQ(stopping.full_distance_computations - fixed.full_distance_computations, 200u - 15u);
   }
 }
@@ -1440,6 +1444,77 @@ TEST(Hnsw, RetrainNavAdaptsToDriftedSubspaceInPlaceAndResizes) {
   const double rec_after = eval_sub_b();
   EXPECT_GT(rec_after, rec_before + 0.15);
   EXPECT_GE(rec_after, 0.95);
+}
+
+TEST_F(HnswTest, SearchIntoMatchesSearchExactly) {
+  for (bool use_sq8 : {false, true}) {
+    HnswParams p = use_sq8 ? sq8_params(Metric::L2, true) : params_for(Metric::L2);
+    p.half_vectors = use_sq8;
+    HnswIndex idx(p);
+    if (use_sq8) idx.train(data_.base.data.data(), kBase);
+    for (std::size_t i = 0; i < kBase; ++i) idx.add(i, data_.base.row(i));
+    for (std::size_t i = 0; i < 400; i += 4) idx.remove(i);  // exercise TombstoneBeam 4-way path too
+    std::vector<std::uint64_t> labels(kK);
+    std::vector<float> dists(kK);
+    for (std::size_t q = 0; q < 10; ++q) {
+      for (float z : {0.0f, 3.0f}) {
+        const auto expected = idx.search(data_.queries.row(q), kK, {.ef = 80, .rerank = 40, .rerank_z = z});
+        const std::size_t got = idx.search_into(data_.queries.row(q), kK, labels.data(), dists.data(),
+                                                {.ef = 80, .rerank = 40, .rerank_z = z});
+        ASSERT_EQ(got, expected.size());
+        for (std::size_t i = 0; i < got; ++i) {
+          EXPECT_EQ(labels[i], expected[i].label);
+          EXPECT_FLOAT_EQ(dists[i], expected[i].distance);
+        }
+      }
+    }
+  }
+}
+
+TEST(VisitedListTest, HybridHashSpillAndResetAreExact) {
+  constexpr std::size_t kCap = detail::VisitedList::kHashThreshold + 500'000;
+  detail::VisitedList visited(kCap);
+  auto id_of = [](std::uint32_t i) {
+    return static_cast<std::uint32_t>((static_cast<std::uint64_t>(i) * 499u + 13u) % kCap);
+  };
+  // 1) Pure L1 hash mode (< kHashMaxLoad)
+  for (std::uint32_t i = 0; i < 1000; ++i) {
+    const std::uint32_t id = id_of(i);
+    EXPECT_FALSE(visited.test_and_set(id));
+    EXPECT_TRUE(visited.test_and_set(id));
+  }
+  // 2) Push past kHashMaxLoad to trigger seamless spill into bitset
+  const std::uint32_t total = static_cast<std::uint32_t>(detail::VisitedList::kHashMaxLoad + 500);
+  for (std::uint32_t i = 1000; i < total; ++i) {
+    EXPECT_FALSE(visited.test_and_set(id_of(i)));
+  }
+  // Every previously inserted id (both pre-spill and post-spill) must still test true!
+  for (std::uint32_t i = 0; i < total; ++i) {
+    EXPECT_TRUE(visited.test_and_set(id_of(i)));
+  }
+  // 3) Reset must clear both bitset and hash table cleanly
+  visited.reset();
+  for (std::uint32_t i = 0; i < 500; ++i) {
+    EXPECT_FALSE(visited.test_and_set(id_of(i)));
+  }
+}
+
+TEST(ParallelPoolTest, VariableThreadsNestedCallsAndExceptions) {
+  for (std::size_t threads : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+    std::vector<int> out(1000, 0);
+    parallel_for(0, out.size(), threads, [&](std::size_t i) {
+      // Nested parallel_for inside a worker runs inline without deadlock; outer threads==1 may parallelize inner.
+      std::atomic<int> sum{0};
+      parallel_for(0, 4, 2, [&](std::size_t j) { sum.fetch_add(static_cast<int>(j + 1), std::memory_order_relaxed); });
+      out[i] = static_cast<int>(i) * 10 + sum.load(std::memory_order_relaxed);
+    });
+    for (std::size_t i = 0; i < out.size(); ++i) EXPECT_EQ(out[i], static_cast<int>(i) * 10 + 10);
+  }
+  EXPECT_THROW(
+      parallel_for(0, 200, 4, [&](std::size_t i) {
+        if (i == 77) throw std::runtime_error("boom");
+      }),
+      std::runtime_error);
 }
 
 }  // namespace

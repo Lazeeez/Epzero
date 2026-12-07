@@ -3,22 +3,54 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
 
 namespace epzero::detail {
 
-// Visited set for one search: one bit per node, so it stays small enough to live in the L2 cache
-// (1M nodes: 128 KiB). The search then pays no cache miss to ask "seen it?", where the byte-per-
-// node version (1 MiB for 1M nodes, 10 MiB for 10M) missed L2 on a large share of its checks
-// (measured: ~8% of GloVe-100 search time). Clearing touches only the words of the nodes this
-// search marked, a few thousand, unless it marked so many that clearing everything is cheaper.
+// Visited set for one search:
+// - Up to 2M nodes: one bit per node (<= 250 KiB, fits in L2 cache), clearing only marked words.
+// - Above 2M nodes (e.g. 10M-scale graphs where a bitset exceeds per-core L2): starts in a 32 KiB
+//   L1-resident open-addressed hash table (8,192 slots, 50% max load = 4,096 visited nodes),
+//   spilling seamlessly to the lazy-allocated bitset only on unusually deep queries.
 class VisitedList {
  public:
-  explicit VisitedList(std::size_t capacity) : words_((capacity + 63) / 64, 0) { marked_words_.reserve(1024); }
+  static constexpr std::size_t kHashThreshold = 2'000'000;
+  static constexpr std::size_t kHashSize = 8192;
+  static constexpr std::size_t kHashMask = kHashSize - 1;
+  static constexpr std::size_t kHashMaxLoad = kHashSize / 2;
+  static constexpr std::uint32_t kEmpty = 0xffffffffu;
+
+  explicit VisitedList(std::size_t capacity)
+      : capacity_(capacity), hash_eligible_(capacity > kHashThreshold), use_hash_(hash_eligible_) {
+    if (!hash_eligible_) {
+      words_.assign((capacity + 63) / 64, 0);
+      marked_words_.reserve(1024);
+    } else {
+      hash_table_ = std::make_unique<std::uint32_t[]>(kHashSize);
+      std::memset(hash_table_.get(), 0xFF, kHashSize * sizeof(std::uint32_t));
+    }
+  }
 
   void reset() {
+    if (hash_eligible_) {
+      if (!use_hash_) {
+        if (marked_words_.size() > words_.size() / 4) {
+          std::fill(words_.begin(), words_.end(), 0);
+        } else {
+          for (const std::uint32_t w : marked_words_) words_[w] = 0;
+        }
+        marked_words_.clear();
+        use_hash_ = true;
+      }
+      if (hash_count_ > 0) {
+        std::memset(hash_table_.get(), 0xFF, kHashSize * sizeof(std::uint32_t));
+        hash_count_ = 0;
+      }
+      return;
+    }
     if (marked_words_.size() > words_.size() / 4) {
       std::fill(words_.begin(), words_.end(), 0);
     } else {
@@ -28,8 +60,30 @@ class VisitedList {
   }
 
   // Marks `id` visited; returns true if it had already been visited in this search.
-  // Only records a word index on its first bit set, avoiding duplicate pushes and reset shifts.
   bool test_and_set(std::uint32_t id) {
+    if (use_hash_) {
+      std::size_t slot = (id * 2654435761u) & kHashMask;
+      std::uint32_t* table = hash_table_.get();
+      while (true) {
+        const std::uint32_t cur = table[slot];
+        if (cur == id) return true;
+        if (cur == kEmpty) {
+          if (hash_count_ >= kHashMaxLoad) {
+            spill_to_bitset();
+            break;
+          }
+          table[slot] = id;
+          ++hash_count_;
+          return false;
+        }
+        slot = (slot + 1) & kHashMask;
+      }
+    }
+    return bitset_test_and_set(id);
+  }
+
+ private:
+  bool bitset_test_and_set(std::uint32_t id) {
     const std::uint32_t w = id >> 6;
     std::uint64_t& word = words_[w];
     const std::uint64_t bit = std::uint64_t{1} << (id & 63);
@@ -39,7 +93,23 @@ class VisitedList {
     return false;
   }
 
- private:
+  void spill_to_bitset() {
+    if (words_.empty()) {
+      words_.assign((capacity_ + 63) / 64, 0);
+      marked_words_.reserve(4096);
+    }
+    const std::uint32_t* table = hash_table_.get();
+    for (std::size_t i = 0; i < kHashSize; ++i) {
+      if (table[i] != kEmpty) bitset_test_and_set(table[i]);
+    }
+    use_hash_ = false;
+  }
+
+  std::size_t capacity_;
+  bool hash_eligible_;
+  bool use_hash_;
+  std::size_t hash_count_ = 0;
+  std::unique_ptr<std::uint32_t[]> hash_table_;
   std::vector<std::uint64_t> words_;
   std::vector<std::uint32_t> marked_words_;  // non-zero words marked in this search
 };

@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 
 #if defined(__linux__) && !defined(__EMSCRIPTEN__)
 #include <sys/mman.h>
@@ -178,6 +179,7 @@ class Beam {
   }
 
   bool has_next() const noexcept { return cursor_ < size_; }
+  std::uint32_t peek_next() const noexcept { return data_[cursor_].id(); }
   // The closest node not yet expanded, now marked expanded.
   std::uint32_t next() noexcept {
     Item& item = data_[cursor_];
@@ -431,9 +433,17 @@ class HnswIndex::Scorer {
     std::size_t dim = index.params_.dim;
     l2_ = index.params_.metric == Metric::L2;
     if (index.rabitq()) {
-      rabitq::prepare(query, dim, index.rbq_center_.data(), index.rbq_signs_.data(), index.rbq_padded_, rbq_);
-      rbq_words_ = rabitq::words(index.rbq_padded_);
       for (const float c : index.rbq_center_) center_sq_ += c * c;
+      if (index.four_bit()) {
+        rabitq::prepare4(query, dim, index.rbq_center_.data(), index.rbq_signs_.data(), index.rbq_padded_,
+                         index.sq4_kernels_.prepack_avx512, rbq4_);
+        rbq4_mode_ = true;
+        int_kernel_ = index.sq4_kernels_.dot1;
+        int_kernel_x4_ = index.sq4_kernels_.dot4;
+      } else {
+        rabitq::prepare(query, dim, index.rbq_center_.data(), index.rbq_signs_.data(), index.rbq_padded_, rbq_);
+        rbq_words_ = rabitq::words(index.rbq_padded_);
+      }
       return;
     }
     if (index.params_.nav_dim != 0) {
@@ -518,10 +528,26 @@ class HnswIndex::Scorer {
     for (std::size_t i = 0; i < dim; ++i) iw_ptr_[i] = static_cast<std::int8_t>(std::lrint(w_ptr[i] * inv));
     for (std::size_t i = dim; i < iw_dim_; ++i) iw_ptr_[i] = 0;
     for (std::size_t j = 0; j < outliers_; ++j) iw_ptr_[top[j]] = 0;  // scored exact in float
-    int_kernel_ = four_bit_ ? index.sq4_int_dot_ : index.sq8_int_dot_;
+    if (four_bit_) {
+      if (index.sq4_kernels_.prepack_avx512) sq4_prepack_weights_avx512(iw_ptr_, iw_dim_);
+      int_kernel_ = index.sq4_kernels_.dot1;
+      int_kernel_x4_ = index.sq4_kernels_.dot4;
+    } else {
+      int_kernel_ = index.sq8_int_dot_;
+      int_kernel_x4_ = index.sq8_int_dot_x4_;
+    }
   }
 
   float operator()(id_t id) const noexcept {
+    if (rbq4_mode_) {
+      const std::byte* rec = index_.record(id);
+      const auto& f = *reinterpret_cast<const rabitq::Factors4*>(rec);
+      const auto* codes = reinterpret_cast<const std::uint8_t*>(rec + sizeof(rabitq::Factors4));
+      const std::int32_t dot = int_kernel_(rbq4_.iw.data(), codes, index_.rbq_padded_);
+      const float est = rabitq::estimate4(rbq4_, dot, f);
+      if (l2_) return f.norm * f.norm + rbq4_.norm * rbq4_.norm - 2.0f * f.norm * rbq4_.norm * est;
+      return 1.0f - (f.norm * rbq4_.norm * est + f.dot_c + rbq4_.dot_c - center_sq_);
+    }
     if (rbq_words_ != 0) {
       // RaBitQ: estimate <o, q> for the centred unit vectors, then the metric's distance.
       const std::byte* rec = index_.record(id);
@@ -549,10 +575,82 @@ class HnswIndex::Scorer {
 
   // Hot-path specialized accessors (resolved once per query outside search_layer's inner loop).
   bool is_fast_full_float() const noexcept { return !adc_ && !half_full_; }
-  bool is_fast_int() const noexcept { return adc_ && rbq_words_ == 0 && iw_ptr_ != nullptr; }
+  bool is_fast_int() const noexcept { return adc_ && rbq_words_ == 0 && !rbq4_mode_ && iw_ptr_ != nullptr; }
+  bool is_rbq4() const noexcept { return rbq4_mode_; }
   bool is_l2() const noexcept { return l2_; }
   bool has_outliers() const noexcept { return outliers_ != 0; }
   bool is_four_bit() const noexcept { return four_bit_; }
+  bool can_score4() const noexcept {
+    if (is_fast_full_float()) return index_.dist_x4_ != nullptr;
+    if (is_fast_int() || rbq4_mode_) return int_kernel_x4_ != nullptr;
+    return false;
+  }
+  void score4(id_t id0, id_t id1, id_t id2, id_t id3, float out[4]) const noexcept {
+    if (is_fast_full_float()) {
+      index_.dist_x4_(query_,
+                      reinterpret_cast<const float*>(full_base_ + static_cast<std::size_t>(id0) * full_stride_),
+                      reinterpret_cast<const float*>(full_base_ + static_cast<std::size_t>(id1) * full_stride_),
+                      reinterpret_cast<const float*>(full_base_ + static_cast<std::size_t>(id2) * full_stride_),
+                      reinterpret_cast<const float*>(full_base_ + static_cast<std::size_t>(id3) * full_stride_),
+                      dim_, out);
+      return;
+    }
+    if (rbq4_mode_) {
+      const std::byte* l0 = index_.level0_.get();
+      const std::size_t stride = index_.node_stride_;
+      const std::byte* r0 = l0 + static_cast<std::size_t>(id0) * stride;
+      const std::byte* r1 = l0 + static_cast<std::size_t>(id1) * stride;
+      const std::byte* r2 = l0 + static_cast<std::size_t>(id2) * stride;
+      const std::byte* r3 = l0 + static_cast<std::size_t>(id3) * stride;
+      const auto* c0 = reinterpret_cast<const std::uint8_t*>(r0 + sizeof(rabitq::Factors4));
+      const auto* c1 = reinterpret_cast<const std::uint8_t*>(r1 + sizeof(rabitq::Factors4));
+      const auto* c2 = reinterpret_cast<const std::uint8_t*>(r2 + sizeof(rabitq::Factors4));
+      const auto* c3 = reinterpret_cast<const std::uint8_t*>(r3 + sizeof(rabitq::Factors4));
+      std::int32_t dots[4];
+      int_kernel_x4_(rbq4_.iw.data(), c0, c1, c2, c3, index_.rbq_padded_, dots);
+      const std::byte* recs[4] = {r0, r1, r2, r3};
+      for (int t = 0; t < 4; ++t) {
+        const auto& f = *reinterpret_cast<const rabitq::Factors4*>(recs[t]);
+        const float est = rabitq::estimate4(rbq4_, dots[t], f);
+        out[t] = l2_ ? (f.norm * f.norm + rbq4_.norm * rbq4_.norm - 2.0f * f.norm * rbq4_.norm * est)
+                     : (1.0f - (f.norm * rbq4_.norm * est + f.dot_c + rbq4_.dot_c - center_sq_));
+      }
+      return;
+    }
+    const std::byte* l0 = index_.level0_.get();
+    const std::size_t stride = index_.node_stride_;
+    const std::byte* r0 = l0 + static_cast<std::size_t>(id0) * stride;
+    const std::byte* r1 = l0 + static_cast<std::size_t>(id1) * stride;
+    const std::byte* r2 = l0 + static_cast<std::size_t>(id2) * stride;
+    const std::byte* r3 = l0 + static_cast<std::size_t>(id3) * stride;
+    const auto* c0 = reinterpret_cast<const std::uint8_t*>(r0 + sizeof(float));
+    const auto* c1 = reinterpret_cast<const std::uint8_t*>(r1 + sizeof(float));
+    const auto* c2 = reinterpret_cast<const std::uint8_t*>(r2 + sizeof(float));
+    const auto* c3 = reinterpret_cast<const std::uint8_t*>(r3 + sizeof(float));
+    std::int32_t dots[4];
+    int_kernel_x4_(iw_ptr_, c0, c1, c2, c3, iw_dim_, dots);
+    float d0 = w_scale_ * static_cast<float>(dots[0]);
+    float d1 = w_scale_ * static_cast<float>(dots[1]);
+    float d2 = w_scale_ * static_cast<float>(dots[2]);
+    float d3 = w_scale_ * static_cast<float>(dots[3]);
+    if (outliers_ != 0) {
+      d0 += outlier_dot(c0);
+      d1 += outlier_dot(c1);
+      d2 += outlier_dot(c2);
+      d3 += outlier_dot(c3);
+    }
+    if (l2_) {
+      out[0] = base_ + *reinterpret_cast<const float*>(r0) - 2.0f * d0;
+      out[1] = base_ + *reinterpret_cast<const float*>(r1) - 2.0f * d1;
+      out[2] = base_ + *reinterpret_cast<const float*>(r2) - 2.0f * d2;
+      out[3] = base_ + *reinterpret_cast<const float*>(r3) - 2.0f * d3;
+    } else {
+      out[0] = base_ - d0;
+      out[1] = base_ - d1;
+      out[2] = base_ - d2;
+      out[3] = base_ - d3;
+    }
+  }
   const float* query_ptr() const noexcept { return query_; }
   const std::byte* full_base() const noexcept { return full_base_; }
   std::size_t full_stride() const noexcept { return full_stride_; }
@@ -560,6 +658,7 @@ class HnswIndex::Scorer {
   const std::int8_t* iw_ptr() const noexcept { return iw_ptr_; }
   std::size_t iw_dim() const noexcept { return iw_dim_; }
   Sq8IntDotFn int_kernel() const noexcept { return int_kernel_; }
+  Sq8IntDotX4Fn int_kernel_x4() const noexcept { return int_kernel_x4_; }
   float w_scale() const noexcept { return w_scale_; }
   float base() const noexcept { return base_; }
 
@@ -581,7 +680,7 @@ class HnswIndex::Scorer {
   // estimate and costs no full-vector read, any other is scored exactly, so the beam holds exact
   // distances only. Other modes score as usual. `exact` reports which happened.
   float bounded(id_t id, float bound, bool& exact) const noexcept {
-    exact = rbq_words_ == 0;
+    exact = rbq_words_ == 0 && !adc_;
     if (rbq_words_ == 0) return (*this)(id);
     const std::byte* rec = index_.record(id);
     const auto& f = *reinterpret_cast<const rabitq::Factors*>(rec);
@@ -631,6 +730,7 @@ class HnswIndex::Scorer {
   std::size_t w_dim_ = 0;
   std::size_t iw_dim_ = 0;
   Sq8IntDotFn int_kernel_ = nullptr;
+  Sq8IntDotX4Fn int_kernel_x4_ = nullptr;
   float w_scale_ = 1.0f;
   // Integer SQ8: the largest weights, kept exact (their int8 slots are 0).
   static constexpr std::size_t kMaxOutliers = 8;
@@ -639,7 +739,9 @@ class HnswIndex::Scorer {
   std::array<std::uint32_t, kMaxOutliers> outlier_dims_{};
   std::array<float, kMaxOutliers> outlier_weights_{};
   rabitq::Query rbq_;
-  std::size_t rbq_words_ = 0;  // nonzero in RaBitQ mode
+  rabitq::Query4 rbq4_;
+  std::size_t rbq_words_ = 0;  // nonzero in 1-bit RaBitQ mode
+  bool rbq4_mode_ = false;     // true in 4-bit Extended RaBitQ mode
   float center_sq_ = 0.0f;
 };
 
@@ -648,13 +750,50 @@ void HnswIndex::AlignedFree::operator()(void* p) const noexcept { platform::alig
 namespace {
 
 // Integer SQ8 where a SIMD integer kernel exists. EPZERO_SQ8_KERNEL=float keeps the float kernel
-// (to compare the two on the same build).
+// (to compare the two on the same build). EPZERO_NO_BATCH4=1 disables 4-way batching (for A/B runs).
+bool batch4_enabled() noexcept {
+  const char* off = std::getenv("EPZERO_NO_BATCH4");
+  return off == nullptr || off[0] == '\0' || std::string_view(off) == "0";
+}
+
+bool simd_has_sq8_int(SimdLevel level) noexcept {
+  if (level == SimdLevel::AVX2 || level == SimdLevel::AVX512) return true;
+#if defined(__aarch64__) && defined(EPZERO_HAVE_NEON_DOTPROD)
+  if (level == SimdLevel::NEON && platform::arm_cpu().dotprod) return true;
+#endif
+  return false;
+}
+
 Sq8IntDotFn choose_sq8_int_dot(SimdLevel level, std::size_t dim) noexcept {
-  if (level != SimdLevel::AVX2 && level != SimdLevel::AVX512) return nullptr;
+  if (!simd_has_sq8_int(level)) return nullptr;
   if (const char* forced = std::getenv("EPZERO_SQ8_KERNEL"); forced != nullptr && std::string_view(forced) == "float") {
     return nullptr;
   }
   return get_sq8_int_dot_fn(level, dim);
+}
+
+Sq8IntDotX4Fn choose_sq8_int_dot_x4(SimdLevel level, std::size_t dim) noexcept {
+  if (!batch4_enabled()) return nullptr;
+  if (!simd_has_sq8_int(level)) return nullptr;
+  if (const char* forced = std::getenv("EPZERO_SQ8_KERNEL"); forced != nullptr && std::string_view(forced) == "float") {
+    return nullptr;
+  }
+  return get_sq8_int_dot_x4_fn(level, dim);
+}
+
+Sq8IntMatvec4Fn choose_sq8_int_matvec4(SimdLevel level, std::size_t dim) noexcept {
+  if (!batch4_enabled()) return nullptr;
+  if (!simd_has_sq8_int(level)) return nullptr;
+  if (const char* forced = std::getenv("EPZERO_SQ8_KERNEL"); forced != nullptr && std::string_view(forced) == "float") {
+    return nullptr;
+  }
+  return get_sq8_int_matvec4_fn(level, dim);
+}
+
+Sq4Kernels choose_sq4_kernels(SimdLevel level, std::size_t dim) noexcept {
+  Sq4Kernels k = get_sq4_kernels(level, dim);
+  if (!batch4_enabled()) k.dot4 = nullptr;
+  return k;
 }
 
 }  // namespace
@@ -663,9 +802,12 @@ HnswIndex::HnswIndex(const HnswParams& params)
     : params_(params),
       simd_level_(active_simd_level()),
       dist_(get_distance_fn(params.metric, simd_level_)),
+      dist_x4_(batch4_enabled() ? get_distance_x4_fn(params.metric, simd_level_) : nullptr),
       sq8_dot_(get_sq8_dot_fn(simd_level_)),
       sq8_int_dot_(choose_sq8_int_dot(simd_level_, params.nav_dim != 0 ? params.nav_dim : params.dim)),
-      sq4_int_dot_(get_sq4_int_dot_fn(simd_level_, sq4::padded(params.nav_dim != 0 ? params.nav_dim : params.dim))),
+      sq8_int_dot_x4_(choose_sq8_int_dot_x4(simd_level_, params.nav_dim != 0 ? params.nav_dim : params.dim)),
+      sq8_int_matvec4_(choose_sq8_int_matvec4(simd_level_, params.dim)),
+      sq4_kernels_(choose_sq4_kernels(simd_level_, sq4::padded(params.nav_dim != 0 ? params.nav_dim : params.dim))),
       rabitq_ip_(get_rabitq_ip_fn(simd_level_)),
       max_links0_(2 * params.M),
       level_mult_(params.M > 1 ? 1.0 / std::log(static_cast<double>(params.M)) : 1.0),
@@ -676,16 +818,21 @@ HnswIndex::HnswIndex(const HnswParams& params)
     throw std::invalid_argument("max_elements must fit in 31-bit node ids");
   }
   if (params_.M < 2) throw std::invalid_argument("M must be >= 2");
-  if (rabitq() && !params_.keep_vectors) throw std::invalid_argument("RaBitQ keeps the full vectors to re-rank");
+  if (params_.code_bits != 8 && params_.code_bits != 4) throw std::invalid_argument("code_bits must be 8 or 4");
+  if (rabitq() && !four_bit() && !params_.keep_vectors) {
+    throw std::invalid_argument("1-bit RaBitQ keeps the full vectors to re-rank (use code_bits=4 for compressed-only RaBitQ)");
+  }
   rbq_padded_ = rabitq::padded_dim(params_.dim);
+  if (rabitq() && four_bit()) {
+    sq4_kernels_ = choose_sq4_kernels(simd_level_, rbq_padded_);
+  }
   walk_full_ = std::getenv("EPZERO_WALK_FULL") != nullptr;  // research: walk at full precision
   if (params_.fast_build && !sq8()) throw std::invalid_argument("fast_build needs SQ8");
   if (params_.half_vectors && !(sq8() && params_.keep_vectors)) {
     throw std::invalid_argument("half_vectors needs SQ8 with keep_vectors");
   }
-  if (params_.code_bits != 8 && params_.code_bits != 4) throw std::invalid_argument("code_bits must be 8 or 4");
-  if (four_bit() && !(sq8() && params_.keep_vectors)) {
-    throw std::invalid_argument("4-bit codes need SQ8 with keep_vectors (the re-rank needs the full vectors)");
+  if (four_bit() && !rabitq() && !(sq8() && params_.keep_vectors)) {
+    throw std::invalid_argument("4-bit codes need SQ8 with keep_vectors or RaBitQ");
   }
   if (params_.nav_dim != 0) {
     if (!sq8() || !params_.keep_vectors) throw std::invalid_argument("nav_dim needs SQ8 with keep_vectors");
@@ -703,6 +850,7 @@ HnswIndex::HnswIndex(const HnswParams& params)
   if (params_.half_vectors) {
     half_.reset(static_cast<std::uint16_t*>(allocate_block(params_.max_elements * params_.dim * sizeof(std::uint16_t))));
     dist_half_ = get_half_distance_fn(params_.metric, simd_level_);
+    dist_half_x4_ = batch4_enabled() ? get_half_distance_x4_fn(params_.metric, simd_level_) : nullptr;
     half_to_float_ = get_half_to_float_fn(simd_level_);
     float_to_half_ = get_float_to_half_fn(simd_level_);
   } else if (quantized() && params_.keep_vectors) {
@@ -727,7 +875,8 @@ std::unique_ptr<std::byte[], HnswIndex::AlignedFree> HnswIndex::allocate_level0(
 }
 
 std::size_t HnswIndex::rabitq_record_bytes() const noexcept {
-  return sizeof(rabitq::Factors) + rabitq::words(rbq_padded_) * sizeof(std::uint64_t);
+  return sizeof(rabitq::Factors) +
+         (four_bit() ? sq4::bytes(rbq_padded_) : rabitq::words(rbq_padded_) * sizeof(std::uint64_t));
 }
 
 const float* HnswIndex::full_floats(id_t id, std::vector<float>& scratch) const {
@@ -1021,7 +1170,8 @@ void HnswIndex::retrain_nav(std::size_t new_nav_dim, std::size_t threads) {
     node_stride_ = new_stride;
     dot_ = ip_dot;
     sq8_int_dot_ = choose_sq8_int_dot(simd_level_, target_nav);
-    sq4_int_dot_ = get_sq4_int_dot_fn(simd_level_, sq4::padded(target_nav));
+    sq8_int_dot_x4_ = choose_sq8_int_dot_x4(simd_level_, target_nav);
+    sq4_kernels_ = choose_sq4_kernels(simd_level_, sq4::padded(target_nav));
     nav_basis_ = std::move(new_basis);
     sq8_min_ = std::move(lo);
     sq8_scale_ = std::move(new_scale);
@@ -1195,7 +1345,19 @@ void HnswIndex::project_query(const float* query, float* out) const {
   for (std::size_t d = 0; d < dim; ++d) codes[d] = static_cast<std::uint8_t>(std::lrint(query[d] * to_code) + 128);
   for (std::size_t j = 0; j < outliers; ++j) codes[top[j]] = 128;  // zeroed in the integer dot; added exact below
   const float from_code = 1.0f / to_code;
-  for (std::size_t r = 0; r < nav; ++r) {
+  std::size_t r = 0;
+  if (sq8_int_matvec4_ != nullptr) {
+    for (; r + 4 <= nav; r += 4) {
+      std::int32_t dots[4];
+      sq8_int_matvec4_(nav_ibasis_.data() + (r + 0) * dim, nav_ibasis_.data() + (r + 1) * dim,
+                       nav_ibasis_.data() + (r + 2) * dim, nav_ibasis_.data() + (r + 3) * dim, codes, dim, dots);
+      for (std::size_t t = 0; t < 4; ++t) {
+        const std::int64_t dot = static_cast<std::int64_t>(dots[t]) - 128 * nav_isum_[r + t];
+        out[r + t] = static_cast<float>(dot) * nav_iscale_[r + t] * from_code;
+      }
+    }
+  }
+  for (; r < nav; ++r) {
     const std::int64_t dot = sq8_int_dot_(nav_ibasis_.data() + r * dim, codes, dim) - 128 * nav_isum_[r];
     out[r] = static_cast<float>(dot) * nav_iscale_[r] * from_code;
   }
@@ -1234,6 +1396,21 @@ void HnswIndex::encode(const float* v, std::uint8_t* codes, float* norm) const n
 }
 
 void HnswIndex::decode(id_t id, float* out) const noexcept {
+  if (rabitq()) {
+    thread_local std::vector<float> scratch;
+    scratch.resize(rbq_padded_);
+    const std::byte* rec = record(id);
+    if (four_bit()) {
+      const auto& f = *reinterpret_cast<const rabitq::Factors4*>(rec);
+      const auto* codes = reinterpret_cast<const std::uint8_t*>(rec + sizeof(rabitq::Factors4));
+      rabitq::decode4(codes, f, rbq_center_.data(), rbq_signs_.data(), params_.dim, rbq_padded_, out, scratch.data());
+    } else {
+      const auto& f = *reinterpret_cast<const rabitq::Factors*>(rec);
+      const auto* bits = reinterpret_cast<const std::uint64_t*>(rec + sizeof(rabitq::Factors));
+      rabitq::decode1(bits, f, rbq_center_.data(), rbq_signs_.data(), params_.dim, rbq_padded_, out, scratch.data());
+    }
+    return;
+  }
   const std::uint8_t* codes = codes_of(id);
   // One loop per width, so the 8-bit one stays vectorized: building on codes decodes two nodes for every
   // candidate pair it prunes.
@@ -1437,18 +1614,23 @@ std::vector<HnswIndex::Candidate> HnswIndex::search_layer(const Scorer& scorer, 
   const std::size_t pref_lines = prefetch_lines_;
   const bool use_patience = patience > 0;
 
-  // Specialized zero-branch inner loop (dispatched once per query when not tracing and not RaBitQ).
-  const auto run_fast = [&](auto&& score_fn, auto&& addr_fn) {
+  // Specialized zero-branch inner loops (dispatched once per query when not tracing and not RaBitQ).
+  const auto run_fast_impl = [&](auto count_full_tag, auto patience_tag, auto&& score_fn, auto&& addr_fn) {
+    constexpr bool kCountFull = decltype(count_full_tag)::value;
+    constexpr bool kUsePatience = decltype(patience_tag)::value;
     const float entry_dist = score_fn(entry);
     ++stats.distance_computations;
-    ++stats.full_distance_computations;
+    if constexpr (kCountFull) ++stats.full_distance_computations;
     visited->test_and_set(entry);
     beam.insert(entry_dist, entry);
 
     std::size_t unchanged = 0;
     while (beam.has_next()) {
-      if (use_patience && unchanged >= patience) break;
+      if constexpr (kUsePatience) {
+        if (unchanged >= patience) break;
+      }
       const id_t current = beam.next();
+      if (layer == 0 && beam.has_next()) prefetch(links_of(beam.peek_next(), 0));
       bool improved = false;
 
       const id_t* links = links_of(current, layer);
@@ -1464,72 +1646,263 @@ std::vector<HnswIndex::Candidate> HnswIndex::search_layer(const Scorer& scorer, 
       }
 
       stats.distance_computations += pending;
-      stats.full_distance_computations += pending;
+      if constexpr (kCountFull) stats.full_distance_computations += pending;
       for (std::size_t j = 0; j < pending; ++j) {
         if (pending - j > pref_depth) prefetch_lines(addr_fn(batch[j + pref_depth]), pref_lines);
         const id_t neighbor = batch[j];
         const float d = score_fn(neighbor);
         const std::size_t at = beam.insert(d, neighbor);
-        if (use_patience) improved |= at < k;
+        if constexpr (kUsePatience) improved |= at < k;
       }
-      if (use_patience) unchanged = improved ? 0 : unchanged + 1;
+      if constexpr (kUsePatience) unchanged = improved ? 0 : unchanged + 1;
+    }
+  };
+
+  const auto run_fast = [&](auto count_full_tag, auto&& score_fn, auto&& addr_fn) {
+    if (use_patience) {
+      run_fast_impl(count_full_tag, std::true_type{}, score_fn, addr_fn);
+    } else {
+      run_fast_impl(count_full_tag, std::false_type{}, score_fn, addr_fn);
+    }
+  };
+
+  const auto run_fast_x4_impl = [&](auto count_full_tag, auto patience_tag, auto&& score1_fn, auto&& score4_fn,
+                                    auto&& addr_fn) {
+    constexpr bool kCountFull = decltype(count_full_tag)::value;
+    constexpr bool kUsePatience = decltype(patience_tag)::value;
+    const float entry_dist = score1_fn(entry);
+    ++stats.distance_computations;
+    if constexpr (kCountFull) ++stats.full_distance_computations;
+    visited->test_and_set(entry);
+    beam.insert(entry_dist, entry);
+
+    std::size_t unchanged = 0;
+    while (beam.has_next()) {
+      if constexpr (kUsePatience) {
+        if (unchanged >= patience) break;
+      }
+      const id_t current = beam.next();
+      if (layer == 0 && beam.has_next()) prefetch(links_of(beam.peek_next(), 0));
+      bool improved = false;
+
+      const id_t* links = links_of(current, layer);
+      const id_t count = load_link(links[0]);
+      ++stats.nodes_expanded;
+
+      std::size_t pending = 0;
+      for (id_t i = 0; i < count; ++i) {
+        const id_t neighbor = load_link(links[1 + i]);
+        if (visited->test_and_set(neighbor)) continue;
+        batch[pending++] = neighbor;
+        if (pending <= pref_depth) prefetch_lines(addr_fn(neighbor), pref_lines);
+      }
+
+      stats.distance_computations += pending;
+      if constexpr (kCountFull) stats.full_distance_computations += pending;
+      std::size_t j = 0;
+      for (; j + 4 <= pending; j += 4) {
+        if (pending - j > pref_depth) {
+          const std::size_t n_pref = std::min<std::size_t>(4, pending - j - pref_depth);
+          for (std::size_t p = 0; p < n_pref; ++p) prefetch_lines(addr_fn(batch[j + pref_depth + p]), pref_lines);
+        }
+        float dists[4];
+        score4_fn(batch[j], batch[j + 1], batch[j + 2], batch[j + 3], dists);
+        for (std::size_t t = 0; t < 4; ++t) {
+          const std::size_t at = beam.insert(dists[t], batch[j + t]);
+          if constexpr (kUsePatience) improved |= at < k;
+        }
+      }
+      for (; j < pending; ++j) {
+        if (pending - j > pref_depth) prefetch_lines(addr_fn(batch[j + pref_depth]), pref_lines);
+        const id_t neighbor = batch[j];
+        const float d = score1_fn(neighbor);
+        const std::size_t at = beam.insert(d, neighbor);
+        if constexpr (kUsePatience) improved |= at < k;
+      }
+      if constexpr (kUsePatience) unchanged = improved ? 0 : unchanged + 1;
+    }
+  };
+
+  const auto run_fast_x4 = [&](auto&& score1_fn, auto&& score4_fn, auto&& addr_fn) {
+    if (use_patience) {
+      run_fast_x4_impl(std::false_type{}, std::true_type{}, score1_fn, score4_fn, addr_fn);
+    } else {
+      run_fast_x4_impl(std::false_type{}, std::false_type{}, score1_fn, score4_fn, addr_fn);
     }
   };
 
   if (trace == nullptr && scorer.is_fast_full_float()) {
     const DistanceFn dist = dist_;
+    const DistanceX4Fn dist4 = dist_x4_;
     const float* q = scorer.query_ptr();
     const std::byte* base = scorer.full_base();
     const std::size_t stride = scorer.full_stride();
     const std::size_t dim = scorer.full_dim();
-    run_fast(
-        [=](id_t id) noexcept { return dist(q, reinterpret_cast<const float*>(base + static_cast<std::size_t>(id) * stride), dim); },
-        [=](id_t id) noexcept -> const void* { return base + static_cast<std::size_t>(id) * stride; });
+    const auto s1 = [=](id_t id) noexcept {
+      return dist(q, reinterpret_cast<const float*>(base + static_cast<std::size_t>(id) * stride), dim);
+    };
+    const auto addr = [=](id_t id) noexcept -> const void* { return base + static_cast<std::size_t>(id) * stride; };
+    if (dist4 != nullptr) {
+      const auto s4 = [=](id_t id0, id_t id1, id_t id2, id_t id3, float out[4]) noexcept {
+        dist4(q, reinterpret_cast<const float*>(base + static_cast<std::size_t>(id0) * stride),
+              reinterpret_cast<const float*>(base + static_cast<std::size_t>(id1) * stride),
+              reinterpret_cast<const float*>(base + static_cast<std::size_t>(id2) * stride),
+              reinterpret_cast<const float*>(base + static_cast<std::size_t>(id3) * stride), dim, out);
+      };
+      if (use_patience) {
+        run_fast_x4_impl(std::true_type{}, std::true_type{}, s1, s4, addr);
+      } else {
+        run_fast_x4_impl(std::true_type{}, std::false_type{}, s1, s4, addr);
+      }
+    } else {
+      run_fast(std::true_type{}, s1, addr);
+    }
   } else if (trace == nullptr && scorer.is_fast_int()) {
     const std::byte* l0 = level0_.get();
     const std::size_t stride = node_stride_;
     const std::int8_t* iw = scorer.iw_ptr();
     const std::size_t iw_dim = scorer.iw_dim();
     const Sq8IntDotFn kernel = scorer.int_kernel();
+    const Sq8IntDotX4Fn kernel4 = scorer.int_kernel_x4();
     const float w_scale = scorer.w_scale();
     const float base_val = scorer.base();
     const auto addr = [=](id_t id) noexcept -> const void* { return l0 + static_cast<std::size_t>(id) * stride; };
     if (!scorer.has_outliers()) {
       if (scorer.is_l2()) {
-        run_fast(
-            [=](id_t id) noexcept {
-              const std::byte* rec = l0 + static_cast<std::size_t>(id) * stride;
-              const float dot = w_scale * static_cast<float>(kernel(iw, reinterpret_cast<const std::uint8_t*>(rec + sizeof(float)), iw_dim));
-              return base_val + *reinterpret_cast<const float*>(rec) - 2.0f * dot;
+        const auto s1 = [=](id_t id) noexcept {
+          const std::byte* rec = l0 + static_cast<std::size_t>(id) * stride;
+          const float dot = w_scale * static_cast<float>(kernel(iw, reinterpret_cast<const std::uint8_t*>(rec + sizeof(float)), iw_dim));
+          return base_val + *reinterpret_cast<const float*>(rec) - 2.0f * dot;
+        };
+        if (kernel4 != nullptr) {
+          const float neg2_scale = -2.0f * w_scale;
+          run_fast_x4(
+              s1,
+              [=](id_t id0, id_t id1, id_t id2, id_t id3, float out[4]) noexcept {
+                const std::byte* r0 = l0 + static_cast<std::size_t>(id0) * stride;
+                const std::byte* r1 = l0 + static_cast<std::size_t>(id1) * stride;
+                const std::byte* r2 = l0 + static_cast<std::size_t>(id2) * stride;
+                const std::byte* r3 = l0 + static_cast<std::size_t>(id3) * stride;
+                std::int32_t dots[4];
+                kernel4(iw, reinterpret_cast<const std::uint8_t*>(r0 + sizeof(float)),
+                        reinterpret_cast<const std::uint8_t*>(r1 + sizeof(float)),
+                        reinterpret_cast<const std::uint8_t*>(r2 + sizeof(float)),
+                        reinterpret_cast<const std::uint8_t*>(r3 + sizeof(float)), iw_dim, dots);
+                out[0] = base_val + *reinterpret_cast<const float*>(r0) + neg2_scale * static_cast<float>(dots[0]);
+                out[1] = base_val + *reinterpret_cast<const float*>(r1) + neg2_scale * static_cast<float>(dots[1]);
+                out[2] = base_val + *reinterpret_cast<const float*>(r2) + neg2_scale * static_cast<float>(dots[2]);
+                out[3] = base_val + *reinterpret_cast<const float*>(r3) + neg2_scale * static_cast<float>(dots[3]);
+              },
+              addr);
+        } else {
+          run_fast(std::false_type{}, s1, addr);
+        }
+      } else {
+        const auto s1 = [=](id_t id) noexcept {
+          const std::byte* rec = l0 + static_cast<std::size_t>(id) * stride;
+          const float dot = w_scale * static_cast<float>(kernel(iw, reinterpret_cast<const std::uint8_t*>(rec + sizeof(float)), iw_dim));
+          return base_val - dot;
+        };
+        if (kernel4 != nullptr) {
+          run_fast_x4(
+              s1,
+              [=](id_t id0, id_t id1, id_t id2, id_t id3, float out[4]) noexcept {
+                const std::byte* r0 = l0 + static_cast<std::size_t>(id0) * stride;
+                const std::byte* r1 = l0 + static_cast<std::size_t>(id1) * stride;
+                const std::byte* r2 = l0 + static_cast<std::size_t>(id2) * stride;
+                const std::byte* r3 = l0 + static_cast<std::size_t>(id3) * stride;
+                std::int32_t dots[4];
+                kernel4(iw, reinterpret_cast<const std::uint8_t*>(r0 + sizeof(float)),
+                        reinterpret_cast<const std::uint8_t*>(r1 + sizeof(float)),
+                        reinterpret_cast<const std::uint8_t*>(r2 + sizeof(float)),
+                        reinterpret_cast<const std::uint8_t*>(r3 + sizeof(float)), iw_dim, dots);
+                out[0] = base_val - w_scale * static_cast<float>(dots[0]);
+                out[1] = base_val - w_scale * static_cast<float>(dots[1]);
+                out[2] = base_val - w_scale * static_cast<float>(dots[2]);
+                out[3] = base_val - w_scale * static_cast<float>(dots[3]);
+              },
+              addr);
+        } else {
+          run_fast(std::false_type{}, s1, addr);
+        }
+      }
+    } else if (scorer.is_l2()) {
+      const auto s1 = [&, l0, stride, iw, iw_dim, kernel, w_scale, base_val](id_t id) noexcept {
+        const std::byte* rec = l0 + static_cast<std::size_t>(id) * stride;
+        const auto* codes = reinterpret_cast<const std::uint8_t*>(rec + sizeof(float));
+        const float dot = w_scale * static_cast<float>(kernel(iw, codes, iw_dim)) + scorer.outlier_dot(codes);
+        return base_val + *reinterpret_cast<const float*>(rec) - 2.0f * dot;
+      };
+      if (kernel4 != nullptr) {
+        run_fast_x4(
+            s1,
+            [&, l0, stride, iw, iw_dim, kernel4, w_scale, base_val](id_t id0, id_t id1, id_t id2, id_t id3,
+                                                                    float out[4]) noexcept {
+              const std::byte* r0 = l0 + static_cast<std::size_t>(id0) * stride;
+              const std::byte* r1 = l0 + static_cast<std::size_t>(id1) * stride;
+              const std::byte* r2 = l0 + static_cast<std::size_t>(id2) * stride;
+              const std::byte* r3 = l0 + static_cast<std::size_t>(id3) * stride;
+              const auto* c0 = reinterpret_cast<const std::uint8_t*>(r0 + sizeof(float));
+              const auto* c1 = reinterpret_cast<const std::uint8_t*>(r1 + sizeof(float));
+              const auto* c2 = reinterpret_cast<const std::uint8_t*>(r2 + sizeof(float));
+              const auto* c3 = reinterpret_cast<const std::uint8_t*>(r3 + sizeof(float));
+              std::int32_t dots[4];
+              kernel4(iw, c0, c1, c2, c3, iw_dim, dots);
+              out[0] = base_val + *reinterpret_cast<const float*>(r0) - 2.0f * (w_scale * static_cast<float>(dots[0]) + scorer.outlier_dot(c0));
+              out[1] = base_val + *reinterpret_cast<const float*>(r1) - 2.0f * (w_scale * static_cast<float>(dots[1]) + scorer.outlier_dot(c1));
+              out[2] = base_val + *reinterpret_cast<const float*>(r2) - 2.0f * (w_scale * static_cast<float>(dots[2]) + scorer.outlier_dot(c2));
+              out[3] = base_val + *reinterpret_cast<const float*>(r3) - 2.0f * (w_scale * static_cast<float>(dots[3]) + scorer.outlier_dot(c3));
             },
             addr);
       } else {
-        run_fast(
-            [=](id_t id) noexcept {
-              const std::byte* rec = l0 + static_cast<std::size_t>(id) * stride;
-              const float dot = w_scale * static_cast<float>(kernel(iw, reinterpret_cast<const std::uint8_t*>(rec + sizeof(float)), iw_dim));
-              return base_val - dot;
+        run_fast(std::false_type{}, s1, addr);
+      }
+    } else {
+      const auto s1 = [&, l0, stride, iw, iw_dim, kernel, w_scale, base_val](id_t id) noexcept {
+        const std::byte* rec = l0 + static_cast<std::size_t>(id) * stride;
+        const auto* codes = reinterpret_cast<const std::uint8_t*>(rec + sizeof(float));
+        const float dot = w_scale * static_cast<float>(kernel(iw, codes, iw_dim)) + scorer.outlier_dot(codes);
+        return base_val - dot;
+      };
+      if (kernel4 != nullptr) {
+        run_fast_x4(
+            s1,
+            [&, l0, stride, iw, iw_dim, kernel4, w_scale, base_val](id_t id0, id_t id1, id_t id2, id_t id3,
+                                                                    float out[4]) noexcept {
+              const std::byte* r0 = l0 + static_cast<std::size_t>(id0) * stride;
+              const std::byte* r1 = l0 + static_cast<std::size_t>(id1) * stride;
+              const std::byte* r2 = l0 + static_cast<std::size_t>(id2) * stride;
+              const std::byte* r3 = l0 + static_cast<std::size_t>(id3) * stride;
+              const auto* c0 = reinterpret_cast<const std::uint8_t*>(r0 + sizeof(float));
+              const auto* c1 = reinterpret_cast<const std::uint8_t*>(r1 + sizeof(float));
+              const auto* c2 = reinterpret_cast<const std::uint8_t*>(r2 + sizeof(float));
+              const auto* c3 = reinterpret_cast<const std::uint8_t*>(r3 + sizeof(float));
+              std::int32_t dots[4];
+              kernel4(iw, c0, c1, c2, c3, iw_dim, dots);
+              out[0] = base_val - (w_scale * static_cast<float>(dots[0]) + scorer.outlier_dot(c0));
+              out[1] = base_val - (w_scale * static_cast<float>(dots[1]) + scorer.outlier_dot(c1));
+              out[2] = base_val - (w_scale * static_cast<float>(dots[2]) + scorer.outlier_dot(c2));
+              out[3] = base_val - (w_scale * static_cast<float>(dots[3]) + scorer.outlier_dot(c3));
             },
             addr);
+      } else {
+        run_fast(std::false_type{}, s1, addr);
       }
-    } else if (scorer.is_l2()) {
-      run_fast(
-          [&, l0, stride, iw, iw_dim, kernel, w_scale, base_val](id_t id) noexcept {
-            const std::byte* rec = l0 + static_cast<std::size_t>(id) * stride;
-            const auto* codes = reinterpret_cast<const std::uint8_t*>(rec + sizeof(float));
-            const float dot = w_scale * static_cast<float>(kernel(iw, codes, iw_dim)) + scorer.outlier_dot(codes);
-            return base_val + *reinterpret_cast<const float*>(rec) - 2.0f * dot;
+    }
+  } else if (trace == nullptr && scorer.is_rbq4()) {
+    const std::byte* l0 = level0_.get();
+    const std::size_t stride = node_stride_;
+    const auto addr = [=](id_t id) noexcept -> const void* { return l0 + static_cast<std::size_t>(id) * stride; };
+    const auto s1 = [&](id_t id) noexcept { return scorer(id); };
+    if (scorer.can_score4()) {
+      run_fast_x4(
+          s1,
+          [&](id_t id0, id_t id1, id_t id2, id_t id3, float out[4]) noexcept {
+            scorer.score4(id0, id1, id2, id3, out);
           },
           addr);
     } else {
-      run_fast(
-          [&, l0, stride, iw, iw_dim, kernel, w_scale, base_val](id_t id) noexcept {
-            const std::byte* rec = l0 + static_cast<std::size_t>(id) * stride;
-            const auto* codes = reinterpret_cast<const std::uint8_t*>(rec + sizeof(float));
-            const float dot = w_scale * static_cast<float>(kernel(iw, codes, iw_dim)) + scorer.outlier_dot(codes);
-            return base_val - dot;
-          },
-          addr);
+      run_fast(std::false_type{}, s1, addr);
     }
   } else {
     bool exact = true;
@@ -1620,7 +1993,26 @@ std::vector<HnswIndex::Candidate> HnswIndex::search_layer_tombstones(const Score
     }
 
     const std::size_t check_k = patience > 0 ? k : 0;
-    for (std::size_t j = 0; j < pending; ++j) {
+    std::size_t j = 0;
+    if (trace == nullptr && scorer.can_score4()) {
+      const bool count_full = scorer.is_fast_full_float();
+      for (; j + 4 <= pending; j += 4) {
+        if (pending - j > prefetch_depth_) {
+          const std::size_t n_pref = std::min<std::size_t>(4, pending - j - prefetch_depth_);
+          for (std::size_t p = 0; p < n_pref; ++p) prefetch_lines(scorer.address(batch[j + prefetch_depth_ + p]), prefetch_lines_);
+        }
+        float ds[4];
+        scorer.score4(batch[j], batch[j + 1], batch[j + 2], batch[j + 3], ds);
+        stats.distance_computations += 4;
+        if (count_full) stats.full_distance_computations += 4;
+        for (std::size_t t = 0; t < 4; ++t) {
+          const id_t neighbor = batch[j + t];
+          const std::size_t at = beam.insert(ds[t], neighbor, is_deleted(neighbor), check_k);
+          if (patience > 0 && at < k) improved = true;
+        }
+      }
+    }
+    for (; j < pending; ++j) {
       if (pending - j > prefetch_depth_) prefetch_lines(scorer.address(batch[j + prefetch_depth_]), prefetch_lines_);
       const id_t neighbor = batch[j];
       const float d = scorer.bounded(neighbor, beam.bound(), exact);
@@ -1667,6 +2059,25 @@ std::vector<HnswIndex::Candidate> HnswIndex::search_layer_filtered(const Scorer&
   visited->test_and_set(entry);
   candidates.push({entry_dist, entry});
   if (keepable(entry)) best.push({entry_dist, entry});
+  // Payload-aware entry seeding: when shortcut links exist and the global entry isn't allowed,
+  // sample a handful of allowed slots so the walk starts inside the allowed connected component.
+  if (!payload_edges_.empty() && !filter.allows(entry) && !filter.ids_.empty()) {
+    const std::size_t n_ids = filter.ids_.size();
+    const std::size_t samples = std::min<std::size_t>(16, n_ids);
+    const std::size_t step = std::max<std::size_t>(1, n_ids / samples);
+    for (std::size_t s = 0; s < n_ids; s += step) {
+      const id_t seed = filter.ids_[s];
+      if (!is_ready(seed) || (has_deletions && is_deleted(seed))) continue;
+      if (visited->test_and_set(seed)) continue;
+      bool seed_exact = true;
+      const float sd = scorer.bounded(seed, kInfinity, seed_exact);
+      ++stats.distance_computations;
+      stats.full_distance_computations += seed_exact;
+      candidates.push({sd, seed});
+      best.push({sd, seed});
+      if (best.size() > ef) best.pop();
+    }
+  }
   float bound = best.empty() ? kInfinity : best.top().distance;
 
   // TwoHop gathers up to two lists' worth of allowed nodes per expansion.
@@ -1697,6 +2108,17 @@ std::vector<HnswIndex::Candidate> HnswIndex::search_layer_filtered(const Scorer&
       if (visited->test_and_set(neighbor)) continue;
       batch[pending++] = neighbor;
       if (pending <= prefetch_depth_) prefetch_lines(scorer.address(neighbor), prefetch_lines_);
+    }
+    // Follow payload-aware intra-group shortcut edges directly to allowed neighbors.
+    if (!payload_edges_.empty() && current.id + 1 < payload_offsets_.size()) {
+      const std::uint32_t p_begin = payload_offsets_[current.id];
+      const std::uint32_t p_end = payload_offsets_[current.id + 1];
+      for (std::uint32_t p = p_begin; p < p_end && pending < cap; ++p) {
+        const id_t neighbor = payload_edges_[p];
+        if (!filter.allows(neighbor) || visited->test_and_set(neighbor)) continue;
+        batch[pending++] = neighbor;
+        if (pending <= prefetch_depth_) prefetch_lines(scorer.address(neighbor), prefetch_lines_);
+      }
     }
     // A filtered-out neighbor is never scored, but its neighbors are reachable through it. Without
     // this, a walk restricted to a small allowed set breaks into islands.
@@ -1898,6 +2320,9 @@ MissExplanation HnswIndex::explain(const float* query, std::size_t k, std::uint6
 FilterStrategy HnswIndex::choose_strategy(const SearchFilter& filter, std::size_t ef) const noexcept {
   const double selectivity = filter.selectivity();
   if (filter.allowed() <= kExactPerEf * ef) return FilterStrategy::Exact;
+  if (!payload_edges_.empty() && filter.allowed() > 512 && selectivity < kInlineSelectivity) {
+    return FilterStrategy::TwoHop;
+  }
   if (selectivity >= kInlineSelectivity) return FilterStrategy::Inline;
   if (selectivity >= kTwoHopMinSelectivity) return FilterStrategy::TwoHop;
   const double inline_cost = kInlineScale * std::pow(static_cast<double>(ef) / selectivity, kInlineExponent);
@@ -2092,10 +2517,22 @@ void HnswIndex::add(std::uint64_t label, const float* vector) {
   if (rabitq()) {
     thread_local std::vector<float> rbq_scratch;
     rbq_scratch.resize(rbq_padded_);
-    auto* factors = reinterpret_cast<rabitq::Factors*>(record(id));
-    auto* bits = reinterpret_cast<std::uint64_t*>(record(id) + sizeof(rabitq::Factors));
-    rabitq::encode(vector, params_.dim, rbq_center_.data(), rbq_signs_.data(), rbq_padded_, bits, *factors, rbq_scratch.data());
-    std::memcpy(full_.get() + static_cast<std::size_t>(id) * params_.dim, vector, params_.dim * sizeof(float));
+    if (four_bit()) {
+      thread_local std::vector<std::uint8_t> rbq_u8;
+      rbq_u8.resize(rbq_padded_);
+      auto* factors = reinterpret_cast<rabitq::Factors4*>(record(id));
+      auto* codes = reinterpret_cast<std::uint8_t*>(record(id) + sizeof(rabitq::Factors4));
+      rabitq::encode4(vector, params_.dim, rbq_center_.data(), rbq_signs_.data(), rbq_padded_, codes, *factors,
+                      rbq_scratch.data(), rbq_u8.data());
+    } else {
+      auto* factors = reinterpret_cast<rabitq::Factors*>(record(id));
+      auto* bits = reinterpret_cast<std::uint64_t*>(record(id) + sizeof(rabitq::Factors));
+      rabitq::encode(vector, params_.dim, rbq_center_.data(), rbq_signs_.data(), rbq_padded_, bits, *factors,
+                     rbq_scratch.data());
+    }
+    if (full_) {
+      std::memcpy(full_.get() + static_cast<std::size_t>(id) * params_.dim, vector, params_.dim * sizeof(float));
+    }
   } else if (sq8()) {
     auto* codes = reinterpret_cast<std::uint8_t*>(record(id) + sizeof(float));
     encode(vector, codes, reinterpret_cast<float*>(record(id)));
@@ -2208,9 +2645,11 @@ bool HnswIndex::remove(std::uint64_t label) {
   return true;
 }
 
-std::vector<SearchResult> HnswIndex::search(const float* query, std::size_t k, const SearchOptions& options) const {
+std::size_t HnswIndex::search_core(const float* query, std::size_t k, const SearchOptions& options,
+                                   std::vector<Candidate>& candidates) const {
+  candidates.clear();
   const std::uint64_t entry = entry_.load(std::memory_order_acquire);
-  if (k == 0 || entry == kEmpty) return {};
+  if (k == 0 || entry == kEmpty) return 0;
 
   constexpr std::size_t kInlineNorm = 1600;
   float norm_buf[kInlineNorm];
@@ -2238,7 +2677,6 @@ std::vector<SearchResult> HnswIndex::search(const float* query, std::size_t k, c
   SearchStats stats;
   const Scorer scorer(*this, query, /*adc=*/quantized() && !walk_full_);
   const std::size_t ef = std::max(options.ef, k);
-  std::vector<Candidate> candidates;
   bool scanned_exact = false;
   if (options.filter == nullptr) {
     const id_t start = greedy_descend(scorer, entry_point, top_level, 0, stats, trace);
@@ -2280,6 +2718,7 @@ std::vector<SearchResult> HnswIndex::search(const float* query, std::size_t k, c
     const std::size_t full_bytes = params_.dim * (half_ ? sizeof(std::uint16_t) : sizeof(float));
     const std::size_t rerank_lines = std::clamp<std::size_t>((full_bytes + 63) / 64, 1, 4);
     constexpr std::size_t kPrefetchAhead = 4;
+    const bool use_x4 = has_full_x4();
     if (options.rerank_z > 0.0f && rerank > k + kRerankBlock) {
       // In blocks, stopping when the rest can't reach the top k: the gap between estimated and exact
       // distances, learned from this query's own candidates, says where the next one would land.
@@ -2296,26 +2735,40 @@ std::vector<SearchResult> HnswIndex::search(const float* query, std::size_t k, c
       }
       std::size_t best_size = 0;
       std::size_t scored = 0;
+      const auto accept_rerank = [&](std::size_t idx, float d) {
+        const float estimate = candidates[idx].distance;
+        candidates[idx].distance = d;
+        const double g = static_cast<double>(d) - estimate;
+        gap += g;
+        gap_sq += g * g;
+        if (best_size < k) {
+          best_ptr[best_size++] = d;
+          if (best_size == k) std::make_heap(best_ptr, best_ptr + best_size);
+        } else if (d < best_ptr[0]) {
+          std::pop_heap(best_ptr, best_ptr + best_size);
+          best_ptr[best_size - 1] = d;
+          std::push_heap(best_ptr, best_ptr + best_size);
+        }
+      };
       while (scored < rerank) {
         const std::size_t end = std::min(rerank, scored + kRerankBlock);
         const std::size_t prime = std::min(end, scored + kPrefetchAhead);
         for (std::size_t i = scored; i < prime; ++i) prefetch_lines(full_address(candidates[i].id), rerank_lines);
-        for (std::size_t i = scored; i < end; ++i) {
-          if (i + kPrefetchAhead < end) prefetch_lines(full_address(candidates[i + kPrefetchAhead].id), rerank_lines);
-          const float estimate = candidates[i].distance;
-          const float d = full_distance(query, candidates[i].id);
-          candidates[i].distance = d;
-          const double g = static_cast<double>(d) - estimate;
-          gap += g;
-          gap_sq += g * g;
-          if (best_size < k) {
-            best_ptr[best_size++] = d;
-            if (best_size == k) std::make_heap(best_ptr, best_ptr + best_size);
-          } else if (d < best_ptr[0]) {
-            std::pop_heap(best_ptr, best_ptr + best_size);
-            best_ptr[best_size - 1] = d;
-            std::push_heap(best_ptr, best_ptr + best_size);
+        std::size_t i = scored;
+        if (use_x4) {
+          for (; i + 4 <= end; i += 4) {
+            const std::size_t pref_end = std::min(end, i + kPrefetchAhead + 4);
+            for (std::size_t p = i + kPrefetchAhead; p < pref_end; ++p) {
+              prefetch_lines(full_address(candidates[p].id), rerank_lines);
+            }
+            float ds[4];
+            full_distance_x4(query, candidates[i].id, candidates[i + 1].id, candidates[i + 2].id, candidates[i + 3].id, ds);
+            for (std::size_t t = 0; t < 4; ++t) accept_rerank(i + t, ds[t]);
           }
+        }
+        for (; i < end; ++i) {
+          if (i + kPrefetchAhead < end) prefetch_lines(full_address(candidates[i + kPrefetchAhead].id), rerank_lines);
+          accept_rerank(i, full_distance(query, candidates[i].id));
         }
         scored = end;
         if (scored >= rerank || best_size < k) continue;
@@ -2328,7 +2781,22 @@ std::vector<SearchResult> HnswIndex::search(const float* query, std::size_t k, c
     } else {
       const std::size_t prime = std::min(rerank, kPrefetchAhead);
       for (std::size_t i = 0; i < prime; ++i) prefetch_lines(full_address(candidates[i].id), rerank_lines);
-      for (std::size_t i = 0; i < rerank; ++i) {
+      std::size_t i = 0;
+      if (use_x4) {
+        for (; i + 4 <= rerank; i += 4) {
+          const std::size_t pref_end = std::min(rerank, i + kPrefetchAhead + 4);
+          for (std::size_t p = i + kPrefetchAhead; p < pref_end; ++p) {
+            prefetch_lines(full_address(candidates[p].id), rerank_lines);
+          }
+          float ds[4];
+          full_distance_x4(query, candidates[i].id, candidates[i + 1].id, candidates[i + 2].id, candidates[i + 3].id, ds);
+          candidates[i].distance = ds[0];
+          candidates[i + 1].distance = ds[1];
+          candidates[i + 2].distance = ds[2];
+          candidates[i + 3].distance = ds[3];
+        }
+      }
+      for (; i < rerank; ++i) {
         if (i + kPrefetchAhead < rerank) prefetch_lines(full_address(candidates[i + kPrefetchAhead].id), rerank_lines);
         candidates[i].distance = full_distance(query, candidates[i].id);
       }
@@ -2341,12 +2809,29 @@ std::vector<SearchResult> HnswIndex::search(const float* query, std::size_t k, c
                       [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; });
   }
 
+  if (options.stats != nullptr) *options.stats = stats;
+  return std::min(k, candidates.size());
+}
+
+std::size_t HnswIndex::search_into(const float* query, std::size_t k, std::uint64_t* out_labels, float* out_distances,
+                                   const SearchOptions& options) const {
+  thread_local std::vector<Candidate> candidates;
+  const std::size_t count = search_core(query, k, options, candidates);
+  for (std::size_t i = 0; i < count; ++i) {
+    out_labels[i] = labels_[candidates[i].id];
+    out_distances[i] = candidates[i].distance;
+  }
+  return count;
+}
+
+std::vector<SearchResult> HnswIndex::search(const float* query, std::size_t k, const SearchOptions& options) const {
+  thread_local std::vector<Candidate> candidates;
+  const std::size_t count = search_core(query, k, options, candidates);
   std::vector<SearchResult> results;
-  results.reserve(std::min(k, candidates.size()));
-  for (std::size_t i = 0; i < candidates.size() && i < k; ++i) {
+  results.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
     results.push_back({labels_[candidates[i].id], candidates[i].distance});
   }
-  if (options.stats != nullptr) *options.stats = stats;
   return results;
 }
 
@@ -2449,6 +2934,8 @@ std::size_t HnswIndex::refine_links(std::size_t threads, std::size_t ef, bool ex
 }
 
 std::size_t HnswIndex::fill_free_links(std::size_t threads) {
+  const bool use_full = has_full_vectors() && (!params_.fast_build || build_exact_ || params_.nav_dim == 0);
+  const bool use_full_x4 = use_full && (half_ ? (dist_half_x4_ != nullptr) : (dist_x4_ != nullptr));
   std::atomic<std::size_t> added{0};
   parallel_for(0, size(), threads, [&](std::size_t i) {
     const auto id = static_cast<id_t>(i);
@@ -2456,9 +2943,11 @@ std::size_t HnswIndex::fill_free_links(std::size_t threads) {
     thread_local std::vector<id_t> links;
     thread_local std::vector<id_t> hop;
     thread_local std::vector<id_t> pool;
+    thread_local std::vector<id_t> filtered;
     thread_local std::vector<Candidate> scored;
     copy_links(id, 0, links);
-    if (links.size() >= max_links0_) return;
+    const std::size_t orig_count = links.size();
+    if (orig_count >= max_links0_) return;
     pool.clear();
     for (const id_t neighbor : links) {
       copy_links(neighbor, 0, hop);
@@ -2466,22 +2955,51 @@ std::size_t HnswIndex::fill_free_links(std::size_t threads) {
     }
     std::sort(pool.begin(), pool.end());
     pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
-    scored.clear();
-    scored.reserve(pool.size());
-    thread_local std::vector<float> weights;
-    if (folds_pairs()) weights.resize(code_dim());
-    const FoldedNode node = fold_node(id, folds_pairs() ? weights.data() : nullptr);
+    // Linear two-pointer exclusion of existing links (O(|pool| + |links|) instead of O(|pool| * |links|)).
+    std::sort(links.begin(), links.end());
+    filtered.clear();
+    filtered.reserve(pool.size());
+    std::size_t li = 0;
     for (const id_t other : pool) {
-      if (other == id || is_deleted(other) || std::find(links.begin(), links.end(), other) != links.end()) continue;
-      scored.push_back({pair_distance(node, other), other});
+      while (li < links.size() && links[li] < other) ++li;
+      if (li < links.size() && links[li] == other) continue;
+      if (other == id || is_deleted(other)) continue;
+      filtered.push_back(other);
     }
-    const std::size_t free_slots = std::min(max_links0_ - links.size(), scored.size());
+    scored.clear();
+    scored.reserve(filtered.size());
+    if (use_full) {
+      thread_local std::vector<float> anchor_buf;
+      const float* anchor = full_floats(id, anchor_buf);
+      std::size_t k = 0;
+      if (use_full_x4) {
+        float ds[4];
+        for (; k + 4 <= filtered.size(); k += 4) {
+          full_distance_x4(anchor, filtered[k], filtered[k + 1], filtered[k + 2], filtered[k + 3], ds);
+          scored.push_back({ds[0], filtered[k]});
+          scored.push_back({ds[1], filtered[k + 1]});
+          scored.push_back({ds[2], filtered[k + 2]});
+          scored.push_back({ds[3], filtered[k + 3]});
+        }
+      }
+      for (; k < filtered.size(); ++k) {
+        scored.push_back({full_distance(anchor, filtered[k]), filtered[k]});
+      }
+    } else {
+      thread_local std::vector<float> weights;
+      if (folds_pairs()) weights.resize(code_dim());
+      const FoldedNode node = fold_node(id, folds_pairs() ? weights.data() : nullptr);
+      for (const id_t other : filtered) {
+        scored.push_back({pair_distance(node, other), other});
+      }
+    }
+    const std::size_t free_slots = std::min(max_links0_ - orig_count, scored.size());
     std::partial_sort(scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(free_slots), scored.end(),
                       [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; });
     // Appended behind the existing links, so readers always see a valid list.
     id_t* slots = links_of(id, 0);
-    for (std::size_t j = 0; j < free_slots; ++j) store_link(slots[1 + links.size() + j], scored[j].id);
-    store_link(slots[0], static_cast<id_t>(links.size() + free_slots));
+    for (std::size_t j = 0; j < free_slots; ++j) store_link(slots[1 + orig_count + j], scored[j].id);
+    store_link(slots[0], static_cast<id_t>(orig_count + free_slots));
     added += free_slots;
   });
   return added;
@@ -2544,11 +3062,120 @@ std::vector<std::uint64_t> HnswIndex::neighbors_of(std::uint64_t label, int laye
 
 // What an index with these parameters allocates up front, mirroring the constructor's layout:
 // the layer-0 block plus, for SQ8 with kept vectors, the full-precision copies.
+void HnswIndex::add_int8(std::uint64_t label, const std::int8_t* vector, float scale) {
+  if (vector == nullptr) throw std::invalid_argument("int8 vector must be non-null");
+  if (!std::isfinite(scale)) throw std::invalid_argument("int8 scale must be finite");
+  thread_local std::vector<float> buf;
+  buf.resize(params_.dim);
+  for (std::size_t i = 0; i < params_.dim; ++i) {
+    buf[i] = static_cast<float>(vector[i]) * scale;
+  }
+  add(label, buf.data());
+}
+
+void HnswIndex::clear_payload_links() {
+  payload_offsets_.clear();
+  payload_edges_.clear();
+}
+
+std::size_t HnswIndex::build_payload_links(const std::vector<std::vector<std::uint64_t>>& groups,
+                                           std::size_t m_per_node, std::size_t threads) {
+  clear_payload_links();
+  const std::size_t n = size();
+  if (n == 0 || m_per_node == 0 || groups.empty()) return 0;
+
+  std::vector<std::vector<id_t>> adj(n);
+  std::vector<std::mutex> adj_locks(kLockStripes);
+
+  // Convert label groups to live internal slot groups.
+  std::vector<std::vector<id_t>> slot_groups;
+  slot_groups.reserve(groups.size());
+  {
+    std::lock_guard lock(label_lock_);
+    for (const auto& g : groups) {
+      std::vector<id_t> sg;
+      sg.reserve(g.size());
+      for (std::uint64_t lbl : g) {
+        const auto it = label_to_id_.find(lbl);
+        if (it != label_to_id_.end() && !is_deleted(it->second)) sg.push_back(it->second);
+      }
+      if (sg.size() >= 2) {
+        std::sort(sg.begin(), sg.end());
+        sg.erase(std::unique(sg.begin(), sg.end()), sg.end());
+        if (sg.size() >= 2) slot_groups.push_back(std::move(sg));
+      }
+    }
+  }
+  if (slot_groups.empty()) return 0;
+
+  const std::size_t max_deg = std::min<std::size_t>(m_per_node * 2, 64);
+  for (const auto& sg : slot_groups) {
+    const std::size_t gs = sg.size();
+    const std::size_t cand_cap = std::min<std::size_t>(gs, 256);
+    parallel_for(0, gs, threads, [&](std::size_t i) {
+      const id_t u = sg[i];
+      std::vector<Candidate> cands;
+      cands.reserve(cand_cap);
+      if (gs <= cand_cap) {
+        for (std::size_t j = 0; j < gs; ++j) {
+          if (i == j) continue;
+          cands.push_back({pair_distance(u, sg[j]), sg[j]});
+        }
+      } else {
+        // Deterministic strided + local window sampling inside large groups.
+        const std::size_t stride = std::max<std::size_t>(1, gs / cand_cap);
+        const std::size_t start = i % stride;
+        for (std::size_t j = start; j < gs && cands.size() < cand_cap; j += stride) {
+          if (i == j) continue;
+          cands.push_back({pair_distance(u, sg[j]), sg[j]});
+        }
+      }
+      const std::size_t take = std::min(m_per_node, cands.size());
+      std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(take), cands.end(),
+                        [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; });
+      cands.resize(take);
+
+      {
+        std::lock_guard lk(adj_locks[u & (kLockStripes - 1)]);
+        auto& list = adj[u];
+        for (const auto& c : cands) {
+          if (list.size() < max_deg && std::find(list.begin(), list.end(), c.id) == list.end()) {
+            list.push_back(c.id);
+          }
+        }
+      }
+      for (const auto& c : cands) {
+        std::lock_guard lk(adj_locks[c.id & (kLockStripes - 1)]);
+        auto& rlist = adj[c.id];
+        if (rlist.size() < max_deg && std::find(rlist.begin(), rlist.end(), u) == rlist.end()) {
+          rlist.push_back(u);
+        }
+      }
+    });
+  }
+
+  payload_offsets_.resize(n + 1, 0);
+  std::size_t total = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    payload_offsets_[i] = static_cast<std::uint32_t>(total);
+    total += adj[i].size();
+  }
+  payload_offsets_[n] = static_cast<std::uint32_t>(total);
+  payload_edges_.reserve(total);
+  for (std::size_t i = 0; i < n; ++i) {
+    payload_edges_.insert(payload_edges_.end(), adj[i].begin(), adj[i].end());
+  }
+  return total;
+}
+
 std::size_t HnswIndex::estimated_bytes(const HnswParams& params) noexcept {
   const bool sq8 = params.quantization == Quantization::SQ8;
   const bool rbq = params.quantization == Quantization::RaBitQ;
   const std::size_t codes = params.nav_dim != 0 ? params.nav_dim : params.dim;
-  const std::size_t links0 = rbq ? sizeof(rabitq::Factors) + rabitq::padded_dim(params.dim) / 8
+  const std::size_t rbq_padded = rabitq::padded_dim(params.dim);
+  const std::size_t rbq_bytes =
+      sizeof(rabitq::Factors) + (params.code_bits == 4 ? sq4::bytes(rbq_padded) : rbq_padded / 8);
+  const std::size_t links0 = rbq ? rbq_bytes
                              : sq8 ? round_up(sizeof(float) + (params.code_bits == 4 ? sq4::bytes(codes) : codes), sizeof(id_t))
                                    : params.dim * sizeof(float);
   const std::size_t stride = round_up(links0 + (1 + 2 * params.M) * sizeof(id_t), 64);
@@ -2764,11 +3391,14 @@ std::unique_ptr<HnswIndex> HnswIndex::load(const std::string& path, std::size_t 
   // claiming more nodes than the file can hold is corrupt, and is caught before allocating.
   const bool sq8_file = params.quantization == Quantization::SQ8;
   const bool rbq_file = params.quantization == Quantization::RaBitQ;
-  if (rbq_file && !params.keep_vectors) throw std::runtime_error(path + ": corrupt header");
+  if (rbq_file && params.code_bits != 4 && !params.keep_vectors) throw std::runtime_error(path + ": corrupt header");
   const std::size_t sq8_code_bytes =
       params.code_bits == 4 ? sq4::bytes(params.nav_dim != 0 ? params.nav_dim : params.dim)
                             : (params.nav_dim != 0 ? params.nav_dim : params.dim);
-  const std::size_t per_node = (rbq_file  ? sizeof(rabitq::Factors) + rabitq::padded_dim(params.dim) / 8
+  const std::size_t rbq_padded_file = rabitq::padded_dim(params.dim);
+  const std::size_t rbq_rec_bytes =
+      sizeof(rabitq::Factors) + (params.code_bits == 4 ? sq4::bytes(rbq_padded_file) : rbq_padded_file / 8);
+  const std::size_t per_node = (rbq_file  ? rbq_rec_bytes
                                 : sq8_file ? sizeof(float) + sq8_code_bytes
                                            : params.dim * sizeof(float)) +
                                (1 + 2 * params.M) * sizeof(id_t) + sizeof(std::uint64_t) + 1;

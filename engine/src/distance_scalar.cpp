@@ -25,6 +25,22 @@ float ip_scalar(const float* a, const float* b, std::size_t dim) noexcept {
   return 1.0f - dot;
 }
 
+void l2_x4_scalar(const float* q, const float* b0, const float* b1, const float* b2, const float* b3,
+                  std::size_t dim, float out[4]) noexcept {
+  out[0] = l2_scalar(q, b0, dim);
+  out[1] = l2_scalar(q, b1, dim);
+  out[2] = l2_scalar(q, b2, dim);
+  out[3] = l2_scalar(q, b3, dim);
+}
+
+void ip_x4_scalar(const float* q, const float* b0, const float* b1, const float* b2, const float* b3,
+                  std::size_t dim, float out[4]) noexcept {
+  out[0] = ip_scalar(q, b0, dim);
+  out[1] = ip_scalar(q, b1, dim);
+  out[2] = ip_scalar(q, b2, dim);
+  out[3] = ip_scalar(q, b3, dim);
+}
+
 float sq8_dot_scalar(const float* w, const std::uint8_t* codes, std::size_t dim) noexcept {
   float dot = 0.0f;
   for (std::size_t i = 0; i < dim; ++i) {
@@ -37,6 +53,24 @@ std::int32_t sq8_int_dot_scalar(const std::int8_t* w, const std::uint8_t* codes,
   std::int32_t dot = 0;
   for (std::size_t i = 0; i < dim; ++i) dot += static_cast<std::int32_t>(w[i]) * codes[i];
   return dot;
+}
+
+void sq8_int_dot_x4_scalar(const std::int8_t* w, const std::uint8_t* c0, const std::uint8_t* c1,
+                           const std::uint8_t* c2, const std::uint8_t* c3, std::size_t dim,
+                           std::int32_t out[4]) noexcept {
+  out[0] = sq8_int_dot_scalar(w, c0, dim);
+  out[1] = sq8_int_dot_scalar(w, c1, dim);
+  out[2] = sq8_int_dot_scalar(w, c2, dim);
+  out[3] = sq8_int_dot_scalar(w, c3, dim);
+}
+
+void sq8_int_matvec4_scalar(const std::int8_t* w0, const std::int8_t* w1, const std::int8_t* w2,
+                            const std::int8_t* w3, const std::uint8_t* codes, std::size_t dim,
+                            std::int32_t out[4]) noexcept {
+  out[0] = sq8_int_dot_scalar(w0, codes, dim);
+  out[1] = sq8_int_dot_scalar(w1, codes, dim);
+  out[2] = sq8_int_dot_scalar(w2, codes, dim);
+  out[3] = sq8_int_dot_scalar(w3, codes, dim);
 }
 
 // The packed layout of src/sq4.h, block by block; `dim` is a multiple of 32.
@@ -54,6 +88,15 @@ std::int32_t sq4_int_dot_scalar(const std::int8_t* w, const std::uint8_t* codes,
     }
   }
   return dot;
+}
+
+void sq4_int_dot_x4_scalar(const std::int8_t* w, const std::uint8_t* c0, const std::uint8_t* c1,
+                           const std::uint8_t* c2, const std::uint8_t* c3, std::size_t dim,
+                           std::int32_t out[4]) noexcept {
+  out[0] = sq4_int_dot_scalar(w, c0, dim);
+  out[1] = sq4_int_dot_scalar(w, c1, dim);
+  out[2] = sq4_int_dot_scalar(w, c2, dim);
+  out[3] = sq4_int_dot_scalar(w, c3, dim);
 }
 
 // Portable popcount: one instruction on ARM64 (CNT) and WebAssembly (i64.popcnt); on baseline
@@ -89,6 +132,22 @@ float ip_half_scalar(const float* a, const std::uint16_t* b, std::size_t dim) no
   float dot = 0.0f;
   for (std::size_t i = 0; i < dim; ++i) dot += a[i] * half::to_float(b[i]);
   return 1.0f - dot;
+}
+
+void l2_half_x4_scalar(const float* q, const std::uint16_t* b0, const std::uint16_t* b1, const std::uint16_t* b2,
+                       const std::uint16_t* b3, std::size_t dim, float out[4]) noexcept {
+  out[0] = l2_half_scalar(q, b0, dim);
+  out[1] = l2_half_scalar(q, b1, dim);
+  out[2] = l2_half_scalar(q, b2, dim);
+  out[3] = l2_half_scalar(q, b3, dim);
+}
+
+void ip_half_x4_scalar(const float* q, const std::uint16_t* b0, const std::uint16_t* b1, const std::uint16_t* b2,
+                       const std::uint16_t* b3, std::size_t dim, float out[4]) noexcept {
+  out[0] = ip_half_scalar(q, b0, dim);
+  out[1] = ip_half_scalar(q, b1, dim);
+  out[2] = ip_half_scalar(q, b2, dim);
+  out[3] = ip_half_scalar(q, b3, dim);
 }
 
 }  // namespace epzero::kernels

@@ -428,5 +428,58 @@ TEST_F(DatabaseTest, SurvivesKillNineMidWrite) {
 }
 #endif
 
+TEST_F(DatabaseTest, FilteredSearchBatchIntoAndOnlineCompact) {
+  DatabaseOptions opts;
+  opts.auto_grow = true;
+  auto db = Database::open(dir_.string(), params(/*max_elements=*/64), opts);
+  for (std::size_t i = 0; i < 200; ++i) db->upsert(i, row(i));
+  for (std::size_t i = 0; i < 60; ++i) db->remove(i);
+
+  std::vector<std::uint64_t> allowed;
+  for (std::size_t i = 60; i < 200; i += 2) allowed.push_back(i);
+  const auto filt = db->search_filtered(data_.queries.row(0), 5, allowed.data(), allowed.size(), {.ef = 80});
+  ASSERT_EQ(filt.size(), 5u);
+  for (const auto& r : filt) EXPECT_EQ(r.label % 2, 0u);
+
+  std::vector<std::int64_t> batch_lbl(10 * 5);
+  std::vector<float> batch_dist(10 * 5);
+  db->search_batch_into(data_.queries.data.data(), 10, 5, batch_lbl.data(), batch_dist.data(), {.ef = 80},
+                        allowed.data(), allowed.size(), 4);
+  for (std::size_t i = 0; i < 5; ++i) {
+    EXPECT_EQ(static_cast<std::uint64_t>(batch_lbl[i]), filt[i].label);
+    EXPECT_FLOAT_EQ(batch_dist[i], filt[i].distance);
+  }
+
+  EXPECT_EQ(db->deleted_count(), 60u);
+  EXPECT_TRUE(db->contains(100));
+  EXPECT_FALSE(db->contains(10));
+  std::vector<float> vec(kDim);
+  EXPECT_TRUE(db->get_vector(100, vec.data()));
+  EXPECT_EQ(db->compact(2, /*shrink_capacity=*/true), 60u);
+  EXPECT_EQ(db->deleted_count(), 0u);
+  EXPECT_EQ(db->size(), 140u);
+}
+
+TEST_F(DatabaseTest, HealthRefineLinksAndExtraBacklinks) {
+  DatabaseOptions opts;
+  opts.auto_grow = true;
+  {
+    auto db = Database::open(dir_.string(), params(/*max_elements=*/64), opts);
+    db->set_extra_backlinks(4);
+    for (std::size_t i = 0; i < 150; ++i) db->upsert(i, row(i));
+    for (std::size_t i = 0; i < 20; ++i) db->remove(i);
+    const auto h = db->health(2);
+    EXPECT_EQ(h.live, 130u);
+    EXPECT_EQ(h.deleted, 20u);
+    const std::size_t refined = db->refine_links(/*threads=*/2, /*ef=*/64, /*first=*/100, /*around=*/true);
+    EXPECT_GT(refined, 0u);
+  }
+  auto reopened = Database::open(dir_.string(), params(/*max_elements=*/64), opts);
+  EXPECT_EQ(reopened->size(), 130u);
+  const auto res = reopened->search(row(140), 5, {.ef = 64});
+  ASSERT_FALSE(res.empty());
+  EXPECT_EQ(res[0].label, 140u);
+}
+
 }  // namespace
 }  // namespace epzero

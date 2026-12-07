@@ -15,16 +15,23 @@
 #include <shared_mutex>
 
 #include "epzero/auto.h"
+#include "epzero/binary.h"
 #include "epzero/database.h"
+#include "epzero/gpu.h"
 #include "epzero/hnsw.h"
+#include "epzero/metadata.h"
+#include "epzero/multivector.h"
 #include "epzero/parallel.h"
 #include "epzero/recall.h"
-#include "epzero/metadata.h"
+#include "epzero/sparse.h"
 #include "epzero/text.h"
 
 namespace py = pybind11;
 using FloatArray = py::array_t<float, py::array::c_style | py::array::forcecast>;
 using LabelArray = py::array_t<std::int64_t, py::array::c_style | py::array::forcecast>;
+using Int8Array = py::array_t<std::int8_t, py::array::c_style | py::array::forcecast>;
+using Uint8Array = py::array_t<std::uint8_t, py::array::c_style | py::array::forcecast>;
+using Uint32Array = py::array_t<std::uint32_t, py::array::c_style | py::array::forcecast>;
 
 namespace {
 
@@ -158,6 +165,42 @@ py::tuple batch_search(const FloatArray& queries, std::size_t dim, std::size_t k
         const bool found = i < results.size();
         out_labels[q * k + i] = found ? static_cast<std::int64_t>(results[i].label) : -1;
         out_distances[q * k + i] = found ? results[i].distance : std::numeric_limits<float>::infinity();
+      }
+    });
+  }
+  return py::make_tuple(labels, distances);
+}
+
+// Zero-allocation batch search directly into NumPy output buffers via HnswIndex::search_into.
+template <typename SearchInto>
+py::tuple batch_search_into(const FloatArray& queries, std::size_t dim, std::size_t k, std::size_t threads,
+                            std::shared_mutex* lock, SearchInto search_into) {
+  std::size_t n;
+  const float* rows = rows_of(queries, dim, n);
+  LabelArray labels({n, k});
+  FloatArray distances({n, k});
+  std::int64_t* out_labels = labels.mutable_data();
+  float* out_distances = distances.mutable_data();
+  {
+    py::gil_scoped_release release;
+    std::shared_lock<std::shared_mutex> guard;
+    if (lock != nullptr) guard = std::shared_lock<std::shared_mutex>(*lock);
+    epzero::parallel_for(0, n, threads, [&](std::size_t q) {
+      constexpr std::size_t kStackK = 256;
+      std::uint64_t stack_lbl[kStackK];
+      thread_local std::vector<std::uint64_t> heap_lbl;
+      std::uint64_t* lbl_buf = stack_lbl;
+      if (k > kStackK) {
+        heap_lbl.resize(k);
+        lbl_buf = heap_lbl.data();
+      }
+      float* dst_dist = out_distances + q * k;
+      std::int64_t* dst_lbl = out_labels + q * k;
+      const std::size_t found = search_into(rows + q * dim, k, lbl_buf, dst_dist);
+      for (std::size_t i = 0; i < found; ++i) dst_lbl[i] = static_cast<std::int64_t>(lbl_buf[i]);
+      for (std::size_t i = found; i < k; ++i) {
+        dst_lbl[i] = -1;
+        dst_dist[i] = std::numeric_limits<float>::infinity();
       }
     });
   }
@@ -348,10 +391,11 @@ class Index {
     const float rerank_z = rerank_z_arg.is_none() ? p.rerank_z : rerank_z_arg.cast<float>();
     const epzero::FilterStrategy chosen = parse_strategy(strategy);
     const auto active = resolve_filter(filter);
-    return batch_search(queries, index_->params().dim, k, threads, [&](const float* q, std::size_t kk) {
-      const auto lock = reading();
-      return index_->search(q, kk, {.ef = ef, .patience = patience, .rerank = rerank, .rerank_z = rerank_z, .filter = active.get(), .strategy = chosen});
-    });
+    const epzero::SearchOptions opts{.ef = ef, .patience = patience, .rerank = rerank, .rerank_z = rerank_z, .filter = active.get(), .strategy = chosen};
+    return batch_search_into(queries, index_->params().dim, k, threads, &sync_->lock,
+                             [&](const float* q, std::size_t kk, std::uint64_t* lbls, float* dists) {
+                               return index_->search_into(q, kk, lbls, dists, opts);
+                             });
   }
 
   // Prefetch settings: depth None means every neighbor up front (the default).
@@ -492,6 +536,36 @@ class Index {
     py::gil_scoped_release release;
     std::unique_lock exclusive(sync_->lock);
     return index_->fill_free_links(threads);
+  }
+
+  void add_int8(const Int8Array& data, const py::object& labels, float scale, std::size_t threads) {
+    const std::size_t dim = index_->params().dim;
+    std::size_t n = 0;
+    if (data.ndim() == 1 && static_cast<std::size_t>(data.shape(0)) == dim) {
+      n = 1;
+    } else if (data.ndim() == 2 && static_cast<std::size_t>(data.shape(1)) == dim) {
+      n = static_cast<std::size_t>(data.shape(0));
+    } else {
+      throw std::invalid_argument("expected int8 array of shape (n, " + std::to_string(dim) + ")");
+    }
+    const auto ids = labels_of(labels, n, index_->size());
+    const std::int8_t* ptr = data.data();
+    py::gil_scoped_release release;
+    const auto lock = reading();
+    epzero::parallel_for(0, n, threads, [&](std::size_t i) { index_->add_int8(ids[i], ptr + i * dim, scale); });
+  }
+
+  std::size_t build_payload_links(const std::vector<std::vector<std::uint64_t>>& groups, std::size_t m_per_node,
+                                  std::size_t threads) {
+    py::gil_scoped_release release;
+    std::unique_lock exclusive(sync_->lock);
+    return index_->build_payload_links(groups, m_per_node, threads);
+  }
+
+  void clear_payload_links() {
+    py::gil_scoped_release release;
+    std::unique_lock exclusive(sync_->lock);
+    index_->clear_payload_links();
   }
 
   py::tuple tune_prefetch(const FloatArray& queries, std::size_t k, std::size_t ef) {
@@ -696,6 +770,35 @@ std::optional<epzero::MetaValue> meta_value(const py::handle& v) {
   if (py::isinstance<py::int_>(v)) return epzero::MetaValue(v.cast<std::int64_t>());
   if (py::isinstance<py::float_>(v)) return epzero::MetaValue(v.cast<double>());
   if (py::isinstance<py::str>(v)) return epzero::MetaValue(v.cast<std::string>());
+  if (py::isinstance<py::dict>(v)) {
+    const auto d = v.cast<py::dict>();
+    if (d.size() == 2 && d.contains("lat") && d.contains("lon")) {
+      return epzero::MetaValue(epzero::GeoPoint{d["lat"].cast<double>(), d["lon"].cast<double>()});
+    }
+    return std::nullopt;
+  }
+  if (py::isinstance<py::list>(v) || py::isinstance<py::tuple>(v)) {
+    const auto seq = py::reinterpret_borrow<py::sequence>(v);
+    if (py::len(seq) == 0) return epzero::MetaValue(std::vector<std::string>{});
+    if (py::isinstance<py::str>(seq[0])) {
+      std::vector<std::string> arr;
+      arr.reserve(py::len(seq));
+      for (const auto& item : seq) {
+        if (!py::isinstance<py::str>(item)) return std::nullopt;
+        arr.push_back(item.cast<std::string>());
+      }
+      return epzero::MetaValue(std::move(arr));
+    }
+    if (!py::isinstance<py::bool_>(seq[0]) && py::isinstance<py::int_>(seq[0])) {
+      std::vector<std::int64_t> arr;
+      arr.reserve(py::len(seq));
+      for (const auto& item : seq) {
+        if (py::isinstance<py::bool_>(item) || !py::isinstance<py::int_>(item)) return std::nullopt;
+        arr.push_back(item.cast<std::int64_t>());
+      }
+      return epzero::MetaValue(std::move(arr));
+    }
+  }
   return std::nullopt;
 }
 
@@ -703,7 +806,14 @@ py::object meta_object(const epzero::MetaValue& v) {
   if (const auto* i = std::get_if<std::int64_t>(&v)) return py::int_(*i);
   if (const auto* d = std::get_if<double>(&v)) return py::float_(*d);
   if (const auto* t = std::get_if<std::string>(&v)) return py::str(*t);
-  return py::bool_(std::get<bool>(v));
+  if (const auto* b = std::get_if<bool>(&v)) return py::bool_(*b);
+  if (const auto* sarr = std::get_if<std::vector<std::string>>(&v)) return py::cast(*sarr);
+  if (const auto* iarr = std::get_if<std::vector<std::int64_t>>(&v)) return py::cast(*iarr);
+  const auto& gp = std::get<epzero::GeoPoint>(v);
+  py::dict out;
+  out["lat"] = gp.lat;
+  out["lon"] = gp.lon;
+  return out;
 }
 
 epzero::MetadataIndex::Fields meta_fields(const py::dict& fields) {
@@ -728,16 +838,38 @@ std::vector<epzero::MetaValue> meta_list(const py::handle& values, const std::st
   return out;
 }
 
-// A `where` dict: {field: value} for equality, {field: [values]} for any of them, or {field: {op: x}}
-// with $eq, $ne, $in, $nin, $gt, $gte, $lt, $lte and $exists. Every entry must hold.
-std::vector<epzero::MetaCondition> meta_where(const py::dict& where) {
-  std::vector<epzero::MetaCondition> out;
+// A `where` dict: {field: value} for equality, {field: [values]} for any of them, {field: {op: x}}
+// with $eq, $ne, $in, $nin, $gt, $gte, $lt, $lte, $exists, $prefix, $contains, $icase, or compound
+// boolean keys $and (list of dicts), $or (list of dicts), $not (dict).
+epzero::MetaExpr meta_expr(const py::dict& where) {
+  std::vector<epzero::MetaExpr> clauses;
   for (const auto& [key, spec] : where) {
     const auto field = key.cast<std::string>();
-    if (py::isinstance<py::dict>(spec)) {
-      for (const auto& [op_key, arg] : spec.cast<py::dict>()) {
+    if (field == "$and" || field == "$or") {
+      if (!py::isinstance<py::list>(spec) && !py::isinstance<py::tuple>(spec)) {
+        throw std::invalid_argument(field + " needs a list of filter dicts");
+      }
+      std::vector<epzero::MetaExpr> sub;
+      for (const auto& item : spec) {
+        if (!py::isinstance<py::dict>(item)) throw std::invalid_argument(field + " entries must be dicts");
+        sub.push_back(meta_expr(item.cast<py::dict>()));
+      }
+      clauses.push_back(field == "$and" ? epzero::MetaExpr::all(std::move(sub)) : epzero::MetaExpr::any(std::move(sub)));
+    } else if (field == "$not") {
+      if (!py::isinstance<py::dict>(spec)) throw std::invalid_argument("$not needs a filter dict");
+      clauses.push_back(epzero::MetaExpr::invert(meta_expr(spec.cast<py::dict>())));
+    } else if (py::isinstance<py::dict>(spec)) {
+      const auto ops = spec.cast<py::dict>();
+      bool icase = false;
+      if (ops.contains("$icase")) {
+        if (!py::isinstance<py::bool_>(ops["$icase"])) throw std::invalid_argument("$icase needs a bool");
+        icase = ops["$icase"].cast<bool>();
+      }
+      for (const auto& [op_key, arg] : ops) {
         const auto op = op_key.cast<std::string>();
+        if (op == "$icase") continue;
         epzero::MetaCondition c{.field = field};
+        c.case_insensitive = icase;
         const auto one = [&] {
           const auto v = meta_value(arg);
           if (!v) throw std::invalid_argument(op + " needs a str, int, float or bool (field '" + field + "')");
@@ -749,6 +881,10 @@ std::vector<epzero::MetaCondition> meta_where(const py::dict& where) {
           }
           return arg.cast<double>();
         };
+        const auto text = [&] {
+          if (!py::isinstance<py::str>(arg)) throw std::invalid_argument(op + " needs a str (field '" + field + "')");
+          return arg.cast<std::string>();
+        };
         if (op == "$eq") c.any_of = {one()};
         else if (op == "$ne") { c.any_of = {one()}; c.negate = true; }
         else if (op == "$in") c.any_of = meta_list(arg, field);
@@ -757,23 +893,35 @@ std::vector<epzero::MetaCondition> meta_where(const py::dict& where) {
         else if (op == "$gte") c.min = number();
         else if (op == "$lt") { c.max = number(); c.max_exclusive = true; }
         else if (op == "$lte") c.max = number();
-        else if (op == "$exists") {
-          // A condition with no values and no range means "has the field".
-          if (!arg.cast<bool>()) throw std::invalid_argument("$exists: false is not supported (labels without the field aren't indexed)");
+        else if (op == "$prefix") c.prefix = text();
+        else if (op == "$contains") c.contains = text();
+        else if (op == "$contains_any") c.contains_any = meta_list(arg, field);
+        else if (op == "$contains_all") c.contains_all = meta_list(arg, field);
+        else if (op == "$geo_radius") {
+          if (!py::isinstance<py::dict>(arg)) throw std::invalid_argument("$geo_radius needs a dict {lat, lon, radius_m}");
+          const auto gd = arg.cast<py::dict>();
+          if (!gd.contains("lat") || !gd.contains("lon") || !gd.contains("radius_m")) {
+            throw std::invalid_argument("$geo_radius requires 'lat', 'lon', and 'radius_m'");
+          }
+          c.geo_center = epzero::GeoPoint{gd["lat"].cast<double>(), gd["lon"].cast<double>()};
+          c.geo_radius_m = gd["radius_m"].cast<double>();
+        } else if (op == "$exists") {
+          if (!py::isinstance<py::bool_>(arg)) throw std::invalid_argument("$exists needs a bool (field '" + field + "')");
+          if (!arg.cast<bool>()) c.missing = true;
         } else {
           throw std::invalid_argument("unknown filter operator " + op);
         }
-        out.push_back(std::move(c));
+        clauses.push_back(epzero::MetaExpr::leaf(std::move(c)));
       }
     } else if (py::isinstance<py::list>(spec) || py::isinstance<py::tuple>(spec) || py::isinstance<py::set>(spec)) {
-      out.push_back({.field = field, .any_of = meta_list(spec, field)});
+      clauses.push_back(epzero::MetaExpr::leaf({.field = field, .any_of = meta_list(spec, field)}));
     } else {
       const auto v = meta_value(spec);
       if (!v) throw std::invalid_argument("filter values must be str, int, float or bool (field '" + field + "')");
-      out.push_back({.field = field, .any_of = {*v}});
+      clauses.push_back(epzero::MetaExpr::leaf({.field = field, .any_of = {*v}}));
     }
   }
-  return out;
+  return epzero::MetaExpr::all(std::move(clauses));
 }
 
 class Metadata {
@@ -782,6 +930,9 @@ class Metadata {
   explicit Metadata(epzero::MetadataIndex index) : index_(std::move(index)) {}
 
   void set(std::uint64_t label, const py::dict& fields) { index_.set(label, meta_fields(fields)); }
+  void patch(std::uint64_t label, const py::dict& updates, const std::vector<std::string>& unset) {
+    index_.patch(label, meta_fields(updates), unset);
+  }
   void set_many(const py::object& labels, const py::list& rows) {
     const auto ids = labels_of(labels, rows.size(), 0);
     std::vector<epzero::MetadataIndex::Fields> parsed;
@@ -790,16 +941,52 @@ class Metadata {
     py::gil_scoped_release release;
     for (std::size_t i = 0; i < ids.size(); ++i) index_.set(ids[i], parsed[i]);
   }
+  void enable_trigram_index(const std::string& field) {
+    py::gil_scoped_release release;
+    index_.enable_trigram_index(field);
+  }
+  bool has_trigram_index(const std::string& field) const { return index_.has_trigram_index(field); }
   bool remove(std::uint64_t label) { return index_.remove(label); }
   py::array_t<std::int64_t> select(const py::dict& where) const {
-    const auto conditions = meta_where(where);
+    const auto expr = meta_expr(where);
     std::vector<std::uint64_t> labels;
     {
       py::gil_scoped_release release;
-      labels = index_.select(conditions);
+      labels = index_.select_expr(expr);
     }
     py::array_t<std::int64_t> out(static_cast<py::ssize_t>(labels.size()));
     for (std::size_t i = 0; i < labels.size(); ++i) out.mutable_data()[i] = static_cast<std::int64_t>(labels[i]);
+    return out;
+  }
+  std::size_t count(const py::dict& where) const {
+    const auto expr = meta_expr(where);
+    py::gil_scoped_release release;
+    return index_.count_expr(expr);
+  }
+  py::list facets(const std::string& field, const py::dict& where, std::size_t limit) const {
+    const auto expr = meta_expr(where);
+    std::vector<std::pair<epzero::MetaValue, std::size_t>> rows;
+    {
+      py::gil_scoped_release release;
+      rows = index_.facets_expr(field, expr, limit);
+    }
+    py::list out;
+    for (const auto& [val, cnt] : rows) out.append(py::make_tuple(meta_object(val), cnt));
+    return out;
+  }
+  py::dict stats(const std::string& field, const py::dict& where) const {
+    const auto expr = meta_expr(where);
+    epzero::MetaNumericStats s;
+    {
+      py::gil_scoped_release release;
+      s = index_.stats_expr(field, expr);
+    }
+    py::dict out;
+    out["count"] = s.count;
+    out["min"] = s.count > 0 ? py::cast(s.min) : py::none();
+    out["max"] = s.count > 0 ? py::cast(s.max) : py::none();
+    out["sum"] = s.sum;
+    out["avg"] = s.count > 0 ? py::cast(s.avg) : py::none();
     return out;
   }
   py::dict get(std::uint64_t label) const {
@@ -943,10 +1130,84 @@ class Database {
   }
 
   py::tuple search(const FloatArray& queries, std::size_t k, std::size_t ef, std::size_t rerank, float rerank_z,
-                   std::size_t patience, std::size_t threads) const {
-    return batch_search(queries, db_->index().params().dim, k, threads, [&](const float* q, std::size_t kk) {
-      return db_->search(q, kk, {.ef = ef, .patience = patience, .rerank = rerank, .rerank_z = rerank_z});
-    });
+                   std::size_t patience, std::size_t threads, const py::object& filter,
+                   const std::string& strategy) const {
+    const std::size_t dim = db_->index().params().dim;
+    std::size_t n;
+    const float* rows = rows_of(queries, dim, n);
+    std::vector<std::uint64_t> allowed;
+    const bool has_filter = !filter.is_none();
+    if (has_filter) {
+      const auto arr = filter.cast<LabelArray>();
+      if (arr.ndim() != 1) throw std::invalid_argument("filter labels must be a 1-D sequence");
+      allowed.resize(static_cast<std::size_t>(arr.shape(0)));
+      for (std::size_t i = 0; i < allowed.size(); ++i) {
+        if (arr.data()[i] < 0) throw std::invalid_argument("labels must be non-negative");
+        allowed[i] = static_cast<std::uint64_t>(arr.data()[i]);
+      }
+    }
+    const epzero::FilterStrategy chosen = parse_strategy(strategy);
+    LabelArray labels({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
+    FloatArray distances({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
+    std::int64_t* out_labels = labels.mutable_data();
+    float* out_distances = distances.mutable_data();
+    {
+      py::gil_scoped_release release;
+      const epzero::SearchOptions opts{.ef = ef, .patience = patience, .rerank = rerank, .rerank_z = rerank_z, .strategy = chosen};
+      if (has_filter && allowed.empty()) {
+        for (std::size_t i = 0; i < n * k; ++i) {
+          out_labels[i] = -1;
+          out_distances[i] = std::numeric_limits<float>::infinity();
+        }
+      } else {
+        db_->search_batch_into(rows, n, k, out_labels, out_distances, opts,
+                               has_filter ? allowed.data() : nullptr, allowed.size(), threads);
+      }
+    }
+    return py::make_tuple(labels, distances);
+  }
+
+  std::size_t compact(std::size_t threads, bool shrink_capacity) {
+    py::gil_scoped_release release;
+    return db_->compact(threads, shrink_capacity);
+  }
+
+  py::dict health(std::size_t threads) const {
+    epzero::IndexHealth h;
+    {
+      py::gil_scoped_release release;
+      h = db_->health(threads);
+    }
+    py::dict out;
+    out["live"] = h.live;
+    out["deleted"] = h.deleted;
+    out["growth"] = h.growth;
+    out["nav_variance_built"] = h.nav_variance_built;
+    out["nav_variance_now"] = h.nav_variance_now;
+    out["code_error"] = h.code_error;
+    out["advice"] = h.advice;
+    return out;
+  }
+
+  std::size_t refine_links(std::size_t threads, std::size_t ef, std::size_t first, bool around) {
+    py::gil_scoped_release release;
+    return db_->refine_links(threads, ef, first, around);
+  }
+
+  void set_extra_backlinks(std::size_t count) {
+    py::gil_scoped_release release;
+    db_->set_extra_backlinks(count);
+  }
+
+  py::object get_vector(std::uint64_t label) const {
+    const std::size_t dim = db_->index().params().dim;
+    FloatArray out(static_cast<py::ssize_t>(dim));
+    bool found = false;
+    {
+      py::gil_scoped_release release;
+      found = db_->get_vector(label, out.mutable_data());
+    }
+    return found ? py::object(out) : py::none();
   }
 
   void flush() {
@@ -976,6 +1237,336 @@ class Database {
   std::unique_ptr<epzero::Database> db_;
 };
 
+class PySparseIndex {
+ public:
+  PySparseIndex() = default;
+  explicit PySparseIndex(epzero::SparseIndex idx) : index_(std::move(idx)) {}
+
+  void add(std::uint64_t label, const Uint32Array& indices, const FloatArray& values) {
+    if (indices.ndim() != 1 || values.ndim() != 1 || indices.shape(0) != values.shape(0)) {
+      throw std::invalid_argument("indices and values must be 1-D arrays of equal length");
+    }
+    const std::size_t n = static_cast<std::size_t>(indices.shape(0));
+    const std::uint32_t* idx = indices.data();
+    const float* vals = values.data();
+    py::gil_scoped_release release;
+    index_.add(label, idx, vals, n);
+  }
+
+  bool remove(std::uint64_t label) { return index_.remove(label); }
+
+  py::tuple search(const Uint32Array& indices, const FloatArray& values, std::size_t k,
+                   const py::object& filter) const {
+    if (indices.ndim() != 1 || values.ndim() != 1 || indices.shape(0) != values.shape(0)) {
+      throw std::invalid_argument("indices and values must be 1-D arrays of equal length");
+    }
+    const std::size_t n = static_cast<std::size_t>(indices.shape(0));
+    const std::uint32_t* idx = indices.data();
+    const float* vals = values.data();
+    if (!filter.is_none()) {
+      const auto arr = filter.cast<LabelArray>();
+      if (arr.ndim() != 1) throw std::invalid_argument("filter labels must be 1-D");
+      std::vector<std::uint64_t> allowed(static_cast<std::size_t>(arr.shape(0)));
+      for (std::size_t i = 0; i < allowed.size(); ++i) {
+        if (arr.data()[i] < 0) throw std::invalid_argument("labels must be non-negative");
+        allowed[i] = static_cast<std::uint64_t>(arr.data()[i]);
+      }
+      std::vector<epzero::SearchResult> res;
+      {
+        py::gil_scoped_release release;
+        res = index_.search_filtered(idx, vals, n, k, allowed.data(), allowed.size());
+      }
+      return ranked(res);
+    }
+    std::vector<epzero::SearchResult> res;
+    {
+      py::gil_scoped_release release;
+      res = index_.search(idx, vals, n, k);
+    }
+    return ranked(res);
+  }
+
+  PySparseIndex compact() const {
+    py::gil_scoped_release release;
+    return PySparseIndex(index_.compacted());
+  }
+
+  py::dict storage_stats() const {
+    const auto s = index_.storage_stats();
+    py::dict d;
+    d["documents"] = s.documents;
+    d["document_slots"] = s.document_slots;
+    d["dimensions"] = s.dimensions;
+    d["postings"] = s.postings;
+    d["blocks"] = s.blocks;
+    return d;
+  }
+
+  void save(const std::filesystem::path& path) const {
+    py::gil_scoped_release release;
+    index_.save(path.string());
+  }
+  static PySparseIndex load(const std::filesystem::path& path) {
+    py::gil_scoped_release release;
+    return PySparseIndex(epzero::SparseIndex::load(path.string()));
+  }
+  std::size_t size() const { return index_.size(); }
+  bool contains(std::uint64_t label) const { return index_.contains(label); }
+
+ private:
+  epzero::SparseIndex index_;
+};
+
+class PyMultiVectorIndex {
+ public:
+  PyMultiVectorIndex(std::size_t dim, const std::string& metric, bool quantize_sq8)
+      : index_({.dim = dim, .metric = parse_metric(metric), .quantize_sq8 = quantize_sq8}) {}
+  explicit PyMultiVectorIndex(epzero::MultiVectorIndex idx) : index_(std::move(idx)) {}
+
+  void add(std::uint64_t label, const FloatArray& tokens) {
+    std::size_t n = 0;
+    const float* rows = rows_of(tokens, index_.dim(), n);
+    py::gil_scoped_release release;
+    index_.add(label, rows, n);
+  }
+
+  bool remove(std::uint64_t label) { return index_.remove(label); }
+
+  float score(std::uint64_t label, const FloatArray& query_tokens) const {
+    std::size_t n = 0;
+    const float* rows = rows_of(query_tokens, index_.dim(), n);
+    py::gil_scoped_release release;
+    return index_.score(label, rows, n);
+  }
+
+  py::tuple search(const FloatArray& query_tokens, std::size_t k, std::size_t candidate_docs,
+                   const py::object& filter) const {
+    std::size_t n = 0;
+    const float* rows = rows_of(query_tokens, index_.dim(), n);
+    if (!filter.is_none()) {
+      const auto arr = filter.cast<LabelArray>();
+      if (arr.ndim() != 1) throw std::invalid_argument("filter labels must be 1-D");
+      std::vector<std::uint64_t> allowed(static_cast<std::size_t>(arr.shape(0)));
+      for (std::size_t i = 0; i < allowed.size(); ++i) {
+        if (arr.data()[i] < 0) throw std::invalid_argument("labels must be non-negative");
+        allowed[i] = static_cast<std::uint64_t>(arr.data()[i]);
+      }
+      std::vector<epzero::SearchResult> res;
+      {
+        py::gil_scoped_release release;
+        res = index_.search_filtered(rows, n, k, allowed.data(), allowed.size());
+      }
+      return ranked(res);
+    }
+    std::vector<epzero::SearchResult> res;
+    {
+      py::gil_scoped_release release;
+      res = index_.search(rows, n, k, candidate_docs);
+    }
+    return ranked(res);
+  }
+
+  void save(const std::filesystem::path& path) const {
+    py::gil_scoped_release release;
+    index_.save(path.string());
+  }
+  static PyMultiVectorIndex load(const std::filesystem::path& path) {
+    py::gil_scoped_release release;
+    return PyMultiVectorIndex(epzero::MultiVectorIndex::load(path.string()));
+  }
+  const epzero::MultiVectorIndex& raw() const noexcept { return index_; }
+
+ private:
+  epzero::MultiVectorIndex index_;
+};
+
+class PyBinaryIndex {
+ public:
+  PyBinaryIndex(std::size_t dim_bits, std::size_t M, std::size_t ef_construction, std::uint64_t seed)
+      : index_({.dim_bits = dim_bits, .M = M, .ef_construction = ef_construction, .seed = seed}) {}
+  explicit PyBinaryIndex(epzero::BinaryIndex idx) : index_(std::move(idx)) {}
+
+  void add_bits(const Uint8Array& data, const py::object& labels) {
+    const std::size_t bs = index_.byte_size();
+    std::size_t n = 0;
+    if (data.ndim() == 1 && static_cast<std::size_t>(data.shape(0)) == bs) {
+      n = 1;
+    } else if (data.ndim() == 2 && static_cast<std::size_t>(data.shape(1)) == bs) {
+      n = static_cast<std::size_t>(data.shape(0));
+    } else {
+      throw std::invalid_argument("expected uint8 array of shape (n, " + std::to_string(bs) + ")");
+    }
+    const auto ids = labels_of(labels, n, index_.size());
+    const std::uint8_t* ptr = data.data();
+    py::gil_scoped_release release;
+    for (std::size_t i = 0; i < n; ++i) index_.add_bits(ids[i], ptr + i * bs, bs);
+  }
+
+  void add_float(const FloatArray& data, const py::object& labels) {
+    std::size_t n = 0;
+    const float* rows = rows_of(data, index_.dim_bits(), n);
+    const auto ids = labels_of(labels, n, index_.size());
+    py::gil_scoped_release release;
+    for (std::size_t i = 0; i < n; ++i) index_.add_float(ids[i], rows + i * index_.dim_bits(), index_.dim_bits());
+  }
+
+  void add_int8(const Int8Array& data, const py::object& labels) {
+    const std::size_t d = index_.dim_bits();
+    std::size_t n = 0;
+    if (data.ndim() == 1 && static_cast<std::size_t>(data.shape(0)) == d) {
+      n = 1;
+    } else if (data.ndim() == 2 && static_cast<std::size_t>(data.shape(1)) == d) {
+      n = static_cast<std::size_t>(data.shape(0));
+    } else {
+      throw std::invalid_argument("expected int8 array of shape (n, " + std::to_string(d) + ")");
+    }
+    const auto ids = labels_of(labels, n, index_.size());
+    const std::int8_t* ptr = data.data();
+    py::gil_scoped_release release;
+    for (std::size_t i = 0; i < n; ++i) index_.add_int8(ids[i], ptr + i * d, d);
+  }
+
+  bool remove(std::uint64_t label) { return index_.remove(label); }
+
+  py::tuple search_bits(const Uint8Array& queries, std::size_t k, std::size_t ef, const py::object& filter) const {
+    const std::size_t bs = index_.byte_size();
+    std::size_t n = 0;
+    if (queries.ndim() == 1 && static_cast<std::size_t>(queries.shape(0)) == bs) {
+      n = 1;
+    } else if (queries.ndim() == 2 && static_cast<std::size_t>(queries.shape(1)) == bs) {
+      n = static_cast<std::size_t>(queries.shape(0));
+    } else {
+      throw std::invalid_argument("expected uint8 query array of shape (n, " + std::to_string(bs) + ")");
+    }
+    std::vector<std::uint64_t> allowed;
+    const bool has_filter = !filter.is_none();
+    if (has_filter) {
+      const auto arr = filter.cast<LabelArray>();
+      allowed.resize(static_cast<std::size_t>(arr.shape(0)));
+      for (std::size_t i = 0; i < allowed.size(); ++i) allowed[i] = static_cast<std::uint64_t>(arr.data()[i]);
+    }
+    LabelArray labels({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
+    FloatArray distances({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
+    std::int64_t* ol = labels.mutable_data();
+    float* od = distances.mutable_data();
+    const std::uint8_t* qptr = queries.data();
+    {
+      py::gil_scoped_release release;
+      for (std::size_t q = 0; q < n; ++q) {
+        const auto res = has_filter
+                             ? index_.search_filtered_bits(qptr + q * bs, bs, k, allowed.data(), allowed.size(), ef)
+                             : index_.search_bits(qptr + q * bs, bs, k, ef);
+        for (std::size_t i = 0; i < k; ++i) {
+          ol[q * k + i] = i < res.size() ? static_cast<std::int64_t>(res[i].label) : -1;
+          od[q * k + i] = i < res.size() ? res[i].distance : std::numeric_limits<float>::infinity();
+        }
+      }
+    }
+    return py::make_tuple(labels, distances);
+  }
+
+  py::tuple search_float(const FloatArray& queries, std::size_t k, std::size_t ef) const {
+    return batch_search(queries, index_.dim_bits(), k, 1,
+                        [&](const float* q, std::size_t kk) { return index_.search_float(q, index_.dim_bits(), kk, ef); });
+  }
+
+  void save(const std::filesystem::path& path) const {
+    py::gil_scoped_release release;
+    index_.save(path.string());
+  }
+  static PyBinaryIndex load(const std::filesystem::path& path) {
+    py::gil_scoped_release release;
+    return PyBinaryIndex(epzero::BinaryIndex::load(path.string()));
+  }
+  const epzero::BinaryIndex& raw() const noexcept { return index_; }
+
+ private:
+  epzero::BinaryIndex index_;
+};
+
+class PyGpuIndex {
+ public:
+  PyGpuIndex(std::size_t dim, const std::string& metric, bool use_fp16, int device_id)
+      : index_(dim, parse_metric(metric), use_fp16, device_id) {}
+
+  void add(const FloatArray& data, const py::object& labels) {
+    std::size_t n = 0;
+    const float* rows = rows_of(data, index_.dim(), n);
+    std::vector<std::uint64_t> ids;
+    const std::uint64_t* lbl_ptr = nullptr;
+    if (!labels.is_none()) {
+      ids = labels_of(labels, n, index_.size());
+      lbl_ptr = ids.data();
+    }
+    py::gil_scoped_release release;
+    index_.add_batch(lbl_ptr, rows, n);
+  }
+
+  py::tuple search(const FloatArray& queries, std::size_t k, const py::object& allowed_mask) const {
+    std::size_t n = 0;
+    const float* rows = rows_of(queries, index_.dim(), n);
+    const std::uint8_t* mask_ptr = nullptr;
+    Uint8Array mask_arr;
+    if (!allowed_mask.is_none()) {
+      mask_arr = allowed_mask.cast<Uint8Array>();
+      if (mask_arr.ndim() != 1 || static_cast<std::size_t>(mask_arr.shape(0)) != index_.size()) {
+        throw std::invalid_argument("allowed_mask must be 1-D uint8 array of length len(index)");
+      }
+      mask_ptr = mask_arr.data();
+    }
+    LabelArray labels({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
+    FloatArray distances({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
+    std::vector<std::uint64_t> ulabels(n * k);
+    {
+      py::gil_scoped_release release;
+      index_.search_batch(rows, n, k, ulabels.data(), distances.mutable_data(), mask_ptr);
+    }
+    std::int64_t* ol = labels.mutable_data();
+    for (std::size_t i = 0; i < n * k; ++i) {
+      ol[i] = ulabels[i] == std::numeric_limits<std::uint64_t>::max() ? -1 : static_cast<std::int64_t>(ulabels[i]);
+    }
+    return py::make_tuple(labels, distances);
+  }
+
+  const epzero::GpuIndex& raw() const noexcept { return index_; }
+
+ private:
+  epzero::GpuIndex index_;
+};
+
+class PyGpuHnswIndex {
+ public:
+  explicit PyGpuHnswIndex(std::unique_ptr<epzero::GpuHnswIndex> idx) : index_(std::move(idx)) {}
+
+  static PyGpuHnswIndex from_index(const Index& cpu_index, bool use_fp16, int device_id) {
+    py::gil_scoped_release release;
+    const auto lock = cpu_index.reading();
+    return PyGpuHnswIndex(epzero::GpuHnswIndex::from_index(cpu_index.raw(), use_fp16, device_id));
+  }
+
+  py::tuple search(const FloatArray& queries, std::size_t k, std::size_t ef) const {
+    std::size_t n = 0;
+    const float* rows = rows_of(queries, index_->dim(), n);
+    LabelArray labels({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
+    FloatArray distances({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
+    std::vector<std::uint64_t> ulabels(n * k);
+    {
+      py::gil_scoped_release release;
+      index_->search_batch(rows, n, k, ef, ulabels.data(), distances.mutable_data());
+    }
+    std::int64_t* ol = labels.mutable_data();
+    for (std::size_t i = 0; i < n * k; ++i) {
+      ol[i] = ulabels[i] == std::numeric_limits<std::uint64_t>::max() ? -1 : static_cast<std::int64_t>(ulabels[i]);
+    }
+    return py::make_tuple(labels, distances);
+  }
+
+  const epzero::GpuHnswIndex& raw() const noexcept { return *index_; }
+
+ private:
+  std::unique_ptr<epzero::GpuHnswIndex> index_;
+};
+
 }  // namespace
 
 PYBIND11_MODULE(_core, m) {
@@ -984,6 +1575,24 @@ PYBIND11_MODULE(_core, m) {
         "SIMD instruction set used by the distance kernels on this CPU");
   m.def("machine", &epzero::machine_name,
         "This CPU's model and SIMD level: what machine-specific settings (prefetching) are measured on.");
+  m.def("gpu_available", &epzero::gpu_available,
+        "True if Epzero was compiled with CUDA support and a CUDA-capable GPU is usable.");
+  m.def("gpu_device_count", &epzero::gpu_device_count, "Number of available CUDA GPU devices.");
+  m.def(
+      "gpu_device_info",
+      [](int device_id) {
+        const auto info = epzero::gpu_device_info(device_id);
+        py::dict d;
+        d["device_id"] = info.device_id;
+        d["name"] = info.name;
+        d["total_vram_bytes"] = info.total_vram_bytes;
+        d["free_vram_bytes"] = info.free_vram_bytes;
+        d["sm_major"] = info.sm_major;
+        d["sm_minor"] = info.sm_minor;
+        d["multiprocessors"] = info.multiprocessors;
+        return d;
+      },
+      py::arg("device_id") = 0, "Hardware properties and VRAM availability for a CUDA GPU.");
 
   m.def(
       "_plan_auto",
@@ -1148,6 +1757,21 @@ PYBIND11_MODULE(_core, m) {
       .def("level", [](const Index& self, std::uint64_t label) { const auto lock = self.reading(); return self.raw().level_of(label); })
       .def("neighbors", [](const Index& self, std::uint64_t label, int layer) { const auto lock = self.reading(); return self.raw().neighbors_of(label, layer); },
            py::arg("label"), py::arg("layer") = 0)
+      .def("add_int8", &Index::add_int8, py::arg("data"), py::arg("labels") = py::none(),
+           py::arg("scale") = 1.0f / 127.0f, py::arg("threads") = 0,
+           "Directly ingests int8 quantized embeddings (scaled by `scale`).")
+      .def("build_payload_links", &Index::build_payload_links, py::arg("groups"), py::arg("m_per_node") = 8,
+           py::arg("threads") = 0,
+           "Builds Qdrant-style intra-group shortcut edges across label groups for fast 0.5-10% filtered search.")
+      .def("clear_payload_links", &Index::clear_payload_links, "Removes payload-aware shortcut edges.")
+      .def_property_readonly("payload_link_count",
+                             [](const Index& self) { const auto lock = self.reading(); return self.raw().payload_link_count(); })
+      .def("to_gpu",
+           [](const Index& self, bool use_fp16, int device_id) {
+             return PyGpuHnswIndex::from_index(self, use_fp16, device_id);
+           },
+           py::arg("use_fp16") = true, py::arg("device_id") = 0,
+           "Uploads this HNSW index to VRAM for CAGRA-style warp-cooperative GPU batch search.")
       .def("__contains__", [](const Index& self, std::uint64_t label) { const auto lock = self.reading(); return self.raw().contains(label); })
       .def("__len__", [](const Index& self) { const auto lock = self.reading(); return self.raw().live_count(); })
       .def("__repr__", [](const Index& self) {
@@ -1192,13 +1816,25 @@ PYBIND11_MODULE(_core, m) {
       .def(py::init<>())
       .def("set", &Metadata::set, py::arg("label"), py::arg("fields"),
            "Sets `label`'s fields from a dict, replacing any it had.")
+      .def("patch", &Metadata::patch, py::arg("label"), py::arg("updates") = py::dict(),
+           py::arg("unset") = std::vector<std::string>{},
+           "Partially updates `label`'s fields without erasing untouched fields; `unset` removes named fields.")
       .def("set_many", &Metadata::set_many, py::arg("labels"), py::arg("rows"),
            "Sets many labels' fields: rows is a list of dicts, one per label (labels None: 0..n-1).")
       .def("remove", &Metadata::remove, py::arg("label"), "Forgets `label`; returns False if it had no fields.")
-      .def("select", &Metadata::select, py::arg("where"),
-           "Labels whose fields meet every entry of `where`, sorted: {field: value} for equality,\n"
-           "{field: [values]} for any of them, or {field: {op: x}} with $eq, $ne, $in, $nin, $gt, $gte,\n"
-           "$lt, $lte or $exists. Integers and floats compare as numbers.")
+      .def("enable_trigram_index", &Metadata::enable_trigram_index, py::arg("field"),
+           "Enables a 3-gram inverted index on `field` for sublinear $contains substring queries.")
+      .def("has_trigram_index", &Metadata::has_trigram_index, py::arg("field"),
+           "True if `field` has an active trigram index.")
+      .def("select", &Metadata::select, py::arg("where") = py::dict(),
+           "Labels matching `where`, sorted: {field: value}, {field: [values]}, {field: {op: x}} with\n"
+           "$eq, $ne, $in, $nin, $gt, $gte, $lt, $lte, $exists (True/False), $prefix, $contains, $icase,\n"
+           "or compound boolean keys $and, $or, $not.")
+      .def("count", &Metadata::count, py::arg("where") = py::dict(), "Number of labels matching `where`.")
+      .def("facets", &Metadata::facets, py::arg("field"), py::arg("where") = py::dict(), py::arg("limit") = 0,
+           "Value frequency counts [(value, count), ...] for `field` across labels matching `where`.")
+      .def("stats", &Metadata::stats, py::arg("field"), py::arg("where") = py::dict(),
+           "Numeric summary {count, min, max, sum, avg} for `field` across labels matching `where`.")
       .def("get", &Metadata::get, py::arg("label"), "`label`'s fields as a dict ({} if none).")
       .def("save", &Metadata::save, py::arg("path"))
       .def_static("load", &Metadata::load, py::arg("path"))
@@ -1310,16 +1946,118 @@ PYBIND11_MODULE(_core, m) {
       .def("upsert", &Database::upsert, py::arg("data"), py::arg("labels") = py::none(), py::arg("threads") = 0)
       .def("remove", &Database::remove, py::arg("label"))
       .def("search", &Database::search, py::arg("queries"), py::arg("k") = 10, py::arg("ef") = 64,
-           py::arg("rerank") = 0, py::arg("rerank_z") = 0.0f, py::arg("patience") = 0, py::arg("threads") = 1)
+           py::arg("rerank") = 0, py::arg("rerank_z") = 0.0f, py::arg("patience") = 0, py::arg("threads") = 1,
+           py::arg("filter") = py::none(), py::arg("strategy") = "auto",
+           "Zero-allocation batch search (optionally filtered by a 1-D sequence of allowed labels).")
+      .def("compact", &Database::compact, py::arg("threads") = 0, py::arg("shrink_capacity") = false,
+           "Online compaction: rebuilds without tombstones off the read lock, swaps atomically, and checkpoints.")
+      .def("health", &Database::health, py::arg("threads") = 0,
+           "Index health diagnostics: live/deleted counts, growth, nav variance, code error, and advice.")
+      .def("refine_links", &Database::refine_links, py::arg("threads") = 0, py::arg("ef") = 0,
+           py::arg("first") = 0, py::arg("around") = false,
+           "Reconnect graph links (optionally from `first` onward / `around` them) to repair arrival bias, then checkpoint.")
+      .def("set_extra_backlinks", &Database::set_extra_backlinks, py::arg("count"),
+           "Link each future insertion from `count` nearby nodes it did not choose (arrival-bias mitigation).")
+      .def("get_vector", &Database::get_vector, py::arg("label"),
+           "Stored vector for `label` as a float32 array, or None if absent.")
       .def("flush", &Database::flush, "Make every write so far durable (group commit).")
       .def("checkpoint", &Database::checkpoint, "Snapshot the index and truncate the log.")
       .def("recovery", &Database::recovery, "What the last open() recovered.")
+      .def_property_readonly("dim", [](const Database& self) { return self.raw().index().params().dim; })
+      .def_property_readonly("deleted_count", [](const Database& self) { return self.raw().deleted_count(); })
+      .def_property_readonly("memory_bytes", [](const Database& self) { return self.raw().memory_bytes(); })
       .def_property_readonly("capacity", [](const Database& self) { return self.raw().index().params().max_elements; })
       .def_property_readonly("params", [](const Database& self) { return params_dict(self.raw().index().params()); })
-      .def("__contains__", [](const Database& self, std::uint64_t label) { return self.raw().index().contains(label); })
+      .def("__contains__", [](const Database& self, std::uint64_t label) { return self.raw().contains(label); })
       .def("__len__", [](const Database& self) { return self.raw().size(); })
       .def("__repr__", [](const Database& self) {
         return "<epzero.Database: " + grouped(self.raw().size()) + " vectors, last log record " + std::to_string(self.raw().last_lsn()) + ">";
       })
       .def_property_readonly("last_lsn", [](const Database& self) { return self.raw().last_lsn(); });
+
+  py::class_<PySparseIndex>(m, "SparseIndex",
+                            "Native learned sparse vector index (SPLADE / BGE-M3 / BM42) with Block-Max WAND pruning.")
+      .def(py::init<>())
+      .def("add", &PySparseIndex::add, py::arg("label"), py::arg("indices"), py::arg("values"),
+           "Indexes sparse vector (indices, values) under `label`.")
+      .def("remove", &PySparseIndex::remove, py::arg("label"))
+      .def("search", &PySparseIndex::search, py::arg("indices"), py::arg("values"), py::arg("k") = 10,
+           py::arg("filter") = py::none(), "Returns (labels, scores) maximizing sparse dot product.")
+      .def("compact", &PySparseIndex::compact)
+      .def_property_readonly("storage_stats", &PySparseIndex::storage_stats)
+      .def("save", &PySparseIndex::save, py::arg("path"))
+      .def_static("load", &PySparseIndex::load, py::arg("path"))
+      .def("__len__", &PySparseIndex::size)
+      .def("__contains__", &PySparseIndex::contains)
+      .def("__repr__", [](const PySparseIndex& self) {
+        return "<epzero.SparseIndex: " + grouped(self.size()) + " documents>";
+      });
+
+  py::class_<PyMultiVectorIndex>(m, "MultiVectorIndex",
+                                 "Native multi-vector late-interaction (ColBERT / ColPali MaxSim) index.")
+      .def(py::init<std::size_t, const std::string&, bool>(), py::arg("dim"), py::arg("metric") = "cosine",
+           py::arg("quantize_sq8") = false)
+      .def("add", &PyMultiVectorIndex::add, py::arg("label"), py::arg("tokens"),
+           "Stores token embeddings (n_tokens, dim) for `label`.")
+      .def("remove", &PyMultiVectorIndex::remove, py::arg("label"))
+      .def("score", &PyMultiVectorIndex::score, py::arg("label"), py::arg("query_tokens"))
+      .def("search", &PyMultiVectorIndex::search, py::arg("query_tokens"), py::arg("k") = 10,
+           py::arg("candidate_docs") = 0, py::arg("filter") = py::none(),
+           "MaxSim search returning (labels, scores). Pass filter=labels for 2nd-stage ColBERT reranking.")
+      .def("save", &PyMultiVectorIndex::save, py::arg("path"))
+      .def_static("load", &PyMultiVectorIndex::load, py::arg("path"))
+      .def_property_readonly("dim", [](const PyMultiVectorIndex& self) { return self.raw().dim(); })
+      .def_property_readonly("metric", [](const PyMultiVectorIndex& self) { return std::string(epzero::to_string(self.raw().metric())); })
+      .def_property_readonly("quantize_sq8", [](const PyMultiVectorIndex& self) { return self.raw().quantize_sq8(); })
+      .def_property_readonly("total_tokens", [](const PyMultiVectorIndex& self) { return self.raw().total_tokens(); })
+      .def("__len__", [](const PyMultiVectorIndex& self) { return self.raw().size(); })
+      .def("__contains__", [](const PyMultiVectorIndex& self, std::uint64_t label) { return self.raw().contains(label); })
+      .def("__repr__", [](const PyMultiVectorIndex& self) {
+        return "<epzero.MultiVectorIndex: " + grouped(self.raw().size()) + " docs, " +
+               grouped(self.raw().total_tokens()) + " tokens>";
+      });
+
+  py::class_<PyBinaryIndex>(m, "BinaryIndex",
+                            "Native bit-packed binary HNSW index (32x compression, hardware POPCNT Hamming distance).")
+      .def(py::init<std::size_t, std::size_t, std::size_t, std::uint64_t>(), py::arg("dim_bits"), py::arg("M") = 16,
+           py::arg("ef_construction") = 128, py::arg("seed") = 42)
+      .def("add_bits", &PyBinaryIndex::add_bits, py::arg("data"), py::arg("labels") = py::none())
+      .def("add_float", &PyBinaryIndex::add_float, py::arg("data"), py::arg("labels") = py::none())
+      .def("add_int8", &PyBinaryIndex::add_int8, py::arg("data"), py::arg("labels") = py::none())
+      .def("remove", &PyBinaryIndex::remove, py::arg("label"))
+      .def("search_bits", &PyBinaryIndex::search_bits, py::arg("queries"), py::arg("k") = 10, py::arg("ef") = 64,
+           py::arg("filter") = py::none())
+      .def("search_float", &PyBinaryIndex::search_float, py::arg("queries"), py::arg("k") = 10, py::arg("ef") = 64)
+      .def("save", &PyBinaryIndex::save, py::arg("path"))
+      .def_static("load", &PyBinaryIndex::load, py::arg("path"))
+      .def_property_readonly("dim_bits", [](const PyBinaryIndex& self) { return self.raw().dim_bits(); })
+      .def_property_readonly("byte_size", [](const PyBinaryIndex& self) { return self.raw().byte_size(); })
+      .def("__len__", [](const PyBinaryIndex& self) { return self.raw().size(); })
+      .def("__contains__", [](const PyBinaryIndex& self, std::uint64_t label) { return self.raw().contains(label); })
+      .def("__repr__", [](const PyBinaryIndex& self) {
+        return "<epzero.BinaryIndex: " + grouped(self.raw().size()) + " vectors of " +
+               std::to_string(self.raw().dim_bits()) + " bits>";
+      });
+
+  py::class_<PyGpuIndex>(m, "GpuIndex",
+                         "CUDA VRAM-resident FP32/FP16 Tensor-Core exact batch search index.")
+      .def(py::init<std::size_t, const std::string&, bool, int>(), py::arg("dim"), py::arg("metric") = "l2",
+           py::arg("use_fp16") = false, py::arg("device_id") = 0)
+      .def("add", &PyGpuIndex::add, py::arg("data"), py::arg("labels") = py::none())
+      .def("search", &PyGpuIndex::search, py::arg("queries"), py::arg("k") = 10, py::arg("allowed_mask") = py::none())
+      .def_property_readonly("dim", [](const PyGpuIndex& self) { return self.raw().dim(); })
+      .def_property_readonly("metric", [](const PyGpuIndex& self) { return std::string(epzero::to_string(self.raw().metric())); })
+      .def_property_readonly("use_fp16", [](const PyGpuIndex& self) { return self.raw().use_fp16(); })
+      .def_property_readonly("vram_bytes", [](const PyGpuIndex& self) { return self.raw().vram_bytes(); })
+      .def("__len__", [](const PyGpuIndex& self) { return self.raw().size(); });
+
+  py::class_<PyGpuHnswIndex>(m, "GpuHnswIndex",
+                             "CUDA VRAM-resident CAGRA-style warp-cooperative GPU HNSW graph index.")
+      .def_static("from_index", &PyGpuHnswIndex::from_index, py::arg("index"), py::arg("use_fp16") = true,
+                  py::arg("device_id") = 0)
+      .def("search", &PyGpuHnswIndex::search, py::arg("queries"), py::arg("k") = 10, py::arg("ef") = 64)
+      .def_property_readonly("dim", [](const PyGpuHnswIndex& self) { return self.raw().dim(); })
+      .def_property_readonly("use_fp16", [](const PyGpuHnswIndex& self) { return self.raw().use_fp16(); })
+      .def_property_readonly("vram_bytes", [](const PyGpuHnswIndex& self) { return self.raw().vram_bytes(); })
+      .def("__len__", [](const PyGpuHnswIndex& self) { return self.raw().size(); });
 }
