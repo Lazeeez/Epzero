@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.1 (2026-12-08)
+
+Patch release on top of `1.2.0`:
+
+- **Exact Block-Max WAND cursor skip bound (`engine/src/sparse.cpp`):** Clamped `SparseIndex` BMW block skips to
+  `min(block_end + 1, cursors[pivot + 1].doc())` with a `1e-5f` float-associativity guard so high-scoring documents
+  activated by term `pivot + 1` inside the same block are never skipped, verified with a 20-query random stress test
+  across x86-64, ARM64, Windows, macOS, and WebAssembly.
+- **Top-level `epzero.EpzeroServer` export (`engine/python/epzero/__init__.py`):** Exported `EpzeroServer` directly
+  from `epzero` cleanly without circular import.
+
 ## 1.2.0 (2026-12-07)
 
 Major engineering and feature release (backward-compatible snapshot & metadata binary formats):
