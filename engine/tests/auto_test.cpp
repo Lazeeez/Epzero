@@ -212,8 +212,9 @@ TEST(Auto, CodeBitsFixedOrMeasured) {
   EXPECT_THROW(plan_auto(data.base.data.data(), n, dim, bad), std::invalid_argument);
 }
 
-// measure_code_bits where the widths want different direction counts (here 8 bits none, 4 bits 96): each
-// width is built on a sample with its own count and timed, the winner is built, and the reason names both arms.
+// measure_code_bits where the widths want different direction counts (here 8 bits none, 4 bits 96): 8 bits on
+// the 8-bit rule's count and 4 bits on both counts are built on a sample and timed, the winner is built, and
+// the reason names every arm.
 TEST(Auto, MeasuredCodeBitsTriesEachWidthOnItsOwnDirections) {
   constexpr std::size_t n = 24000;
   constexpr std::size_t dim = 256;
@@ -232,12 +233,49 @@ TEST(Auto, MeasuredCodeBitsTriesEachWidthOnItsOwnDirections) {
   const auto index = build_auto(data.data(), nullptr, n, dim, measure);
   const std::string reason = why(index->profile(), "code_bits");
   EXPECT_NE(reason.find("8 bits on " + std::to_string(nav8) + " directions"), std::string::npos) << reason;
+  EXPECT_NE(reason.find("4 bits on " + std::to_string(nav8) + " directions"), std::string::npos) << reason;
   EXPECT_NE(reason.find("4 bits on " + std::to_string(nav4) + " directions"), std::string::npos) << reason;
   ASSERT_TRUE(reason[0] == '4' || reason[0] == '8') << reason;
   const bool four_bits = reason[0] == '4';
   EXPECT_EQ(index->params().code_bits, four_bits ? 4u : 8u);
-  EXPECT_EQ(index->params().nav_dim, four_bits ? nav4 : nav8);
+  const std::size_t nav = index->params().nav_dim;
+  EXPECT_TRUE(nav == nav8 || (four_bits && nav == nav4)) << nav;
+  EXPECT_NE(why(index->profile(), "nav_dim").find("from the code_bits trial"), std::string::npos)
+      << why(index->profile(), "nav_dim");
   EXPECT_GE(index->profile().recall_measured, 0.95f);
+}
+
+// code_bits fixed to 4 where the 4-bit and 8-bit rules' counts differ: 4-bit walks on both are built on a
+// sample and timed, and the faster count is built (Simple Wikipedia: the 4-bit rule's 1248 directions cost more
+// to project each query on than they saved). Not when nav_dim is fixed.
+TEST(Auto, FourBitWalksTimeBothDirectionCounts) {
+  constexpr std::size_t n = 24000;
+  constexpr std::size_t dim = 256;
+  std::mt19937_64 rng(45);
+  std::normal_distribution<float> normal;
+  std::vector<float> data(n * dim);
+  for (std::size_t i = 0; i < data.size(); ++i) data[i] = normal(rng) * (i % dim < 100 ? 1.0f : 0.05f);
+  AutoOptions four;
+  four.fixed.code_bits = 4;
+  const std::size_t nav8 = plan_auto(data.data(), n, dim, AutoOptions{}).params.nav_dim;
+  const std::size_t nav4 = plan_auto(data.data(), n, dim, four).params.nav_dim;
+  ASSERT_NE(nav8, nav4);
+
+  const auto index = build_auto(data.data(), nullptr, n, dim, four);
+  EXPECT_EQ(index->params().code_bits, 4u);
+  const std::size_t nav = index->params().nav_dim;
+  EXPECT_TRUE(nav == nav8 || nav == nav4) << nav;
+  const std::string reason = why(index->profile(), "nav_dim");
+  EXPECT_EQ(reason.rfind("4-bit walks on the 4-bit and 8-bit rules' counts: the fastest", 0), 0u) << reason;
+  EXPECT_NE(reason.find(std::to_string(nav8) + ": "), std::string::npos) << reason;
+  EXPECT_NE(reason.find(std::to_string(nav4) + ": "), std::string::npos) << reason;
+  EXPECT_GE(index->profile().recall_measured, 0.95f);
+
+  four.fixed.nav_dim = nav4;
+  four.fixed.ef = 64;
+  const auto fixed = build_auto(data.data(), nullptr, n, dim, four);
+  EXPECT_EQ(fixed->params().nav_dim, nav4);
+  EXPECT_EQ(why(fixed->profile(), "nav_dim"), "set by you");
 }
 
 // The direction-count trial: a count among its candidates (none, 128 = dim / 2, the rule's), chosen with
