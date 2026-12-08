@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -60,11 +61,17 @@ class MultiVectorIndex {
   std::size_t size() const;
   std::size_t total_tokens() const;
   bool contains(std::uint64_t label) const;
+  bool has_centroid_index() const;
+
+  // Returns a fresh compacted copy (reclaiming hash table slack and centroid HNSW tombstones).
+  MultiVectorIndex compacted() const;
 
   void save(const std::string& path) const;
   static MultiVectorIndex load(const std::string& path);
 
  private:
+  static constexpr std::size_t kCentroidHnswThreshold = 128;
+
   struct DocEntry {
     std::uint64_t label = 0;
     std::size_t n_tokens = 0;
@@ -74,6 +81,8 @@ class MultiVectorIndex {
     std::vector<float> centroid;   // mean token vector (unit-normalized if Cosine) for stage-1 pruning
   };
 
+  void rebuild_centroid_index_locked();
+  void upsert_centroid_locked(std::uint64_t label, const float* centroid);
   float maxsim_doc_locked(const DocEntry& doc, const float* q_tokens, std::size_t n_q,
                           const std::int8_t* q_int8, const float* q_scales, const float* q_sums) const noexcept;
   void prepare_queries(const float* query_tokens, std::size_t n_q, std::vector<float>& q_norm,
@@ -87,6 +96,7 @@ class MultiVectorIndex {
   Sq8IntDotX4Fn sq8_dot_x4_ = nullptr;
   mutable std::shared_mutex lock_;
   std::unordered_map<std::uint64_t, DocEntry> docs_;
+  std::unique_ptr<HnswIndex> centroid_index_;
   std::size_t total_tokens_ = 0;
 };
 

@@ -77,6 +77,7 @@ MultiVectorIndex::MultiVectorIndex(MultiVectorIndex&& other) noexcept
       sq8_dot_x4_(other.sq8_dot_x4_) {
   std::unique_lock lock(other.lock_);
   docs_ = std::move(other.docs_);
+  centroid_index_ = std::move(other.centroid_index_);
   total_tokens_ = other.total_tokens_;
   other.total_tokens_ = 0;
 }
@@ -90,10 +91,46 @@ MultiVectorIndex& MultiVectorIndex::operator=(MultiVectorIndex&& other) noexcept
     sq8_dot_ = other.sq8_dot_;
     sq8_dot_x4_ = other.sq8_dot_x4_;
     docs_ = std::move(other.docs_);
+    centroid_index_ = std::move(other.centroid_index_);
     total_tokens_ = other.total_tokens_;
     other.total_tokens_ = 0;
   }
   return *this;
+}
+
+void MultiVectorIndex::rebuild_centroid_index_locked() {
+  if (docs_.size() < kCentroidHnswThreshold) {
+    centroid_index_.reset();
+    return;
+  }
+  HnswParams hp;
+  hp.dim = options_.dim;
+  hp.metric = options_.metric;
+  hp.max_elements = std::max<std::size_t>(docs_.size() * 2, 1024);
+  hp.M = 16;
+  hp.ef_construction = 100;
+  hp.seed = 42;
+  auto idx = std::make_unique<HnswIndex>(hp);
+  for (const auto& [lbl, doc] : docs_) {
+    idx->add(lbl, doc.centroid.data());
+  }
+  centroid_index_ = std::move(idx);
+}
+
+void MultiVectorIndex::upsert_centroid_locked(std::uint64_t label, const float* centroid) {
+  if (!centroid_index_) {
+    if (docs_.size() >= kCentroidHnswThreshold) {
+      rebuild_centroid_index_locked();
+    }
+    return;
+  }
+  if (centroid_index_->contains(label)) {
+    centroid_index_->remove(label);
+  }
+  if (centroid_index_->size() >= centroid_index_->params().max_elements) {
+    centroid_index_->reserve(std::max<std::size_t>(centroid_index_->params().max_elements * 2, docs_.size() + 1024));
+  }
+  centroid_index_->add(label, centroid);
 }
 
 void MultiVectorIndex::add(std::uint64_t label, const float* tokens, std::size_t n_tokens) {
@@ -159,8 +196,10 @@ void MultiVectorIndex::add(std::uint64_t label, const float* tokens, std::size_t
   if (const auto it = docs_.find(label); it != docs_.end()) {
     total_tokens_ -= it->second.n_tokens;
     it->second = std::move(entry);
+    upsert_centroid_locked(label, it->second.centroid.data());
   } else {
-    docs_.emplace(label, std::move(entry));
+    auto [ins, _] = docs_.emplace(label, std::move(entry));
+    upsert_centroid_locked(label, ins->second.centroid.data());
   }
   total_tokens_ += n_tokens;
 }
@@ -171,6 +210,14 @@ bool MultiVectorIndex::remove(std::uint64_t label) {
   if (it == docs_.end()) return false;
   total_tokens_ -= it->second.n_tokens;
   docs_.erase(it);
+  if (centroid_index_) {
+    centroid_index_->remove(label);
+    if (docs_.size() < kCentroidHnswThreshold / 2) {
+      centroid_index_.reset();
+    } else if (centroid_index_->deleted_count() >= 512 && centroid_index_->deleted_count() > centroid_index_->live_count()) {
+      rebuild_centroid_index_locked();
+    }
+  }
   return true;
 }
 
@@ -310,26 +357,40 @@ std::vector<SearchResult> MultiVectorIndex::search(const float* query_tokens, st
 
   std::vector<const DocEntry*> candidates;
   if (candidate_docs > 0 && candidate_docs < docs_.size()) {
-    // Stage 1: coarse centroid sum-dot prefilter.
+    // Stage 1: sublinear HNSW centroid search when corpus >= threshold, else flat centroid prefilter.
     const std::size_t d = options_.dim;
     std::vector<float> q_mean(d, 0.0f);
     for (std::size_t qi = 0; qi < n_query_tokens; ++qi) {
       for (std::size_t i = 0; i < d; ++i) q_mean[i] += q_norm[qi * d + i];
     }
-    std::vector<std::pair<float, const DocEntry*>> coarse;
-    coarse.reserve(docs_.size());
-    for (const auto& [label, doc] : docs_) {
-      const float s = 1.0f - ip_fn_(q_mean.data(), doc.centroid.data(), d);
-      coarse.emplace_back(s, &doc);
-    }
     const std::size_t take = std::max(k, candidate_docs);
-    if (take < coarse.size()) {
-      std::nth_element(coarse.begin(), coarse.begin() + static_cast<std::ptrdiff_t>(take), coarse.end(),
-                       [](const auto& a, const auto& b) { return a.first > b.first; });
-      coarse.resize(take);
+    if (centroid_index_) {
+      if (options_.metric == Metric::Cosine) {
+        normalize_into(q_mean.data(), q_mean.data(), d);
+      }
+      const SearchOptions sopt{.ef = std::max<std::size_t>(take * 2, 64)};
+      const auto hits = centroid_index_->search(q_mean.data(), take, sopt);
+      candidates.reserve(hits.size());
+      for (const auto& h : hits) {
+        if (const auto it = docs_.find(h.label); it != docs_.end()) {
+          candidates.push_back(&it->second);
+        }
+      }
+    } else {
+      std::vector<std::pair<float, const DocEntry*>> coarse;
+      coarse.reserve(docs_.size());
+      for (const auto& [label, doc] : docs_) {
+        const float s = 1.0f - ip_fn_(q_mean.data(), doc.centroid.data(), d);
+        coarse.emplace_back(s, &doc);
+      }
+      if (take < coarse.size()) {
+        std::nth_element(coarse.begin(), coarse.begin() + static_cast<std::ptrdiff_t>(take), coarse.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        coarse.resize(take);
+      }
+      candidates.reserve(coarse.size());
+      for (const auto& [s, ptr] : coarse) candidates.push_back(ptr);
     }
-    candidates.reserve(coarse.size());
-    for (const auto& [s, ptr] : coarse) candidates.push_back(ptr);
   } else {
     candidates.reserve(docs_.size());
     for (const auto& [label, doc] : docs_) candidates.push_back(&doc);
@@ -408,6 +469,23 @@ bool MultiVectorIndex::contains(std::uint64_t label) const {
   return docs_.contains(label);
 }
 
+bool MultiVectorIndex::has_centroid_index() const {
+  std::shared_lock lock(lock_);
+  return centroid_index_ != nullptr;
+}
+
+MultiVectorIndex MultiVectorIndex::compacted() const {
+  std::shared_lock lock(lock_);
+  MultiVectorIndex out(options_);
+  out.docs_.reserve(docs_.size());
+  for (const auto& [lbl, doc] : docs_) {
+    out.docs_.emplace(lbl, doc);
+    out.total_tokens_ += doc.n_tokens;
+  }
+  out.rebuild_centroid_index_locked();
+  return out;
+}
+
 void MultiVectorIndex::save(const std::string& path) const {
   std::shared_lock lock(lock_);
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -438,8 +516,13 @@ void MultiVectorIndex::save(const std::string& path) const {
 }
 
 MultiVectorIndex MultiVectorIndex::load(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) throw std::runtime_error("could not open multivector index: " + path);
+  const std::streamoff end_off = in.tellg();
+  if (end_off < 30) throw std::runtime_error("not an epzero multivector index file: " + path);
+  const std::uint64_t file_bytes = static_cast<std::uint64_t>(end_off);
+  in.seekg(0, std::ios::beg);
+
   char magic[8]{};
   if (!in.read(magic, sizeof(magic)) || std::memcmp(magic, kMagic, sizeof(kMagic)) != 0) {
     throw std::runtime_error("not an epzero multivector index file: " + path);
@@ -448,6 +531,7 @@ MultiVectorIndex MultiVectorIndex::load(const std::string& path) {
   if (version != kVersion) throw std::runtime_error("unsupported multivector index version");
   MultiVectorOptions opts;
   opts.dim = static_cast<std::size_t>(read_pod<std::uint64_t>(in));
+  if (opts.dim == 0 || opts.dim > 65536u) throw std::runtime_error("invalid dim in multivector index");
   const auto m_byte = read_pod<std::uint8_t>(in);
   if (m_byte > static_cast<std::uint8_t>(Metric::Cosine)) {
     throw std::runtime_error("invalid metric in multivector index");
@@ -455,7 +539,10 @@ MultiVectorIndex MultiVectorIndex::load(const std::string& path) {
   opts.metric = static_cast<Metric>(m_byte);
   opts.quantize_sq8 = read_pod<std::uint8_t>(in) != 0;
   const auto num_docs = read_pod<std::uint64_t>(in);
-  if (num_docs > kMaxDocs) throw std::runtime_error("multivector index exceeds document limit");
+  const std::uint64_t min_doc_bytes = 16u + static_cast<std::uint64_t>(opts.dim) * sizeof(float);
+  if (num_docs > kMaxDocs || num_docs > file_bytes / min_doc_bytes) {
+    throw std::runtime_error("multivector index exceeds document limit");
+  }
 
   MultiVectorIndex idx(opts);
   idx.docs_.reserve(static_cast<std::size_t>(num_docs));
@@ -487,6 +574,7 @@ MultiVectorIndex MultiVectorIndex::load(const std::string& path) {
     idx.total_tokens_ += doc.n_tokens;
     idx.docs_.emplace(doc.label, std::move(doc));
   }
+  idx.rebuild_centroid_index_locked();
   return idx;
 }
 

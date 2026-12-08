@@ -37,10 +37,23 @@ func main() {
 	cluster := flag.String("cluster", "epzero", "with -etcd: the cluster's name (its keys are under /epzero/<name>/)")
 	id := flag.String("id", "", "with -etcd: this router's name in the leader election (default: the host name)")
 	lease := flag.Int("lease", 5, "with -etcd: seconds a silent leader keeps the lead before another router takes over")
+	minISR := flag.Int("min-isr", 0, "minimum in-sync replicas required for writes (0 = primary fallback allowed; 1 = quorum 2/2)")
+	strictFailover := flag.Bool("strict-failover", false, "refuse to promote a lagging replica during primary failover")
+	nodeTLSCA := flag.String("node-tls-ca", "", "PEM CA certificate path for dialing epzero-node over gRPC TLS")
+	nodeTLSName := flag.String("node-tls-server-name", "", "optional TLS server name override when dialing epzero-node")
+	nodeAuthFile := flag.String("node-auth-token-file", "", "file holding the Bearer token for authenticating gRPC calls to epzero-node")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	cfg := router.Config{Shards: *shards, Dim: *dim, StatePath: *state, HedgeAfter: *hedge, Logger: log}
+	cfg := router.Config{
+		Shards:            *shards,
+		Dim:               *dim,
+		StatePath:         *state,
+		HedgeAfter:        *hedge,
+		Logger:            log,
+		MinInSyncReplicas: *minISR,
+		StrictFailover:    *strictFailover,
+	}
 	if *etcd != "" {
 		client, err := router.DialEtcd(strings.Split(*etcd, ","))
 		if err != nil {
@@ -54,13 +67,28 @@ func main() {
 			cfg.ID, _ = os.Hostname()
 		}
 	}
+	var nodeAuth string
+	if *nodeAuthFile != "" {
+		data, err := os.ReadFile(*nodeAuthFile)
+		if err != nil {
+			log.Error("reading node auth token", "err", err)
+			os.Exit(2)
+		}
+		nodeAuth = strings.TrimSpace(string(data))
+	}
 	for _, entry := range strings.Split(*nodes, ",") {
 		name, addr, ok := strings.Cut(strings.TrimSpace(entry), "=")
 		if !ok {
 			log.Error("bad -nodes entry, want name=host:port", "entry", entry)
 			os.Exit(2)
 		}
-		cfg.Nodes = append(cfg.Nodes, router.NodeConfig{Name: name, Addr: addr})
+		cfg.Nodes = append(cfg.Nodes, router.NodeConfig{
+			Name:          name,
+			Addr:          addr,
+			TLSCA:         *nodeTLSCA,
+			TLSServerName: *nodeTLSName,
+			AuthToken:     nodeAuth,
+		})
 	}
 	if *origins != "" {
 		cfg.AllowedOrigins = strings.Split(*origins, ",")

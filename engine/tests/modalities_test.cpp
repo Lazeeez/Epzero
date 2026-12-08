@@ -115,6 +115,17 @@ TEST(SparseIndex, BlockMaxWandMatchesBruteForceAndRoundTrips) {
   const auto got2 = loaded.search(q_idx.data(), q_val.data(), q_idx.size(), 15);
   ASSERT_EQ(got2.size(), got.size());
   for (std::size_t i = 0; i < got.size(); ++i) EXPECT_EQ(got2[i].label, got[i].label);
+
+  // Automatic dead-majority compaction trigger (>= 1024 slots, live * 2 <= slots).
+  SparseIndex churn;
+  std::uint32_t d0 = 7;
+  float v0 = 1.5f;
+  for (std::uint64_t i = 0; i < 1100; ++i) churn.add(i, &d0, &v0, 1);
+  for (std::uint64_t i = 0; i < 600; ++i) EXPECT_TRUE(churn.remove(i));
+  const auto st = churn.storage_stats();
+  EXPECT_EQ(st.documents, 500u);
+  EXPECT_LE(st.document_slots, 600u);
+  EXPECT_EQ(churn.search(&d0, &v0, 1, 5).size(), 5u);
 }
 
 TEST(MultiVectorIndex, ColBertMaxSimFp32AndSq8AndSaveLoad) {
@@ -167,6 +178,29 @@ TEST(MultiVectorIndex, ColBertMaxSimFp32AndSq8AndSaveLoad) {
   std::filesystem::remove(path);
   EXPECT_EQ(loaded.size(), 40u);
   EXPECT_EQ(loaded.search(q.data(), 2, 1)[0].label, 7u);
+
+  // Sublinear HNSW centroid stage-1 (>= 128 docs) + compact().
+  MultiVectorIndex large({.dim = dim, .metric = Metric::Cosine, .quantize_sq8 = false});
+  for (std::uint64_t doc = 0; doc < 160; ++doc) {
+    std::vector<float> toks(4 * dim);
+    for (float& x : toks) x = normal(rng);
+    if (doc == 135) {
+      for (std::size_t t = 0; t < 4; ++t) {
+        std::fill(toks.begin() + t * dim, toks.begin() + (t + 1) * dim, 0.0f);
+        toks[t * dim + (t % 2)] = 10.0f;
+      }
+    }
+    large.add(doc, toks.data(), 4);
+  }
+  EXPECT_TRUE(large.has_centroid_index());
+  const auto staged = large.search(q.data(), 2, 5, /*candidate_docs=*/24);
+  ASSERT_FALSE(staged.empty());
+  EXPECT_EQ(staged[0].label, 135u);
+  EXPECT_TRUE(large.remove(135));
+  const MultiVectorIndex compacted = large.compacted();
+  EXPECT_EQ(compacted.size(), 159u);
+  EXPECT_TRUE(compacted.has_centroid_index());
+  EXPECT_FALSE(compacted.contains(135));
 }
 
 TEST(BinaryIndex, HammingHnswAndSaveLoad) {
@@ -195,6 +229,31 @@ TEST(BinaryIndex, HammingHnswAndSaveLoad) {
   const auto hits2 = loaded.search_float(target.data(), bits, 1, 64);
   EXPECT_EQ(hits2[0].label, 123u);
   EXPECT_EQ(hits2[0].distance, 0.0f);
+
+  // Parallel batch ingestion + filtered float search + tombstone compaction.
+  BinaryIndex batch_idx({.dim_bits = bits, .M = 16, .ef_construction = 96, .seed = 7});
+  std::vector<std::uint64_t> blabels(200);
+  std::vector<float> bvecs(200 * bits);
+  for (std::size_t i = 0; i < 200; ++i) {
+    blabels[i] = 100 + i;
+    for (std::size_t j = 0; j < bits; ++j) bvecs[i * bits + j] = normal(rng);
+  }
+  batch_idx.add_batch_float(blabels.data(), bvecs.data(), 200, /*threads=*/2);
+  EXPECT_EQ(batch_idx.size(), 200u);
+
+  std::vector<std::uint64_t> allow = {105, 110, 115, 120};
+  const auto fhits = batch_idx.search_filtered_float(bvecs.data() + 15 * bits, bits, 2, allow.data(), allow.size(), 64);
+  ASSERT_EQ(fhits.size(), 2u);
+  EXPECT_EQ(fhits[0].label, 115u);
+
+  for (std::uint64_t i = 100; i < 150; ++i) EXPECT_TRUE(batch_idx.remove(i));
+  EXPECT_EQ(batch_idx.deleted_count(), 50u);
+  const BinaryIndex cbin = batch_idx.compacted();
+  EXPECT_EQ(cbin.size(), 150u);
+  EXPECT_EQ(cbin.deleted_count(), 0u);
+  const auto chits = cbin.search_float(bvecs.data() + 60 * bits, bits, 1, 64);
+  ASSERT_EQ(chits.size(), 1u);
+  EXPECT_EQ(chits[0].label, 160u);
 }
 
 TEST(MetadataIndexV2, ArraysGeoRadiusAndTrigrams) {
@@ -361,7 +420,32 @@ TEST(GpuBackend, AvailableOrCleanStub) {
     EXPECT_NEAR(gdist[q * k], exact[0].distance, 1e-3f);
   }
 
-  // GpuHnswIndex CAGRA-style warp-cooperative traversal.
+  // GpuIndex remove, upsert, filtered search, and VRAM compact.
+  EXPECT_TRUE(gpu.contains(0));
+  EXPECT_TRUE(gpu.remove(0));
+  EXPECT_FALSE(gpu.contains(0));
+  EXPECT_EQ(gpu.size(), n - 1);
+  EXPECT_EQ(gpu.deleted_count(), 1u);
+  std::vector<std::uint64_t> gallow = {1, 2, 3, 4, 5};
+  std::vector<std::uint64_t> flbl(k);
+  std::vector<float> fdist(k);
+  gpu.search_filtered(base.data() + 3 * dim, 1, k, flbl.data(), fdist.data(), gallow.data(), gallow.size());
+  EXPECT_EQ(flbl[0], 3u);
+  // Upsert label 1 with query 0's exact vector.
+  const std::uint64_t upsert_lbl = 1;
+  gpu.add_batch(&upsert_lbl, queries.data(), 1);
+  EXPECT_EQ(gpu.size(), n - 1);
+  EXPECT_EQ(gpu.deleted_count(), 2u);
+  gpu.search_batch(queries.data(), 1, 1, flbl.data(), fdist.data());
+  EXPECT_EQ(flbl[0], 1u);
+  EXPECT_NEAR(fdist[0], 0.0f, 1e-3f);
+  EXPECT_EQ(gpu.compact(), 2u);
+  EXPECT_EQ(gpu.deleted_count(), 0u);
+  EXPECT_EQ(gpu.slot_count(), n - 1);
+  gpu.search_batch(queries.data(), 1, 1, flbl.data(), fdist.data());
+  EXPECT_EQ(flbl[0], 1u);
+
+  // GpuHnswIndex CAGRA-style warp-cooperative traversal + filtered search + wide ef=384 + remove.
   auto ghnsw = GpuHnswIndex::from_index(cpu, /*use_fp16=*/true);
   std::vector<std::uint64_t> hlbl(qn * k);
   std::vector<float> hdist(qn * k);
@@ -371,6 +455,92 @@ TEST(GpuBackend, AvailableOrCleanStub) {
     if (hlbl[q * k] == glbl[q * k]) ++top1_hits;
   }
   EXPECT_GE(top1_hits, qn - 2);
+
+  // Wide ef > 256 (global-memory workspace path).
+  ghnsw->search_batch(queries.data(), qn, k, 384, hlbl.data(), hdist.data());
+  std::size_t wide_hits = 0;
+  for (std::size_t q = 0; q < qn; ++q) {
+    if (hlbl[q * k] == glbl[q * k]) ++wide_hits;
+  }
+  EXPECT_GE(wide_hits, qn - 2);
+
+  // Filtered GPU HNSW search & GPU remove().
+  std::vector<std::uint64_t> hallow = {10, 20, 30, 40, 50};
+  ghnsw->search_filtered(base.data() + 30 * dim, 1, 3, 128, flbl.data(), fdist.data(), hallow.data(), hallow.size());
+  EXPECT_EQ(flbl[0], 30u);
+  for (std::size_t i = 0; i < 3; ++i) {
+    EXPECT_NE(std::find(hallow.begin(), hallow.end(), flbl[i]), hallow.end());
+  }
+  EXPECT_TRUE(ghnsw->remove(30));
+  EXPECT_FALSE(ghnsw->contains(30));
+  EXPECT_EQ(ghnsw->deleted_count(), 1u);
+  ghnsw->search_filtered(base.data() + 30 * dim, 1, 3, 128, flbl.data(), fdist.data(), hallow.data(), hallow.size());
+  for (std::size_t i = 0; i < 3; ++i) EXPECT_NE(flbl[i], 30u);
+
+  // Live GPU HNSW insert + VRAM compact.
+  const std::uint64_t new_lbl = 9999;
+  ghnsw->add_batch(&new_lbl, queries.data(), 1, 64);
+  EXPECT_TRUE(ghnsw->contains(new_lbl));
+  EXPECT_EQ(ghnsw->compact(), 1u);
+  EXPECT_EQ(ghnsw->deleted_count(), 0u);
+  ghnsw->search_batch(queries.data(), 1, 1, 64, flbl.data(), fdist.data());
+  EXPECT_EQ(flbl[0], new_lbl);
+
+  // MultiGpuIndex sharded exact search (uses 2 logical shards on device 0 if single-GPU).
+  std::vector<int> devs = {0, 0};
+  MultiGpuIndex mgpu(dim, Metric::L2, /*use_fp16=*/false, devs);
+  mgpu.add_batch(nullptr, base.data(), n);
+  EXPECT_EQ(mgpu.size(), n);
+  mgpu.search_batch(queries.data(), qn, k, glbl.data(), gdist.data());
+  EXPECT_EQ(glbl[0], cpu.exact_search(queries.data(), 1)[0].label);
+  EXPECT_TRUE(mgpu.remove(0));
+  EXPECT_EQ(mgpu.compact(), 1u);
+  EXPECT_EQ(mgpu.size(), n - 1);
+
+  // GPU-resident SQ8 4x VRAM-compressed GpuHnswIndex + MultiGpuHnswIndex (2 logical shards).
+  auto ghnsw_sq8 = GpuHnswIndex::from_index(cpu, /*use_fp16=*/false, /*device_id=*/0, /*use_sq8=*/true);
+  EXPECT_TRUE(ghnsw_sq8->use_sq8());
+  EXPECT_LT(ghnsw_sq8->vram_bytes(), ghnsw->vram_bytes());
+  ghnsw_sq8->search_batch(queries.data(), qn, k, 96, hlbl.data(), hdist.data());
+  std::size_t sq8_hits = 0;
+  for (std::size_t q = 0; q < qn; ++q) {
+    if (hlbl[q * k] == glbl[q * k]) ++sq8_hits;
+  }
+  EXPECT_GE(sq8_hits, qn - 3);
+  ghnsw_sq8->add_batch(&new_lbl, queries.data(), 1, 64);
+  EXPECT_TRUE(ghnsw_sq8->remove(0));
+  EXPECT_EQ(ghnsw_sq8->compact(), 1u);
+
+  auto mghnsw = MultiGpuHnswIndex::from_index(cpu, /*use_fp16=*/true, devs, /*use_sq8=*/true, /*rerank_on_gpu=*/true);
+  EXPECT_TRUE(mghnsw->rerank_on_gpu());
+  EXPECT_EQ(mghnsw->size(), n);
+  mghnsw->search_batch(queries.data(), qn, k, 96, hlbl.data(), hdist.data());
+  EXPECT_EQ(hlbl[0], cpu.exact_search(queries.data(), 1)[0].label);
+  mghnsw->add_batch(&new_lbl, queries.data(), 1, 64);
+  EXPECT_TRUE(mghnsw->remove(0));
+  EXPECT_EQ(mghnsw->compact(), 1u);
+  EXPECT_EQ(mghnsw->size(), n);
+
+  // On-GPU exact FP16/FP32 rerank over SQ8 traversal (both small ef <= 256 and large ef > 256).
+  auto ghnsw_sq8_rr =
+      GpuHnswIndex::from_index(cpu, /*use_fp16=*/true, /*device_id=*/0, /*use_sq8=*/true, /*rerank_on_gpu=*/true);
+  EXPECT_TRUE(ghnsw_sq8_rr->use_sq8());
+  EXPECT_TRUE(ghnsw_sq8_rr->use_fp16());
+  EXPECT_TRUE(ghnsw_sq8_rr->rerank_on_gpu());
+  ghnsw_sq8_rr->search_batch(queries.data(), qn, k, 96, hlbl.data(), hdist.data(), nullptr, 32);
+  std::size_t rr_hits = 0;
+  for (std::size_t q = 0; q < qn; ++q) {
+    if (hlbl[q * k] == glbl[q * k]) ++rr_hits;
+  }
+  EXPECT_GE(rr_hits, qn - 1);
+  ghnsw_sq8_rr->search_batch(queries.data(), qn, k, 320, hlbl.data(), hdist.data(), nullptr, 40);
+  EXPECT_EQ(hlbl[0], glbl[0]);
+  ghnsw_sq8_rr->add_batch(&new_lbl, queries.data(), 1, 64);
+  EXPECT_TRUE(ghnsw_sq8_rr->remove(0));
+  EXPECT_EQ(ghnsw_sq8_rr->compact(), 1u);
+  ghnsw_sq8_rr->search_batch(queries.data(), 1, 1, 64, flbl.data(), fdist.data());
+  EXPECT_EQ(flbl[0], new_lbl);
+  EXPECT_NEAR(fdist[0], 0.0f, 1e-2f);
 }
 
 }  // namespace

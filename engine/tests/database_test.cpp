@@ -5,6 +5,7 @@
 #include <fstream>
 #include <random>
 #include <set>
+#include <thread>
 
 #if !defined(__EMSCRIPTEN__) && !defined(_WIN32)  // fork() and kill -9
 #include <signal.h>
@@ -479,6 +480,52 @@ TEST_F(DatabaseTest, HealthRefineLinksAndExtraBacklinks) {
   const auto res = reopened->search(row(140), 5, {.ef = 64});
   ASSERT_FALSE(res.empty());
   EXPECT_EQ(res[0].label, 140u);
+}
+
+TEST_F(DatabaseTest, ConcurrentGroupCommitCoalescesFsyncsAndIsolatesErrors) {
+  DatabaseOptions opts;
+  opts.sync = SyncMode::Always;
+  opts.auto_grow = true;
+  opts.group_commit = true;
+  opts.group_commit_max_batch = 32;
+  constexpr std::size_t kThreads = 8;
+  constexpr std::size_t kPerThread = 20;
+  constexpr std::size_t kTotalValid = kThreads * kPerThread;
+
+  std::uint64_t fsyncs = 0;
+  {
+    auto db = Database::open(dir_.string(), params(/*max_elements=*/64), opts);
+    std::vector<std::thread> workers;
+    std::atomic<std::size_t> bad_caught{0};
+    for (std::size_t t = 0; t < kThreads; ++t) {
+      workers.emplace_back([&, t] {
+        for (std::size_t j = 0; j < kPerThread; ++j) {
+          const std::uint64_t id = static_cast<std::uint64_t>(t * kPerThread + j);
+          const LogRecord rec = db->upsert(id, row(id));
+          EXPECT_EQ(rec.label, id);
+          EXPECT_GT(rec.lsn, 0u);
+        }
+        // Inject one invalid NaN write per thread; must fail only for the caller and never poison WAL.
+        std::vector<float> bad(kDim, std::numeric_limits<float>::quiet_NaN());
+        try {
+          (void)db->upsert(999'000 + t, bad.data());
+        } catch (const std::invalid_argument&) {
+          bad_caught.fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+    }
+    for (auto& w : workers) w.join();
+    EXPECT_EQ(bad_caught.load(), kThreads);
+    EXPECT_EQ(db->size(), kTotalValid);
+    EXPECT_EQ(db->last_lsn(), kTotalValid);
+    fsyncs = db->fsync_count();
+    EXPECT_GT(fsyncs, 0u);
+    EXPECT_LT(fsyncs, kTotalValid);  // concurrent writers coalesced into fewer fsyncs
+  }
+  auto reopened = Database::open(dir_.string(), params(/*max_elements=*/64), opts);
+  EXPECT_EQ(reopened->size(), kTotalValid);
+  EXPECT_EQ(reopened->recovery().replayed, kTotalValid);
+  EXPECT_EQ(reopened->recovery().truncated_bytes, 0u);
 }
 
 }  // namespace

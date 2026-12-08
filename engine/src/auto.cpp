@@ -394,6 +394,20 @@ AutoPlan plan_auto(const float* data, std::size_t n, std::size_t dim, const Auto
   if (nav != 0 && (params.quantization != Quantization::SQ8 || nav > dim)) {
     throw std::invalid_argument("nav_dim needs 8-bit quantization and at most dim directions");
   }
+  if (options.M == 0 || options.preset == BuildPreset::HighRecall) {
+    const bool high_target = options.recall >= 0.97f || options.preset == BuildPreset::HighRecall;
+    if (high_target && nav == 0 && dim >= 64) {
+      params.M = 32;
+      params.ef_construction = std::max<std::size_t>(params.ef_construction, 300);
+      note(profile, "M", "32: flat/isotropic spectrum at high recall (avoids GloVe-style recall plateau)");
+    } else if (high_target) {
+      params.M = 24;
+      params.ef_construction = std::max<std::size_t>(params.ef_construction, 240);
+      note(profile, "M", "24: high-recall preset / adaptive M");
+    } else {
+      params.M = 16;
+    }
+  }
   // 16-bit full vectors halve the largest part of the index, but were 5-17% slower on GIST1M and lost
   // 0.003-0.004 recall on OpenAI embeddings (laptop), so they are only ever the caller's choice.
   params.half_vectors = fixed.half_vectors.value_or(false);
@@ -418,10 +432,12 @@ AutoPlan plan_auto(const float* data, std::size_t n, std::size_t dim, const Auto
     note(profile, "code_bits", "8: below " + std::to_string(kCodeBitsMinCodes) +
                                    " codes a node's record takes as many cache lines at 4 bits");
   } else if (!options.measure_code_bits) {
-    if (nav == 0 && dim >= 256 && options.recall <= 0.96f && !fixed.ef) {
+    if ((nav == 0 || options.preset == BuildPreset::Fast) && dim >= 256 && options.recall <= 0.96f && !fixed.ef) {
       plan.code_bits = 4;
       note(profile, "code_bits",
-           "4: flat high-dim spectrum at moderate recall (halves code traffic; set code_bits=8 for 8-bit)");
+           options.preset == BuildPreset::Fast
+               ? "4: fast preset at moderate recall (halves code traffic; set code_bits=8 for 8-bit)"
+               : "4: flat high-dim spectrum at moderate recall (halves code traffic; set code_bits=8 for 8-bit)");
     } else {
       note(profile, "code_bits", "8: set code_bits=4 to walk on 4-bit codes, or measure_code_bits to time both");
     }
@@ -451,14 +467,22 @@ AutoPlan plan_auto(const float* data, std::size_t n, std::size_t dim, const Auto
                               : params.fast_build ? "built on the codes: faster, and as good a graph in our measurements"
                                                   : "off: only for 8-bit codes");
   profile.built_on_codes = params.fast_build;
-  params.extra_backlinks = fixed.extra_backlinks.value_or(0);
-  note(profile, "extra_backlinks", fixed.extra_backlinks ? yours : "off: the standard insertion");
-  profile.refined = fixed.refine.value_or(true);
-  note(profile, "refine", fixed.refine ? yours : "a second pass gave higher recall at equal speed on every dataset measured");
+  const std::size_t default_backlinks = (options.preset == BuildPreset::Streaming) ? 2 : 0;
+  params.extra_backlinks = fixed.extra_backlinks.value_or(default_backlinks);
+  note(profile, "extra_backlinks",
+       fixed.extra_backlinks ? yours
+       : default_backlinks > 0 ? "2: streaming preset (arrival-bias guardrail for incrementally grown graphs)"
+                               : "off: the standard insertion");
+  const bool default_refine = (options.preset != BuildPreset::Fast);
+  profile.refined = fixed.refine.value_or(default_refine);
+  note(profile, "refine",
+       fixed.refine ? yours
+       : !default_refine ? "off: fast preset skips the second pass for faster builds"
+                         : "a second pass gave higher recall at equal speed on every dataset measured");
   // 4-bit walks on directions build lighter: no fill, and the refine pass on half the beam (build_auto). On
   // arXiv-1M, AG News and COCO (laptop, recall 0.90-0.98, k = 10 and 100) they searched as fast and built
   // 21-27% faster; GIST's 4-bit walk was up to 11% slower at k = 10 (8 bits are faster there anyway).
-  const bool light = nav != 0 && plan.code_bits == 4;
+  const bool light = (nav != 0 && plan.code_bits == 4) || options.preset == BuildPreset::Fast;
   profile.filled = fixed.fill_after.value_or(nav != 0 && !light);
   note(profile, "fill_after", fixed.fill_after ? yours
                               : light    ? "off: 4-bit walks on directions searched as fast without it, and built faster"

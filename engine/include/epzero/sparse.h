@@ -83,6 +83,7 @@ class SparseIndex {
   };
 
   void remove_locked(std::uint64_t label);
+  void maybe_auto_compact_locked();
   std::vector<SearchResult> search_locked(const std::uint32_t* indices, const float* values, std::size_t count,
                                           std::size_t k, const std::vector<std::uint8_t>* allowed_slots) const;
   SparseIndex compacted_locked() const;

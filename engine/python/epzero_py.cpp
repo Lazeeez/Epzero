@@ -336,15 +336,26 @@ class Index {
     }();
     const auto ids = labels_of(labels, n, first);
     py::gil_scoped_release release;
-    {
-      std::unique_lock growing(sync_->lock);
-      const std::size_t needed = index_->size() + n;
-      const std::size_t capacity = index_->params().max_elements;
-      if (needed > capacity) {
-        index_->reserve(std::max(needed, 2 * capacity));
-      }
-    }
+    struct InflightGuard {
+      std::atomic<std::size_t>& counter;
+      std::size_t count;
+      ~InflightGuard() { counter.fetch_sub(count, std::memory_order_release); }
+    };
     std::shared_lock reading(sync_->lock);
+    const std::size_t inflight_after = sync_->inflight.fetch_add(n, std::memory_order_acq_rel) + n;
+    InflightGuard guard{sync_->inflight, n};
+    if (index_->size() + inflight_after > index_->params().max_elements) {
+      reading.unlock();
+      {
+        std::unique_lock growing(sync_->lock);
+        const std::size_t needed = index_->size() + sync_->inflight.load(std::memory_order_acquire);
+        const std::size_t capacity = index_->params().max_elements;
+        if (needed > capacity) {
+          index_->reserve(std::max(needed, 2 * capacity));
+        }
+      }
+      reading.lock();
+    }
     epzero::parallel_for(0, n, threads, [&](std::size_t i) { index_->add(ids[i], rows + i * dim); });
   }
 
@@ -379,7 +390,8 @@ class Index {
   // the old defaults (k 10, ef 64, re-rank 2 x k), an automatic one what build() calibrated.
   py::tuple search(const FloatArray& queries, const py::object& k_arg, const py::object& ef_arg,
                    const py::object& rerank_arg, std::size_t threads, const py::object& filter,
-                   const std::string& strategy, std::size_t patience, const py::object& rerank_z_arg) const {
+                   const std::string& strategy, std::size_t patience, const py::object& rerank_z_arg,
+                   bool auto_shift_fallback) const {
     const epzero::IndexProfile p = [this] {
       const auto lock = reading();
       return index_->profile();
@@ -391,11 +403,76 @@ class Index {
     const float rerank_z = rerank_z_arg.is_none() ? p.rerank_z : rerank_z_arg.cast<float>();
     const epzero::FilterStrategy chosen = parse_strategy(strategy);
     const auto active = resolve_filter(filter);
-    const epzero::SearchOptions opts{.ef = ef, .patience = patience, .rerank = rerank, .rerank_z = rerank_z, .filter = active.get(), .strategy = chosen};
+    const epzero::SearchOptions opts{.ef = ef,
+                                     .patience = patience,
+                                     .rerank = rerank,
+                                     .rerank_z = rerank_z,
+                                     .filter = active.get(),
+                                     .strategy = chosen,
+                                     .auto_shift_fallback = auto_shift_fallback};
     return batch_search_into(queries, index_->params().dim, k, threads, &sync_->lock,
                              [&](const float* q, std::size_t kk, std::uint64_t* lbls, float* dists) {
                                return index_->search_into(q, kk, lbls, dists, opts);
                              });
+  }
+
+  // Same as search(), plus aggregate per-batch SearchStats (distance_computations, nodes_expanded,
+  // shift_fallbacks, shift_fallback_rate) for telemetry and OOD shift evaluation.
+  py::tuple search_stats(const FloatArray& queries, const py::object& k_arg, const py::object& ef_arg,
+                         const py::object& rerank_arg, std::size_t threads, const py::object& filter,
+                         const std::string& strategy, std::size_t patience, const py::object& rerank_z_arg,
+                         bool auto_shift_fallback) const {
+    const epzero::IndexProfile p = [this] {
+      const auto lock = reading();
+      return index_->profile();
+    }();
+    const std::size_t k = k_arg.is_none() ? p.k : count_arg(k_arg, "k");
+    const std::size_t ef = ef_arg.is_none() ? std::max(p.ef, k) : count_arg(ef_arg, "ef");
+    const std::size_t rerank = rerank_arg.is_none() ? p.rerank : count_arg(rerank_arg, "rerank");
+    const float rerank_z = rerank_z_arg.is_none() ? p.rerank_z : rerank_z_arg.cast<float>();
+    const epzero::FilterStrategy chosen = parse_strategy(strategy);
+    const auto active = resolve_filter(filter);
+    const std::size_t dim = index_->params().dim;
+    std::size_t n = 0;
+    const float* rows = rows_of(queries, dim, n);
+    LabelArray labels({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
+    FloatArray distances({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
+    std::int64_t* ol = labels.mutable_data();
+    float* od = distances.mutable_data();
+    std::atomic<std::size_t> total_dists{0}, total_expanded{0}, total_fallbacks{0};
+    {
+      py::gil_scoped_release release;
+      const auto lock = reading();
+      epzero::parallel_for(0, n, threads, [&](std::size_t i) {
+        epzero::SearchStats st;
+        const epzero::SearchOptions opts{.ef = ef,
+                                         .patience = patience,
+                                         .rerank = rerank,
+                                         .rerank_z = rerank_z,
+                                         .stats = &st,
+                                         .filter = active.get(),
+                                         .strategy = chosen,
+                                         .auto_shift_fallback = auto_shift_fallback};
+        std::vector<std::uint64_t> ul(k);
+        const std::size_t found = index_->search_into(rows + i * dim, k, ul.data(), od + i * k, opts);
+        for (std::size_t j = 0; j < found; ++j) ol[i * k + j] = static_cast<std::int64_t>(ul[j]);
+        for (std::size_t j = found; j < k; ++j) {
+          ol[i * k + j] = -1;
+          od[i * k + j] = std::numeric_limits<float>::infinity();
+        }
+        total_dists.fetch_add(st.distance_computations, std::memory_order_relaxed);
+        total_expanded.fetch_add(st.nodes_expanded, std::memory_order_relaxed);
+        if (st.shift_fallback) total_fallbacks.fetch_add(1, std::memory_order_relaxed);
+      });
+    }
+    py::dict stats;
+    const std::size_t fb = total_fallbacks.load();
+    stats["queries"] = n;
+    stats["distance_computations"] = total_dists.load();
+    stats["nodes_expanded"] = total_expanded.load();
+    stats["shift_fallbacks"] = fb;
+    stats["shift_fallback_rate"] = n > 0 ? static_cast<double>(fb) / static_cast<double>(n) : 0.0;
+    return py::make_tuple(labels, distances, stats);
   }
 
   // Prefetch settings: depth None means every neighbor up front (the default).
@@ -629,7 +706,7 @@ class Index {
   }
 
   // One query with its full traversal, for the visualizer and debugging.
-  py::dict trace(const FloatArray& query, std::size_t k, const py::object& ef_arg) const {
+  py::dict trace(const FloatArray& query, std::size_t k, const py::object& ef_arg, bool auto_shift_fallback) const {
     std::size_t n;
     const float* row = rows_of(query, index_->params().dim, n);
     if (n != 1) throw std::invalid_argument("trace takes exactly one query");
@@ -644,7 +721,13 @@ class Index {
     {
       py::gil_scoped_release release;
       const auto lock = reading();
-      results = index_->search(row, k, {.ef = ef, .rerank = p.rerank, .rerank_z = p.rerank_z, .stats = &stats, .trace = &trace});
+      results = index_->search(row, k,
+                               {.ef = ef,
+                                .rerank = p.rerank,
+                                .rerank_z = p.rerank_z,
+                                .stats = &stats,
+                                .trace = &trace,
+                                .auto_shift_fallback = auto_shift_fallback});
     }
 
     py::list events;
@@ -660,6 +743,7 @@ class Index {
     out["results"] = result_list;
     out["distance_computations"] = stats.distance_computations;
     out["nodes_expanded"] = stats.nodes_expanded;
+    out["shift_fallback"] = stats.shift_fallback;
     return out;
   }
 
@@ -687,6 +771,7 @@ class Index {
   // Behind a pointer, so the wrapper stays movable (it's returned by value).
   struct Sync {
     std::shared_mutex lock;
+    std::atomic<std::size_t> inflight{0};
   };
   std::unique_ptr<Sync> sync_ = std::make_unique<Sync>();
 };
@@ -1020,7 +1105,9 @@ class TextIndex {
     for (std::size_t i = 0; i < texts.size(); ++i) index_.add(ids[i], texts[i]);
   }
   bool remove(std::uint64_t label) { return index_.remove(label); }
-  py::tuple search(const std::string& query, std::size_t k, const py::object& filter) const {
+  py::tuple search(const std::string& query, std::size_t k, const py::object& filter,
+                   std::size_t max_edits, std::size_t prefix_len) const {
+    const epzero::TextSearchOptions opts{.max_edits = max_edits, .prefix_len = prefix_len};
     if (!filter.is_none()) {
       const auto arr = filter.cast<LabelArray>();
       if (arr.ndim() != 1) throw std::invalid_argument("filter labels must be a 1-D sequence");
@@ -1033,14 +1120,14 @@ class TextIndex {
       std::vector<epzero::SearchResult> results;
       {
         py::gil_scoped_release release;
-        results = index_.search_filtered(query, k, allowed.data(), allowed.size());
+        results = index_.search_filtered(query, k, allowed.data(), allowed.size(), opts);
       }
       return ranked(results);
     }
     std::vector<epzero::SearchResult> results;
     {
       py::gil_scoped_release release;
-      results = index_.search(query, k);
+      results = index_.search(query, k, opts);
     }
     return ranked(results);
   }
@@ -1366,6 +1453,10 @@ class PyMultiVectorIndex {
     return ranked(res);
   }
 
+  PyMultiVectorIndex compact() const {
+    py::gil_scoped_release release;
+    return PyMultiVectorIndex(index_.compacted());
+  }
   void save(const std::filesystem::path& path) const {
     py::gil_scoped_release release;
     index_.save(path.string());
@@ -1386,7 +1477,7 @@ class PyBinaryIndex {
       : index_({.dim_bits = dim_bits, .M = M, .ef_construction = ef_construction, .seed = seed}) {}
   explicit PyBinaryIndex(epzero::BinaryIndex idx) : index_(std::move(idx)) {}
 
-  void add_bits(const Uint8Array& data, const py::object& labels) {
+  void add_bits(const Uint8Array& data, const py::object& labels, std::size_t threads) {
     const std::size_t bs = index_.byte_size();
     std::size_t n = 0;
     if (data.ndim() == 1 && static_cast<std::size_t>(data.shape(0)) == bs) {
@@ -1399,18 +1490,18 @@ class PyBinaryIndex {
     const auto ids = labels_of(labels, n, index_.size());
     const std::uint8_t* ptr = data.data();
     py::gil_scoped_release release;
-    for (std::size_t i = 0; i < n; ++i) index_.add_bits(ids[i], ptr + i * bs, bs);
+    index_.add_batch_bits(ids.data(), ptr, n, threads);
   }
 
-  void add_float(const FloatArray& data, const py::object& labels) {
+  void add_float(const FloatArray& data, const py::object& labels, std::size_t threads) {
     std::size_t n = 0;
     const float* rows = rows_of(data, index_.dim_bits(), n);
     const auto ids = labels_of(labels, n, index_.size());
     py::gil_scoped_release release;
-    for (std::size_t i = 0; i < n; ++i) index_.add_float(ids[i], rows + i * index_.dim_bits(), index_.dim_bits());
+    index_.add_batch_float(ids.data(), rows, n, threads);
   }
 
-  void add_int8(const Int8Array& data, const py::object& labels) {
+  void add_int8(const Int8Array& data, const py::object& labels, std::size_t threads) {
     const std::size_t d = index_.dim_bits();
     std::size_t n = 0;
     if (data.ndim() == 1 && static_cast<std::size_t>(data.shape(0)) == d) {
@@ -1423,12 +1514,18 @@ class PyBinaryIndex {
     const auto ids = labels_of(labels, n, index_.size());
     const std::int8_t* ptr = data.data();
     py::gil_scoped_release release;
-    for (std::size_t i = 0; i < n; ++i) index_.add_int8(ids[i], ptr + i * d, d);
+    index_.add_batch_int8(ids.data(), ptr, n, threads);
   }
 
   bool remove(std::uint64_t label) { return index_.remove(label); }
 
-  py::tuple search_bits(const Uint8Array& queries, std::size_t k, std::size_t ef, const py::object& filter) const {
+  PyBinaryIndex compact() const {
+    py::gil_scoped_release release;
+    return PyBinaryIndex(index_.compacted());
+  }
+
+  py::tuple search_bits(const Uint8Array& queries, std::size_t k, std::size_t ef, const py::object& filter,
+                        std::size_t threads) const {
     const std::size_t bs = index_.byte_size();
     std::size_t n = 0;
     if (queries.ndim() == 1 && static_cast<std::size_t>(queries.shape(0)) == bs) {
@@ -1442,8 +1539,12 @@ class PyBinaryIndex {
     const bool has_filter = !filter.is_none();
     if (has_filter) {
       const auto arr = filter.cast<LabelArray>();
+      if (arr.ndim() != 1) throw std::invalid_argument("filter labels must be a 1-D sequence");
       allowed.resize(static_cast<std::size_t>(arr.shape(0)));
-      for (std::size_t i = 0; i < allowed.size(); ++i) allowed[i] = static_cast<std::uint64_t>(arr.data()[i]);
+      for (std::size_t i = 0; i < allowed.size(); ++i) {
+        if (arr.data()[i] < 0) throw std::invalid_argument("labels must be non-negative");
+        allowed[i] = static_cast<std::uint64_t>(arr.data()[i]);
+      }
     }
     LabelArray labels({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
     FloatArray distances({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
@@ -1452,7 +1553,7 @@ class PyBinaryIndex {
     const std::uint8_t* qptr = queries.data();
     {
       py::gil_scoped_release release;
-      for (std::size_t q = 0; q < n; ++q) {
+      epzero::parallel_for(0, n, threads, [&](std::size_t q) {
         const auto res = has_filter
                              ? index_.search_filtered_bits(qptr + q * bs, bs, k, allowed.data(), allowed.size(), ef)
                              : index_.search_bits(qptr + q * bs, bs, k, ef);
@@ -1460,14 +1561,28 @@ class PyBinaryIndex {
           ol[q * k + i] = i < res.size() ? static_cast<std::int64_t>(res[i].label) : -1;
           od[q * k + i] = i < res.size() ? res[i].distance : std::numeric_limits<float>::infinity();
         }
-      }
+      });
     }
     return py::make_tuple(labels, distances);
   }
 
-  py::tuple search_float(const FloatArray& queries, std::size_t k, std::size_t ef) const {
-    return batch_search(queries, index_.dim_bits(), k, 1,
-                        [&](const float* q, std::size_t kk) { return index_.search_float(q, index_.dim_bits(), kk, ef); });
+  py::tuple search_float(const FloatArray& queries, std::size_t k, std::size_t ef, const py::object& filter,
+                         std::size_t threads) const {
+    std::vector<std::uint64_t> allowed;
+    const bool has_filter = !filter.is_none();
+    if (has_filter) {
+      const auto arr = filter.cast<LabelArray>();
+      if (arr.ndim() != 1) throw std::invalid_argument("filter labels must be a 1-D sequence");
+      allowed.resize(static_cast<std::size_t>(arr.shape(0)));
+      for (std::size_t i = 0; i < allowed.size(); ++i) {
+        if (arr.data()[i] < 0) throw std::invalid_argument("labels must be non-negative");
+        allowed[i] = static_cast<std::uint64_t>(arr.data()[i]);
+      }
+    }
+    return batch_search(queries, index_.dim_bits(), k, threads, [&](const float* q, std::size_t kk) {
+      return has_filter ? index_.search_filtered_float(q, index_.dim_bits(), kk, allowed.data(), allowed.size(), ef)
+                        : index_.search_float(q, index_.dim_bits(), kk, ef);
+    });
   }
 
   void save(const std::filesystem::path& path) const {
@@ -1495,31 +1610,60 @@ class PyGpuIndex {
     std::vector<std::uint64_t> ids;
     const std::uint64_t* lbl_ptr = nullptr;
     if (!labels.is_none()) {
-      ids = labels_of(labels, n, index_.size());
+      ids = labels_of(labels, n, index_.slot_count());
       lbl_ptr = ids.data();
     }
     py::gil_scoped_release release;
     index_.add_batch(lbl_ptr, rows, n);
   }
 
-  py::tuple search(const FloatArray& queries, std::size_t k, const py::object& allowed_mask) const {
+  bool remove(std::uint64_t label) {
+    py::gil_scoped_release release;
+    return index_.remove(label);
+  }
+
+  std::size_t compact() {
+    py::gil_scoped_release release;
+    return index_.compact();
+  }
+
+  py::tuple search(const FloatArray& queries, std::size_t k, const py::object& allowed_mask,
+                   const py::object& filter) const {
+    if (!allowed_mask.is_none() && !filter.is_none()) {
+      throw std::invalid_argument("pass either allowed_mask or filter, not both");
+    }
     std::size_t n = 0;
     const float* rows = rows_of(queries, index_.dim(), n);
     const std::uint8_t* mask_ptr = nullptr;
     Uint8Array mask_arr;
+    std::vector<std::uint64_t> allowed_labels;
+    const bool has_label_filter = !filter.is_none();
     if (!allowed_mask.is_none()) {
       mask_arr = allowed_mask.cast<Uint8Array>();
-      if (mask_arr.ndim() != 1 || static_cast<std::size_t>(mask_arr.shape(0)) != index_.size()) {
-        throw std::invalid_argument("allowed_mask must be 1-D uint8 array of length len(index)");
+      if (mask_arr.ndim() != 1 || static_cast<std::size_t>(mask_arr.shape(0)) != index_.slot_count()) {
+        throw std::invalid_argument("allowed_mask must be 1-D uint8 array of length index.slot_count");
       }
       mask_ptr = mask_arr.data();
+    } else if (has_label_filter) {
+      const auto arr = filter.cast<LabelArray>();
+      if (arr.ndim() != 1) throw std::invalid_argument("filter labels must be a 1-D sequence");
+      allowed_labels.resize(static_cast<std::size_t>(arr.shape(0)));
+      for (std::size_t i = 0; i < allowed_labels.size(); ++i) {
+        if (arr.data()[i] < 0) throw std::invalid_argument("labels must be non-negative");
+        allowed_labels[i] = static_cast<std::uint64_t>(arr.data()[i]);
+      }
     }
     LabelArray labels({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
     FloatArray distances({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
     std::vector<std::uint64_t> ulabels(n * k);
     {
       py::gil_scoped_release release;
-      index_.search_batch(rows, n, k, ulabels.data(), distances.mutable_data(), mask_ptr);
+      if (has_label_filter) {
+        index_.search_filtered(rows, n, k, ulabels.data(), distances.mutable_data(), allowed_labels.data(),
+                               allowed_labels.size());
+      } else {
+        index_.search_batch(rows, n, k, ulabels.data(), distances.mutable_data(), mask_ptr);
+      }
     }
     std::int64_t* ol = labels.mutable_data();
     for (std::size_t i = 0; i < n * k; ++i) {
@@ -1538,21 +1682,74 @@ class PyGpuHnswIndex {
  public:
   explicit PyGpuHnswIndex(std::unique_ptr<epzero::GpuHnswIndex> idx) : index_(std::move(idx)) {}
 
-  static PyGpuHnswIndex from_index(const Index& cpu_index, bool use_fp16, int device_id) {
+  static PyGpuHnswIndex from_index(const Index& cpu_index, bool use_fp16, int device_id, bool use_sq8,
+                                   bool rerank_on_gpu) {
     py::gil_scoped_release release;
     const auto lock = cpu_index.reading();
-    return PyGpuHnswIndex(epzero::GpuHnswIndex::from_index(cpu_index.raw(), use_fp16, device_id));
+    return PyGpuHnswIndex(
+        epzero::GpuHnswIndex::from_index(cpu_index.raw(), use_fp16, device_id, use_sq8, rerank_on_gpu));
   }
 
-  py::tuple search(const FloatArray& queries, std::size_t k, std::size_t ef) const {
+  void add(const FloatArray& data, const py::object& labels, std::size_t ef_construction) {
+    std::size_t n = 0;
+    const float* rows = rows_of(data, index_->dim(), n);
+    std::vector<std::uint64_t> ids;
+    const std::uint64_t* id_ptr = nullptr;
+    if (!labels.is_none()) {
+      ids = labels_of(labels, n, 0);
+      id_ptr = ids.data();
+    }
+    py::gil_scoped_release release;
+    index_->add_batch(id_ptr, rows, n, ef_construction);
+  }
+
+  bool remove(std::uint64_t label) {
+    py::gil_scoped_release release;
+    return index_->remove(label);
+  }
+
+  std::size_t compact() {
+    py::gil_scoped_release release;
+    return index_->compact();
+  }
+
+  py::tuple search(const FloatArray& queries, std::size_t k, std::size_t ef, const py::object& allowed_mask,
+                   const py::object& filter, std::size_t rerank) const {
+    if (!allowed_mask.is_none() && !filter.is_none()) {
+      throw std::invalid_argument("pass either allowed_mask or filter, not both");
+    }
     std::size_t n = 0;
     const float* rows = rows_of(queries, index_->dim(), n);
+    const std::uint8_t* mask_ptr = nullptr;
+    Uint8Array mask_arr;
+    std::vector<std::uint64_t> allowed_labels;
+    const bool has_label_filter = !filter.is_none();
+    if (!allowed_mask.is_none()) {
+      mask_arr = allowed_mask.cast<Uint8Array>();
+      if (mask_arr.ndim() != 1 || static_cast<std::size_t>(mask_arr.shape(0)) != index_->slot_count()) {
+        throw std::invalid_argument("allowed_mask must be 1-D uint8 array of length index.slot_count");
+      }
+      mask_ptr = mask_arr.data();
+    } else if (has_label_filter) {
+      const auto arr = filter.cast<LabelArray>();
+      if (arr.ndim() != 1) throw std::invalid_argument("filter labels must be a 1-D sequence");
+      allowed_labels.resize(static_cast<std::size_t>(arr.shape(0)));
+      for (std::size_t i = 0; i < allowed_labels.size(); ++i) {
+        if (arr.data()[i] < 0) throw std::invalid_argument("labels must be non-negative");
+        allowed_labels[i] = static_cast<std::uint64_t>(arr.data()[i]);
+      }
+    }
     LabelArray labels({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
     FloatArray distances({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
     std::vector<std::uint64_t> ulabels(n * k);
     {
       py::gil_scoped_release release;
-      index_->search_batch(rows, n, k, ef, ulabels.data(), distances.mutable_data());
+      if (has_label_filter) {
+        index_->search_filtered(rows, n, k, ef, ulabels.data(), distances.mutable_data(), allowed_labels.data(),
+                                allowed_labels.size(), rerank);
+      } else {
+        index_->search_batch(rows, n, k, ef, ulabels.data(), distances.mutable_data(), mask_ptr, rerank);
+      }
     }
     std::int64_t* ol = labels.mutable_data();
     for (std::size_t i = 0; i < n * k; ++i) {
@@ -1565,6 +1762,148 @@ class PyGpuHnswIndex {
 
  private:
   std::unique_ptr<epzero::GpuHnswIndex> index_;
+};
+
+class PyMultiGpuIndex {
+ public:
+  PyMultiGpuIndex(std::size_t dim, const std::string& metric, bool use_fp16, std::vector<int> device_ids)
+      : index_(dim, parse_metric(metric), use_fp16, std::move(device_ids)) {}
+
+  void add(const FloatArray& data, const py::object& labels) {
+    std::size_t n = 0;
+    const float* rows = rows_of(data, index_.dim(), n);
+    std::vector<std::uint64_t> ids;
+    const std::uint64_t* id_ptr = nullptr;
+    if (!labels.is_none()) {
+      ids = labels_of(labels, n, 0);
+      id_ptr = ids.data();
+    }
+    py::gil_scoped_release release;
+    index_.add_batch(id_ptr, rows, n);
+  }
+
+  bool remove(std::uint64_t label) {
+    py::gil_scoped_release release;
+    return index_.remove(label);
+  }
+
+  std::size_t compact() {
+    py::gil_scoped_release release;
+    return index_.compact();
+  }
+
+  py::tuple search(const FloatArray& queries, std::size_t k, const py::object& filter) const {
+    std::size_t n = 0;
+    const float* rows = rows_of(queries, index_.dim(), n);
+    std::vector<std::uint64_t> allowed_labels;
+    const bool has_filter = !filter.is_none();
+    if (has_filter) {
+      const auto arr = filter.cast<LabelArray>();
+      if (arr.ndim() != 1) throw std::invalid_argument("filter labels must be a 1-D sequence");
+      allowed_labels.resize(static_cast<std::size_t>(arr.shape(0)));
+      for (std::size_t i = 0; i < allowed_labels.size(); ++i) {
+        if (arr.data()[i] < 0) throw std::invalid_argument("labels must be non-negative");
+        allowed_labels[i] = static_cast<std::uint64_t>(arr.data()[i]);
+      }
+    }
+    LabelArray labels({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
+    FloatArray distances({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
+    std::vector<std::uint64_t> ulabels(n * k);
+    {
+      py::gil_scoped_release release;
+      if (has_filter) {
+        index_.search_filtered(rows, n, k, ulabels.data(), distances.mutable_data(), allowed_labels.data(),
+                               allowed_labels.size());
+      } else {
+        index_.search_batch(rows, n, k, ulabels.data(), distances.mutable_data());
+      }
+    }
+    std::int64_t* ol = labels.mutable_data();
+    for (std::size_t i = 0; i < n * k; ++i) {
+      ol[i] = ulabels[i] == std::numeric_limits<std::uint64_t>::max() ? -1 : static_cast<std::int64_t>(ulabels[i]);
+    }
+    return py::make_tuple(labels, distances);
+  }
+
+  const epzero::MultiGpuIndex& raw() const noexcept { return index_; }
+
+ private:
+  epzero::MultiGpuIndex index_;
+};
+
+class PyMultiGpuHnswIndex {
+ public:
+  explicit PyMultiGpuHnswIndex(std::unique_ptr<epzero::MultiGpuHnswIndex> idx) : index_(std::move(idx)) {}
+
+  static PyMultiGpuHnswIndex from_index(const Index& cpu_index, bool use_fp16, std::vector<int> device_ids,
+                                        bool use_sq8, bool rerank_on_gpu) {
+    py::gil_scoped_release release;
+    const auto lock = cpu_index.reading();
+    return PyMultiGpuHnswIndex(epzero::MultiGpuHnswIndex::from_index(cpu_index.raw(), use_fp16, std::move(device_ids),
+                                                                     use_sq8, rerank_on_gpu));
+  }
+
+  void add(const FloatArray& data, const py::object& labels, std::size_t ef_construction) {
+    std::size_t n = 0;
+    const float* rows = rows_of(data, index_->dim(), n);
+    std::vector<std::uint64_t> ids;
+    const std::uint64_t* id_ptr = nullptr;
+    if (!labels.is_none()) {
+      ids = labels_of(labels, n, 0);
+      id_ptr = ids.data();
+    }
+    py::gil_scoped_release release;
+    index_->add_batch(id_ptr, rows, n, ef_construction);
+  }
+
+  bool remove(std::uint64_t label) {
+    py::gil_scoped_release release;
+    return index_->remove(label);
+  }
+
+  std::size_t compact() {
+    py::gil_scoped_release release;
+    return index_->compact();
+  }
+
+  py::tuple search(const FloatArray& queries, std::size_t k, std::size_t ef, const py::object& filter,
+                   std::size_t rerank) const {
+    std::size_t n = 0;
+    const float* rows = rows_of(queries, index_->dim(), n);
+    std::vector<std::uint64_t> allowed_labels;
+    const bool has_filter = !filter.is_none();
+    if (has_filter) {
+      const auto arr = filter.cast<LabelArray>();
+      if (arr.ndim() != 1) throw std::invalid_argument("filter labels must be a 1-D sequence");
+      allowed_labels.resize(static_cast<std::size_t>(arr.shape(0)));
+      for (std::size_t i = 0; i < allowed_labels.size(); ++i) {
+        if (arr.data()[i] < 0) throw std::invalid_argument("labels must be non-negative");
+        allowed_labels[i] = static_cast<std::uint64_t>(arr.data()[i]);
+      }
+    }
+    LabelArray labels({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
+    FloatArray distances({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
+    std::vector<std::uint64_t> ulabels(n * k);
+    {
+      py::gil_scoped_release release;
+      if (has_filter) {
+        index_->search_filtered(rows, n, k, ef, ulabels.data(), distances.mutable_data(), allowed_labels.data(),
+                                allowed_labels.size(), rerank);
+      } else {
+        index_->search_batch(rows, n, k, ef, ulabels.data(), distances.mutable_data(), rerank);
+      }
+    }
+    std::int64_t* ol = labels.mutable_data();
+    for (std::size_t i = 0; i < n * k; ++i) {
+      ol[i] = ulabels[i] == std::numeric_limits<std::uint64_t>::max() ? -1 : static_cast<std::int64_t>(ulabels[i]);
+    }
+    return py::make_tuple(labels, distances);
+  }
+
+  const epzero::MultiGpuHnswIndex& raw() const noexcept { return *index_; }
+
+ private:
+  std::unique_ptr<epzero::MultiGpuHnswIndex> index_;
 };
 
 }  // namespace
@@ -1683,6 +2022,7 @@ PYBIND11_MODULE(_core, m) {
       .def("search", &Index::search, py::arg("queries"), py::arg("k") = py::none(), py::arg("ef") = py::none(),
            py::arg("rerank") = py::none(), py::arg("threads") = 1, py::arg("filter") = py::none(),
            py::arg("strategy") = "auto", py::arg("patience") = 0, py::arg("rerank_z") = py::none(),
+           py::arg("auto_shift_fallback") = true,
            "Returns (labels, distances), each of shape (n, k). `k`, `ef`, `rerank` and `rerank_z` default to\n"
            "the index's profile: k 10, ef 64 and a re-rank of 2 x k for an index built by hand, the\n"
            "calibrated settings for one from epzero.build(). With `filter` (an epzero.Filter or a list of\n"
@@ -1691,6 +2031,12 @@ PYBIND11_MODULE(_core, m) {
            "its best k have gone that many steps unchanged (`ef` then caps the beam): easy queries finish\n"
            "early, hard ones search further. Where fewer than k labels can be returned (a small index, a\n"
            "narrow filter), the remaining places hold label -1 and distance inf.")
+      .def("search_stats", &Index::search_stats, py::arg("queries"), py::arg("k") = py::none(),
+           py::arg("ef") = py::none(), py::arg("rerank") = py::none(), py::arg("threads") = 1,
+           py::arg("filter") = py::none(), py::arg("strategy") = "auto", py::arg("patience") = 0,
+           py::arg("rerank_z") = py::none(), py::arg("auto_shift_fallback") = true,
+           "Like search(), returning (labels, distances, stats) including distance_computations, nodes_expanded, "
+           "shift_fallbacks, and shift_fallback_rate.")
       .def_property_readonly("prefetch", &Index::prefetch, "(depth, lines): how far ahead the search prefetches.")
       .def_property_readonly("profile", &Index::profile,
                              "The search settings this index uses by default, how it was built, and why\n"
@@ -1749,7 +2095,8 @@ PYBIND11_MODULE(_core, m) {
            "Why `label` is or isn't among search(query, k, ef)'s results. 'cause' is one of returned,\n"
            "not-in-index, filtered-out, not-near-enough (the search was right) or search-missed, with\n"
            "the label's exact rank, whether the walk scored it, and the beam width that finds it.")
-      .def("trace", &Index::trace, py::arg("query"), py::arg("k") = 10, py::arg("ef") = py::none())
+      .def("trace", &Index::trace, py::arg("query"), py::arg("k") = 10, py::arg("ef") = py::none(),
+           py::arg("auto_shift_fallback") = true)
       .def("compact", &Index::compact, py::arg("threads") = 0, py::arg("shrink_capacity") = false,
            "A new index without deleted vectors; optionally release reserved capacity.")
       .def("save", &Index::save, py::arg("path"))
@@ -1767,11 +2114,12 @@ PYBIND11_MODULE(_core, m) {
       .def_property_readonly("payload_link_count",
                              [](const Index& self) { const auto lock = self.reading(); return self.raw().payload_link_count(); })
       .def("to_gpu",
-           [](const Index& self, bool use_fp16, int device_id) {
-             return PyGpuHnswIndex::from_index(self, use_fp16, device_id);
+           [](const Index& self, bool use_fp16, int device_id, bool use_sq8, bool rerank_on_gpu) {
+             return PyGpuHnswIndex::from_index(self, use_fp16, device_id, use_sq8, rerank_on_gpu);
            },
-           py::arg("use_fp16") = true, py::arg("device_id") = 0,
-           "Uploads this HNSW index to VRAM for CAGRA-style warp-cooperative GPU batch search.")
+           py::arg("use_fp16") = true, py::arg("device_id") = 0, py::arg("use_sq8") = false,
+           py::arg("rerank_on_gpu") = false,
+           "Uploads this HNSW index to VRAM for CAGRA-style warp-cooperative GPU batch search (FP32, FP16, or 4x SQ8 with optional on-GPU exact rerank).")
       .def("__contains__", [](const Index& self, std::uint64_t label) { const auto lock = self.reading(); return self.raw().contains(label); })
       .def("__len__", [](const Index& self) { const auto lock = self.reading(); return self.raw().live_count(); })
       .def("__repr__", [](const Index& self) {
@@ -1853,8 +2201,9 @@ PYBIND11_MODULE(_core, m) {
            "Index `texts` under `labels` (None: 0..n-1), replacing any text a label had.")
       .def("remove", &TextIndex::remove, py::arg("label"), "Forget a label; returns False if it is absent.")
       .def("search", &TextIndex::search, py::arg("query"), py::arg("k") = 10, py::arg("filter") = py::none(),
-           "Returns (labels, scores), best first, by BM25 score. Texts sharing no word with the query are omitted.\n"
-           "With `filter` (a 1-D sequence of allowed labels), only those labels are scored.")
+           py::arg("max_edits") = 0, py::arg("prefix_len") = 1,
+           "Returns (labels, scores), best first, by BM25 score. Supports CJK bigrams, \"quoted phrases\",\n"
+           "prefix wildcards (term*), and fuzzy matching (term~ / term~2 or max_edits=1..2).")
       .def("save", &TextIndex::save, py::arg("path"))
       .def_static("load", &TextIndex::load, py::arg("path"))
       .def("compact", &TextIndex::compact, "A new text index with only live documents, terms and postings.")
@@ -2004,12 +2353,14 @@ PYBIND11_MODULE(_core, m) {
       .def("search", &PyMultiVectorIndex::search, py::arg("query_tokens"), py::arg("k") = 10,
            py::arg("candidate_docs") = 0, py::arg("filter") = py::none(),
            "MaxSim search returning (labels, scores). Pass filter=labels for 2nd-stage ColBERT reranking.")
+      .def("compact", &PyMultiVectorIndex::compact, "Returns a fresh compacted copy with a clean centroid HNSW index.")
       .def("save", &PyMultiVectorIndex::save, py::arg("path"))
       .def_static("load", &PyMultiVectorIndex::load, py::arg("path"))
       .def_property_readonly("dim", [](const PyMultiVectorIndex& self) { return self.raw().dim(); })
       .def_property_readonly("metric", [](const PyMultiVectorIndex& self) { return std::string(epzero::to_string(self.raw().metric())); })
       .def_property_readonly("quantize_sq8", [](const PyMultiVectorIndex& self) { return self.raw().quantize_sq8(); })
       .def_property_readonly("total_tokens", [](const PyMultiVectorIndex& self) { return self.raw().total_tokens(); })
+      .def_property_readonly("has_centroid_index", [](const PyMultiVectorIndex& self) { return self.raw().has_centroid_index(); })
       .def("__len__", [](const PyMultiVectorIndex& self) { return self.raw().size(); })
       .def("__contains__", [](const PyMultiVectorIndex& self, std::uint64_t label) { return self.raw().contains(label); })
       .def("__repr__", [](const PyMultiVectorIndex& self) {
@@ -2021,17 +2372,20 @@ PYBIND11_MODULE(_core, m) {
                             "Native bit-packed binary HNSW index (32x compression, hardware POPCNT Hamming distance).")
       .def(py::init<std::size_t, std::size_t, std::size_t, std::uint64_t>(), py::arg("dim_bits"), py::arg("M") = 16,
            py::arg("ef_construction") = 128, py::arg("seed") = 42)
-      .def("add_bits", &PyBinaryIndex::add_bits, py::arg("data"), py::arg("labels") = py::none())
-      .def("add_float", &PyBinaryIndex::add_float, py::arg("data"), py::arg("labels") = py::none())
-      .def("add_int8", &PyBinaryIndex::add_int8, py::arg("data"), py::arg("labels") = py::none())
+      .def("add_bits", &PyBinaryIndex::add_bits, py::arg("data"), py::arg("labels") = py::none(), py::arg("threads") = 0)
+      .def("add_float", &PyBinaryIndex::add_float, py::arg("data"), py::arg("labels") = py::none(), py::arg("threads") = 0)
+      .def("add_int8", &PyBinaryIndex::add_int8, py::arg("data"), py::arg("labels") = py::none(), py::arg("threads") = 0)
       .def("remove", &PyBinaryIndex::remove, py::arg("label"))
+      .def("compact", &PyBinaryIndex::compact, "Returns a fresh tombstone-free copy.")
       .def("search_bits", &PyBinaryIndex::search_bits, py::arg("queries"), py::arg("k") = 10, py::arg("ef") = 64,
-           py::arg("filter") = py::none())
-      .def("search_float", &PyBinaryIndex::search_float, py::arg("queries"), py::arg("k") = 10, py::arg("ef") = 64)
+           py::arg("filter") = py::none(), py::arg("threads") = 1)
+      .def("search_float", &PyBinaryIndex::search_float, py::arg("queries"), py::arg("k") = 10, py::arg("ef") = 64,
+           py::arg("filter") = py::none(), py::arg("threads") = 1)
       .def("save", &PyBinaryIndex::save, py::arg("path"))
       .def_static("load", &PyBinaryIndex::load, py::arg("path"))
       .def_property_readonly("dim_bits", [](const PyBinaryIndex& self) { return self.raw().dim_bits(); })
       .def_property_readonly("byte_size", [](const PyBinaryIndex& self) { return self.raw().byte_size(); })
+      .def_property_readonly("deleted_count", [](const PyBinaryIndex& self) { return self.raw().deleted_count(); })
       .def("__len__", [](const PyBinaryIndex& self) { return self.raw().size(); })
       .def("__contains__", [](const PyBinaryIndex& self, std::uint64_t label) { return self.raw().contains(label); })
       .def("__repr__", [](const PyBinaryIndex& self) {
@@ -2043,21 +2397,85 @@ PYBIND11_MODULE(_core, m) {
                          "CUDA VRAM-resident FP32/FP16 Tensor-Core exact batch search index.")
       .def(py::init<std::size_t, const std::string&, bool, int>(), py::arg("dim"), py::arg("metric") = "l2",
            py::arg("use_fp16") = false, py::arg("device_id") = 0)
-      .def("add", &PyGpuIndex::add, py::arg("data"), py::arg("labels") = py::none())
-      .def("search", &PyGpuIndex::search, py::arg("queries"), py::arg("k") = 10, py::arg("allowed_mask") = py::none())
+      .def("add", &PyGpuIndex::add, py::arg("data"), py::arg("labels") = py::none(),
+           "Appends or upserts rows (re-adding an existing label replaces its previous vector).")
+      .def("remove", &PyGpuIndex::remove, py::arg("label"),
+           "Tombstones `label` on the GPU; returns False if absent.")
+      .def("compact", &PyGpuIndex::compact,
+           "Compacts deleted slots directly on GPU VRAM, returning the number of tombstones reclaimed.")
+      .def("search", &PyGpuIndex::search, py::arg("queries"), py::arg("k") = 10, py::arg("allowed_mask") = py::none(),
+           py::arg("filter") = py::none(),
+           "Exact batch search; pass either `filter` (1-D allowed labels) or `allowed_mask` (slot uint8 mask).")
       .def_property_readonly("dim", [](const PyGpuIndex& self) { return self.raw().dim(); })
       .def_property_readonly("metric", [](const PyGpuIndex& self) { return std::string(epzero::to_string(self.raw().metric())); })
       .def_property_readonly("use_fp16", [](const PyGpuIndex& self) { return self.raw().use_fp16(); })
       .def_property_readonly("vram_bytes", [](const PyGpuIndex& self) { return self.raw().vram_bytes(); })
+      .def_property_readonly("slot_count", [](const PyGpuIndex& self) { return self.raw().slot_count(); })
+      .def_property_readonly("deleted_count", [](const PyGpuIndex& self) { return self.raw().deleted_count(); })
+      .def("__contains__", [](const PyGpuIndex& self, std::uint64_t label) { return self.raw().contains(label); })
       .def("__len__", [](const PyGpuIndex& self) { return self.raw().size(); });
 
   py::class_<PyGpuHnswIndex>(m, "GpuHnswIndex",
                              "CUDA VRAM-resident CAGRA-style warp-cooperative GPU HNSW graph index.")
       .def_static("from_index", &PyGpuHnswIndex::from_index, py::arg("index"), py::arg("use_fp16") = true,
-                  py::arg("device_id") = 0)
-      .def("search", &PyGpuHnswIndex::search, py::arg("queries"), py::arg("k") = 10, py::arg("ef") = 64)
+                  py::arg("device_id") = 0, py::arg("use_sq8") = false, py::arg("rerank_on_gpu") = false)
+      .def("add", &PyGpuHnswIndex::add, py::arg("data"), py::arg("labels") = py::none(),
+           py::arg("ef_construction") = 64,
+           "Incrementally inserts or upserts vectors directly into the GPU graph.")
+      .def("remove", &PyGpuHnswIndex::remove, py::arg("label"),
+           "Tombstones `label` on the GPU so searches skip it while preserving graph routing.")
+      .def("compact", &PyGpuHnswIndex::compact,
+           "Compacts deleted slots out of GPU VRAM and remaps live adjacency lists.")
+      .def("search", &PyGpuHnswIndex::search, py::arg("queries"), py::arg("k") = 10, py::arg("ef") = 64,
+           py::arg("allowed_mask") = py::none(), py::arg("filter") = py::none(), py::arg("rerank") = 0,
+           "Batched GPU HNSW search (supports ef up to 1024, optional `filter`/`allowed_mask`, and `rerank` for SQ8).")
       .def_property_readonly("dim", [](const PyGpuHnswIndex& self) { return self.raw().dim(); })
       .def_property_readonly("use_fp16", [](const PyGpuHnswIndex& self) { return self.raw().use_fp16(); })
+      .def_property_readonly("use_sq8", [](const PyGpuHnswIndex& self) { return self.raw().use_sq8(); })
+      .def_property_readonly("rerank_on_gpu", [](const PyGpuHnswIndex& self) { return self.raw().rerank_on_gpu(); })
       .def_property_readonly("vram_bytes", [](const PyGpuHnswIndex& self) { return self.raw().vram_bytes(); })
+      .def_property_readonly("slot_count", [](const PyGpuHnswIndex& self) { return self.raw().slot_count(); })
+      .def_property_readonly("deleted_count", [](const PyGpuHnswIndex& self) { return self.raw().deleted_count(); })
+      .def("__contains__", [](const PyGpuHnswIndex& self, std::uint64_t label) { return self.raw().contains(label); })
       .def("__len__", [](const PyGpuHnswIndex& self) { return self.raw().size(); });
+
+  py::class_<PyMultiGpuIndex>(m, "MultiGpuIndex",
+                              "Multi-GPU sharded exact search index with parallel device fan-out and k-way merge.")
+      .def(py::init<std::size_t, const std::string&, bool, std::vector<int>>(), py::arg("dim"),
+           py::arg("metric") = "l2", py::arg("use_fp16") = false, py::arg("device_ids") = std::vector<int>{})
+      .def("add", &PyMultiGpuIndex::add, py::arg("data"), py::arg("labels") = py::none())
+      .def("remove", &PyMultiGpuIndex::remove, py::arg("label"))
+      .def("compact", &PyMultiGpuIndex::compact)
+      .def("search", &PyMultiGpuIndex::search, py::arg("queries"), py::arg("k") = 10, py::arg("filter") = py::none())
+      .def_property_readonly("dim", [](const PyMultiGpuIndex& self) { return self.raw().dim(); })
+      .def_property_readonly("metric", [](const PyMultiGpuIndex& self) { return std::string(epzero::to_string(self.raw().metric())); })
+      .def_property_readonly("use_fp16", [](const PyMultiGpuIndex& self) { return self.raw().use_fp16(); })
+      .def_property_readonly("device_ids", [](const PyMultiGpuIndex& self) { return self.raw().device_ids(); })
+      .def_property_readonly("vram_bytes", [](const PyMultiGpuIndex& self) { return self.raw().vram_bytes(); })
+      .def_property_readonly("deleted_count", [](const PyMultiGpuIndex& self) { return self.raw().deleted_count(); })
+      .def("__contains__", [](const PyMultiGpuIndex& self, std::uint64_t label) { return self.raw().contains(label); })
+      .def("__len__", [](const PyMultiGpuIndex& self) { return self.raw().size(); });
+
+  py::class_<PyMultiGpuHnswIndex>(
+      m, "MultiGpuHnswIndex",
+      "Multi-GPU sharded HNSW graph index with FP16/SQ8 VRAM compression, parallel fan-out, and k-way merge.")
+      .def_static("from_index", &PyMultiGpuHnswIndex::from_index, py::arg("index"), py::arg("use_fp16") = true,
+                  py::arg("device_ids") = std::vector<int>{}, py::arg("use_sq8") = false,
+                  py::arg("rerank_on_gpu") = false)
+      .def("add", &PyMultiGpuHnswIndex::add, py::arg("data"), py::arg("labels") = py::none(),
+           py::arg("ef_construction") = 64)
+      .def("remove", &PyMultiGpuHnswIndex::remove, py::arg("label"))
+      .def("compact", &PyMultiGpuHnswIndex::compact)
+      .def("search", &PyMultiGpuHnswIndex::search, py::arg("queries"), py::arg("k") = 10, py::arg("ef") = 64,
+           py::arg("filter") = py::none(), py::arg("rerank") = 0)
+      .def_property_readonly("dim", [](const PyMultiGpuHnswIndex& self) { return self.raw().dim(); })
+      .def_property_readonly("metric", [](const PyMultiGpuHnswIndex& self) { return std::string(epzero::to_string(self.raw().metric())); })
+      .def_property_readonly("use_fp16", [](const PyMultiGpuHnswIndex& self) { return self.raw().use_fp16(); })
+      .def_property_readonly("use_sq8", [](const PyMultiGpuHnswIndex& self) { return self.raw().use_sq8(); })
+      .def_property_readonly("rerank_on_gpu", [](const PyMultiGpuHnswIndex& self) { return self.raw().rerank_on_gpu(); })
+      .def_property_readonly("device_ids", [](const PyMultiGpuHnswIndex& self) { return self.raw().device_ids(); })
+      .def_property_readonly("vram_bytes", [](const PyMultiGpuHnswIndex& self) { return self.raw().vram_bytes(); })
+      .def_property_readonly("deleted_count", [](const PyMultiGpuHnswIndex& self) { return self.raw().deleted_count(); })
+      .def("__contains__", [](const PyMultiGpuHnswIndex& self, std::uint64_t label) { return self.raw().contains(label); })
+      .def("__len__", [](const PyMultiGpuHnswIndex& self) { return self.raw().size(); });
 }

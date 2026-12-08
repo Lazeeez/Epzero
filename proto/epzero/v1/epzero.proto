@@ -88,6 +88,9 @@ message FetchReply {
   bool has_snapshot = 2;
   uint64 snapshot_lsn = 3;
   bytes snapshot = 4;
+  bytes sparse_snapshot = 5;
+  bytes multivector_snapshot = 6;
+  bytes binary_snapshot = 7;
 }
 
 // ---- Router -> node control plane ----
@@ -126,6 +129,132 @@ message CrashRequest {
 
 message CrashReply {}
 
+// ---- Online maintenance & diagnostics ----
+
+message HealthRequest {
+  uint32 shard = 1;
+  uint32 threads = 2;
+}
+
+message HealthReply {
+  uint64 live = 1;
+  uint64 deleted = 2;
+  float growth = 3;
+  float nav_variance_built = 4;
+  float nav_variance_now = 5;
+  float code_error = 6;
+  string advice = 7;
+}
+
+message CompactRequest {
+  uint32 shard = 1;
+  uint64 epoch = 2;
+  uint32 threads = 3;
+  bool shrink_capacity = 4;
+}
+
+message CompactReply {
+  uint64 removed = 1;
+}
+
+message RetrainNavRequest {
+  uint32 shard = 1;
+  uint64 epoch = 2;
+  uint32 nav_dim = 3;
+  uint32 threads = 4;
+}
+
+message RetrainNavReply {
+  uint64 lsn = 1;
+}
+
+message RefineLinksRequest {
+  uint32 shard = 1;
+  uint64 epoch = 2;
+  uint32 ef = 3;
+  uint64 first = 4;
+  bool around = 5;
+  uint32 threads = 6;
+}
+
+message RefineLinksReply {
+  uint64 updated = 1;
+}
+
+// ---- Multi-modal shard RPCs (Sparse & ColBERT MultiVector) ----
+
+message SparseVector {
+  uint64 label = 1;
+  repeated uint32 indices = 2;
+  repeated float values = 3;
+}
+
+message UpsertSparseRequest {
+  uint32 shard = 1;
+  uint64 epoch = 2;
+  repeated SparseVector items = 3;
+}
+
+message SearchSparseRequest {
+  uint32 shard = 1;
+  repeated uint32 indices = 2;
+  repeated float values = 3;
+  uint32 k = 4;
+  repeated uint64 allowed_labels = 5;
+}
+
+message MultiVectorDoc {
+  uint64 label = 1;
+  uint32 num_tokens = 2;
+  repeated float tokens = 3;  // num_tokens * mv_dim, row-major
+}
+
+message UpsertMultiVectorRequest {
+  uint32 shard = 1;
+  uint64 epoch = 2;
+  repeated MultiVectorDoc items = 3;
+}
+
+message SearchMultiVectorRequest {
+  uint32 shard = 1;
+  uint32 num_tokens = 2;
+  repeated float query_tokens = 3;  // num_tokens * mv_dim, row-major
+  uint32 k = 4;
+  uint32 candidate_docs = 5;
+  repeated uint64 allowed_labels = 6;
+}
+
+// ---- Binary 32x bit-packed Hamming HNSW RPCs ----
+
+message UpsertBinaryRequest {
+  uint32 shard = 1;
+  uint64 epoch = 2;
+  repeated uint64 labels = 3;
+  repeated float vectors = 4;  // labels.size() * dim, row-major (sign-quantized to 1-bit)
+}
+
+message SearchBinaryRequest {
+  uint32 shard = 1;
+  repeated float query = 2;
+  uint32 k = 3;
+  uint32 ef = 4;
+  repeated uint64 allowed_labels = 5;
+}
+
+// Primary -> replica sidecar replication (Sparse, MultiVector, Binary).
+message ReplicateSidecarRequest {
+  uint32 shard = 1;
+  uint64 epoch = 2;
+  repeated SparseVector sparse_items = 3;
+  repeated MultiVectorDoc multivector_items = 4;
+  repeated uint64 binary_labels = 5;
+  repeated float binary_vectors = 6;
+}
+
+message ReplicateSidecarReply {
+  uint64 applied = 1;
+}
+
 service Node {
   rpc Upsert(UpsertRequest) returns (WriteReply);
   rpc Remove(RemoveRequest) returns (WriteReply);
@@ -137,4 +266,16 @@ service Node {
   // Chaos testing: the node acknowledges, then dies abruptly (no clean shutdown). systemd brings it
   // back, and it recovers from its write-ahead log.
   rpc Crash(CrashRequest) returns (CrashReply);
+  // Online maintenance & multi-modal RPCs.
+  rpc Health(HealthRequest) returns (HealthReply);
+  rpc Compact(CompactRequest) returns (CompactReply);
+  rpc RetrainNav(RetrainNavRequest) returns (RetrainNavReply);
+  rpc RefineLinks(RefineLinksRequest) returns (RefineLinksReply);
+  rpc UpsertSparse(UpsertSparseRequest) returns (WriteReply);
+  rpc SearchSparse(SearchSparseRequest) returns (SearchReply);
+  rpc UpsertMultiVector(UpsertMultiVectorRequest) returns (WriteReply);
+  rpc SearchMultiVector(SearchMultiVectorRequest) returns (SearchReply);
+  rpc UpsertBinary(UpsertBinaryRequest) returns (WriteReply);
+  rpc SearchBinary(SearchBinaryRequest) returns (SearchReply);
+  rpc ReplicateSidecar(ReplicateSidecarRequest) returns (ReplicateSidecarReply);
 }

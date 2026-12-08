@@ -20,8 +20,11 @@ import (
 
 // NodeConfig names a data node and where to reach it.
 type NodeConfig struct {
-	Name string `json:"name"`
-	Addr string `json:"addr"`
+	Name          string `json:"name"`
+	Addr          string `json:"addr"`
+	TLSCA         string `json:"-"` // optional PEM CA certificate path for gRPC TLS
+	TLSServerName string `json:"-"` // optional TLS server name override
+	AuthToken     string `json:"-"` // optional Bearer token sent in gRPC authorization metadata
 }
 
 // Config configures a Router.
@@ -45,6 +48,11 @@ type Config struct {
 	Store StateStore
 	// ID names this router (in leader elections and events); default "router".
 	ID string
+	// MinInSyncReplicas requires at least this many in-sync replicas alongside the primary before
+	// acknowledging writes (0 = primary-only fallback allowed; 1 = quorum 2/2 replication required).
+	MinInSyncReplicas int
+	// StrictFailover prevents promoting a lagging (not-in-sync) replica when a primary fails.
+	StrictFailover bool
 }
 
 // Consistency says which copies of a shard a search may read.
@@ -356,6 +364,10 @@ func (r *Router) failoverFrom(ctx context.Context, name string) {
 			}
 			if !r.isUp(s.Replica) {
 				r.event("unavailable", "shard %d has no live copy (%s and %s are down)", s.ID, s.Primary, s.Replica)
+				continue
+			}
+			if r.cfg.StrictFailover && !r.reportsInSync(s.Replica, s.ID) {
+				r.event("unavailable", "shard %d: strict failover refused to promote lagging replica %s", s.ID, s.Replica)
 				continue
 			}
 			s.Epoch++

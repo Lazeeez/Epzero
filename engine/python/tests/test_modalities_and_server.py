@@ -44,14 +44,32 @@ def test_sparse_multivector_binary_roundtrip(tmp_path):
     assert lbls[0] == 100
     assert sc[0] == pytest.approx(2.0, abs=0.05)
 
-    # BinaryIndex (32x bit-packed Hamming HNSW)
+    # BinaryIndex (32x bit-packed Hamming HNSW) + parallel batch + filter + compact
     bi = epzero.BinaryIndex(dim_bits=64)
     rng = np.random.default_rng(0)
     vecs = rng.normal(size=(50, 64)).astype(np.float32)
-    bi.add_float(vecs)
-    bl, bd = bi.search_float(vecs[7], k=3)
+    bi.add_float(vecs, threads=2)
+    bl, bd = bi.search_float(vecs[7], k=3, threads=2)
     assert int(bl[0, 0]) == 7
     assert float(bd[0, 0]) == 0.0
+    fbl, _ = bi.search_float(vecs[7], k=2, filter=[3, 7, 11])
+    assert int(fbl[0, 0]) == 7
+    assert bi.remove(7) and bi.deleted_count == 1
+    bi_c = bi.compact()
+    assert len(bi_c) == 49 and bi_c.deleted_count == 0
+
+    # MultiVectorIndex HNSW centroid stage-1 (>= 128 docs) + compact
+    mv_big = epzero.MultiVectorIndex(dim=8, metric="cosine")
+    for i in range(140):
+        toks = rng.normal(size=(3, 8)).astype(np.float32)
+        if i == 131:
+            toks[:] = np.eye(8, dtype=np.float32)[:3]
+        mv_big.add(i, toks)
+    assert mv_big.has_centroid_index
+    sl, _ = mv_big.search(np.eye(8, dtype=np.float32)[:2], k=3, candidate_docs=20)
+    assert int(sl[0]) == 131
+    mv_c = mv_big.compact()
+    assert len(mv_c) == 140 and mv_c.has_centroid_index
 
 
 def test_metadata_v2_arrays_geo_trigram_and_payload_links(tmp_path):
@@ -105,12 +123,25 @@ def test_gpu_api_contract():
         lbls, dists = g.search(base[:4], k=1)
         assert lbls[:, 0].tolist() == [0, 1, 2, 3]
         assert np.allclose(dists[:, 0], 0.0, atol=1e-4)
+        # Remove, label-filter, and VRAM compact
+        assert 0 in g and g.remove(0) and 0 not in g and g.deleted_count == 1
+        fl, _ = g.search(base[2:3], k=2, filter=[1, 2, 3])
+        assert int(fl[0, 0]) == 2
+        assert g.compact() == 1 and g.deleted_count == 0 and g.slot_count == 255
 
         cpu = epzero.Index(32, metric="l2", max_elements=256)
         cpu.add(base)
         gh = cpu.to_gpu(use_fp16=True)
         hl, _ = gh.search(base[:4], k=1, ef=64)
         assert (hl[:, 0] == np.arange(4)).sum() >= 3
+        # Wide ef > 256, label-filter, and GPU remove
+        hl_wide, _ = gh.search(base[:4], k=1, ef=384)
+        assert (hl_wide[:, 0] == np.arange(4)).sum() >= 3
+        hf, _ = gh.search(base[10:11], k=2, ef=128, filter=[5, 10, 15])
+        assert int(hf[0, 0]) == 10
+        assert gh.remove(10) and 10 not in gh and gh.deleted_count == 1
+        hf2, _ = gh.search(base[10:11], k=2, ef=128, filter=[5, 10, 15])
+        assert 10 not in hf2[0].tolist()
 
 
 def test_http_rest_server_end_to_end(tmp_path):
@@ -184,7 +215,229 @@ def test_http_rest_server_end_to_end(tmp_path):
         st, _ = _http_json(f"{srv.url}/collections/docs/compact", method="POST", api_key=api_key)
         assert st == 200
 
-    # Reopen server from same data dir to verify persistence across restarts.
-    with EpzeroServer(str(tmp_path / "srv"), host="127.0.0.1", port=0, api_key=api_key) as srv2:
+    # Reopen server from same data dir to verify persistence across restarts, /metrics, body limit, and sidecar WAL crash recovery.
+    with EpzeroServer(str(tmp_path / "srv"), host="127.0.0.1", port=0, auth_token=api_key, max_body_bytes=4096) as srv2:
         st, info = _http_json(f"{srv2.url}/collections/docs", api_key=api_key)
         assert st == 200 and info["count"] == 2 and info["has_sparse"] and info["has_multivector"]
+
+        # Prometheus /metrics endpoint
+        with urllib.request.urlopen(f"{srv2.url}/metrics", timeout=10) as resp:
+            metrics_txt = resp.read().decode("utf-8")
+        assert "epzero_http_requests_total" in metrics_txt
+        assert 'epzero_collection_documents{collection="docs"} 2' in metrics_txt
+
+        # Oversized body -> 413 Payload Too Large
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            _http_json(
+                f"{srv2.url}/collections/docs/search",
+                method="POST",
+                api_key=api_key,
+                body={"mode": "dense", "vector": [0.0] * 2000},
+            )
+        assert exc.value.code == 413
+
+        # Upsert a 3rd doc with sparse + multivector and simulate crash BEFORE save_sidecars()
+        st, up3 = _http_json(
+            f"{srv2.url}/collections/docs/upsert",
+            method="POST",
+            api_key=api_key,
+            body={
+                "ids": ["d3"],
+                "vectors": [[0.0, 0.0, 1.0, 0.0]],
+                "texts": ["crash recovery wal test"],
+                "sparse_vectors": [{"indices": [99], "values": [5.0]}],
+                "multivectors": [[[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]],
+            },
+        )
+        assert st == 200 and up3["count"] == 3
+        # Simulate sudden process crash: close underlying handles WITHOUT calling save_sidecars(),
+        # then append a torn tail record to sidecars.wal.
+        bundle = srv2.registry.get("docs")
+        wal_path = tmp_path / "srv" / "docs" / "sidecars.wal"
+        assert wal_path.exists() and wal_path.stat().st_size > 0
+        bundle.sidecar_wal.close()
+        bundle.collection.close()
+        srv2.registry._bundles.clear()
+        with open(wal_path, "ab") as f:
+            f.write(b"\xff\x00\x00\x00\xde\xad")  # torn tail bytes
+
+    # Reopen after simulated crash: sidecars.wal must replay d3 sparse + multivector cleanly!
+    with EpzeroServer(str(tmp_path / "srv"), host="127.0.0.1", port=0, api_key=api_key) as srv3:
+        st, sres = _http_json(
+            f"{srv3.url}/collections/docs/search",
+            method="POST",
+            api_key=api_key,
+            body={"mode": "sparse", "k": 1, "sparse_query": {"indices": [99], "values": [1.0]}},
+        )
+        assert st == 200 and sres["hits"][0]["id"] == "d3"
+        st, mres = _http_json(
+            f"{srv3.url}/collections/docs/search",
+            method="POST",
+            api_key=api_key,
+            body={"mode": "dense", "k": 1, "query_tokens": [[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]},
+        )
+        assert st == 200 and mres["hits"][0]["id"] == "d3"
+
+
+def test_multimodal_collection_and_text_v2(tmp_path):
+    # 1. TextIndex v2: CJK bigrams, exact phrase, prefix*, fuzzy max_edits
+    ti = epzero.TextIndex()
+    ti.add([0, 1, 2], [
+        "fast vector search engine 東京大学",
+        "search engine for fast vector queries",
+        "embedded database with fuzzy matching",
+    ])
+    lbls, _ = ti.search('"vector search"', k=5)
+    assert lbls.tolist() == [0]
+    lbls, _ = ti.search("東京大学", k=5)
+    assert lbls.tolist()[0] == 0
+    lbls, _ = ti.search("embed*", k=5)
+    assert lbls.tolist() == [2]
+    lbls, _ = ti.search("databse", k=5, max_edits=1)
+    assert lbls.tolist() == [2]
+
+    # 2. Standalone Collection.build with dense + text + sparse + multivector + binary
+    rng = np.random.default_rng(123)
+    vecs = rng.standard_normal((16, 64)).astype(np.float32)
+    doc_ids = [f"doc-{i}" for i in range(16)]
+    texts = [f"document number {i} {'vector search' if i == 3 else 'other text'}" for i in range(16)]
+    sparse_vecs = [{"indices": [i + 1, 100], "values": [3.0, 0.5]} for i in range(16)]
+    mvs = [rng.standard_normal((4, 8)).astype(np.float32) for _ in range(16)]
+    col = epzero.Collection.build(
+        doc_ids, vecs, texts=texts, sparse_vectors=sparse_vecs, multivectors=mvs, binary=True
+    )
+    assert col.sparse is not None and len(col.sparse) == 16
+    assert col.multivector is not None and len(col.multivector) == 16
+    assert col.binary is not None and len(col.binary) == 16
+
+    # All retrieval modes + hybrid + stage-2 ColBERT rerank
+    r_sp = col.retrieve(["q"], sparse_queries=[{"indices": [8], "values": [1.0]}], k=2, mode="sparse")
+    assert r_sp["q"][0][0] == "doc-7"
+    r_bin = col.retrieve(["q"], vectors=vecs[5:6], k=3, mode="binary")
+    assert r_bin["q"][0][0] == "doc-5"
+    r_mv = col.retrieve(["q"], multivector_queries=[mvs[9]], k=2, mode="multivector")
+    assert r_mv["q"][0][0] == "doc-9"
+    r_hyb = col.retrieve(
+        ["q"],
+        vectors=vecs[3:4],
+        texts=['"vector search"'],
+        sparse_queries=[{"indices": [4], "values": [2.0]}],
+        multivector_queries=[mvs[3]],
+        k=3,
+        mode="hybrid",
+    )
+    assert r_hyb["q"][0][0] == "doc-3"
+
+    # Snapshot save/load roundtrip preserves all modalities
+    snap_dir = tmp_path / "snap"
+    col.save(str(snap_dir))
+    loaded = epzero.Collection.load(str(snap_dir))
+    assert loaded.sparse is not None and len(loaded.sparse) == 16
+    assert loaded.multivector is not None and len(loaded.multivector) == 16
+    assert loaded.binary is not None and len(loaded.binary) == 16
+    assert loaded.retrieve(["q"], sparse_queries=[{"indices": [8], "values": [1.0]}], k=1, mode="sparse")["q"][0][0] == "doc-7"
+
+    # Durable Collection.open with all modalities + WAL replay on reopen
+    dur_dir = tmp_path / "durable"
+    with epzero.Collection.open(
+        str(dur_dir), dim=64, metric="cosine", text=True, sparse=True, multivector_dim=8, binary=True
+    ) as dcol:
+        dcol.add(
+            ["a", "b"],
+            vecs[:2],
+            texts=["alpha vector search", "beta storage"],
+            sparse_vectors=[{"indices": [10], "values": [4.0]}, {"indices": [20], "values": [4.0]}],
+            multivectors=[mvs[0], mvs[1]],
+        )
+        # Do NOT checkpoint() before closing — reopen must replay docs.wal cleanly!
+
+    with epzero.Collection.open(str(dur_dir)) as dcol2:
+        assert len(dcol2) == 2
+        assert dcol2.sparse is not None and len(dcol2.sparse) == 2
+        assert dcol2.multivector is not None and len(dcol2.multivector) == 2
+        assert dcol2.binary is not None and len(dcol2.binary) == 2
+        assert dcol2.retrieve(["q"], sparse_queries=[{"indices": [20], "values": [1.0]}], k=1, mode="sparse")["q"][0][0] == "b"
+        assert dcol2.retrieve(["q"], multivector_queries=[mvs[0]], k=1, mode="multivector")["q"][0][0] == "a"
+        assert dcol2.retrieve(["q"], vectors=vecs[1:2], k=1, mode="binary")["q"][0][0] == "b"
+        dcol2.remove(["a"])
+        dcol2.compact()
+        assert len(dcol2) == 1 and len(dcol2.sparse) == 1 and len(dcol2.multivector) == 1 and len(dcol2.binary) == 1
+
+
+def test_presets_and_concurrent_readers_writers():
+    import concurrent.futures
+
+    rng = np.random.default_rng(123)
+    vecs = rng.standard_normal((1200, 256)).astype(np.float32)
+
+    p_fast = epzero.plan(vecs, metric="cosine", preset="fast")
+    assert p_fast.refine is False
+    assert p_fast.fill_after is False
+
+    p_stream = epzero.plan(vecs, metric="cosine", preset="streaming")
+    assert p_stream.extra_backlinks == 2
+    assert p_stream.refine is True
+
+    p_hr = epzero.plan(vecs, metric="cosine", preset="high_recall")
+    assert p_hr.M == 32
+
+    # Non-blocking concurrent readers + writers, including crossing initial capacity boundary safely.
+    idx = epzero.Index(dim=32, metric="l2", max_elements=350, M=12, ef_construction=64)
+    init = rng.standard_normal((200, 32)).astype(np.float32)
+    idx.add(init, labels=np.arange(200, dtype=np.uint64))
+
+    def writer(tid: int, start: int):
+        trng = np.random.default_rng(1000 + tid)
+        batch = trng.standard_normal((100, 32)).astype(np.float32)
+        idx.add(batch, labels=np.arange(start, start + 100, dtype=np.uint64))
+        return 100
+
+    def reader(tid: int):
+        trng = np.random.default_rng(2000 + tid)
+        q = trng.standard_normal((10, 32)).astype(np.float32)
+        for _ in range(10):
+            labels, dists = idx.search(q, k=5, ef=32)
+            assert labels.shape == (10, 5)
+            assert np.all(np.isfinite(dists)), f"non-finite dists: labels={labels} dists={dists}"
+        return 10
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(writer, i, 200 + i * 100) for i in range(3)]
+        futs += [pool.submit(reader, i) for i in range(3)]
+        for f in futs:
+            f.result()
+    assert len(idx) == 500
+
+
+def test_auto_maintain_and_shift_fallback_metrics(tmp_path):
+    rng = np.random.default_rng(77)
+    n, dim = 400, 128
+    sub_a = np.zeros((n, dim), dtype=np.float32)
+    sub_b = np.zeros((n, dim), dtype=np.float32)
+    sub_a[:, :24] = rng.standard_normal((n, 24)).astype(np.float32) * 3.0
+    sub_a[:, 24:] = rng.standard_normal((n, dim - 24)).astype(np.float32) * 0.03
+    sub_b[:, 32:64] = rng.standard_normal((n, 32)).astype(np.float32) * 4.0
+    sub_b[:, :32] = rng.standard_normal((n, 32)).astype(np.float32) * 0.03
+    sub_b[:, 64:] = rng.standard_normal((n, dim - 64)).astype(np.float32) * 0.03
+
+    idx = epzero.Index(dim=dim, metric="l2", max_elements=2 * n, M=16, ef_construction=80,
+                       quantization="sq8", keep_vectors=True, nav_dim=32, nav_rotate=True, seed=7)
+    idx.train(sub_a)
+    idx.add(np.vstack([sub_a, sub_b]))
+
+    # In-distribution queries should have ~0% fallback rate; orthogonal OOD queries should trigger fallback.
+    _, _, st_id = idx.search_stats(sub_a[:20], k=5, ef=64, auto_shift_fallback=True)
+    _, _, st_ood = idx.search_stats(sub_b[:20], k=5, ef=64, auto_shift_fallback=True)
+    assert st_id["queries"] == 20 and st_id["shift_fallback_rate"] <= 0.10
+    assert st_ood["queries"] == 20 and st_ood["shift_fallback_rate"] >= 0.80
+    tr = idx.trace(sub_b[0], k=5, ef=64, auto_shift_fallback=True)
+    assert tr["shift_fallback"] is True
+
+    # Zero-knob auto_maintain: no-op when healthy, compacts + retrains when tombstones/drift cross thresholds.
+    col = epzero.Collection.build([f"d{i}" for i in range(100)], sub_a[:100], metric="l2", recall=0.95)
+    noop = col.maintain()
+    assert noop["actions"] == []
+    col.remove([f"d{i}" for i in range(25)])
+    rep = col.maintain(tombstone_ratio=0.15)
+    assert "compacted" in rep["actions"]
+    assert col.index.deleted_count == 0

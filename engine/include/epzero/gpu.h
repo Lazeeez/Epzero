@@ -50,18 +50,33 @@ class GpuIndex {
   GpuIndex(GpuIndex&& other) noexcept;
   GpuIndex& operator=(GpuIndex&& other) noexcept;
 
-  // Appends `n` vectors (n * dim floats) with `labels` (optional: if null, uses 0..n-1 offset by current size).
+  // Appends or upserts `n` vectors (n * dim floats) with `labels` (optional: if null, uses consecutive ids).
+  // Re-adding an existing label tombstones its previous slot and maps the label to the new slot.
   void add_batch(const std::uint64_t* labels, const float* vectors, std::size_t n);
 
+  // Tombstones `label` so it is excluded from search. Returns true if it was live.
+  bool remove(std::uint64_t label);
+
+  // Compacts deleted slots directly on GPU VRAM, reclaiming memory. Returns tombstones removed.
+  std::size_t compact();
+
   // Batch exact top-k search. Writes `n_queries * k` labels and distances (closest first).
-  // `allowed_mask` (optional, length == size()): 1 = allowed, 0 = excluded.
+  // `allowed_mask` (optional, length == slot_count()): 1 = allowed, 0 = excluded.
   void search_batch(const float* queries, std::size_t n_queries, std::size_t k, std::uint64_t* out_labels,
                     float* out_distances, const std::uint8_t* allowed_mask = nullptr) const;
 
-  std::size_t size() const noexcept;
+  // Batch exact top-k search restricted to `allowed_labels[0..allowed_count)`.
+  void search_filtered(const float* queries, std::size_t n_queries, std::size_t k, std::uint64_t* out_labels,
+                       float* out_distances, const std::uint64_t* allowed_labels, std::size_t allowed_count) const;
+
+  bool contains(std::uint64_t label) const noexcept;
+  std::size_t size() const noexcept;          // live vectors
+  std::size_t slot_count() const noexcept;    // physical VRAM slots (live + tombstones)
+  std::size_t deleted_count() const noexcept; // tombstoned slots awaiting compact()
   std::size_t dim() const noexcept;
   Metric metric() const noexcept;
   bool use_fp16() const noexcept;
+  bool use_sq8() const noexcept;
   int device_id() const noexcept;
   std::size_t vram_bytes() const noexcept;
 
@@ -76,7 +91,8 @@ class GpuIndex {
 class GpuHnswIndex {
  public:
   static std::unique_ptr<GpuHnswIndex> from_index(const HnswIndex& cpu_index, bool use_fp16 = true,
-                                                  int device_id = 0);
+                                                  int device_id = 0, bool use_sq8 = false,
+                                                  bool rerank_on_gpu = false);
   ~GpuHnswIndex();
 
   GpuHnswIndex(const GpuHnswIndex&) = delete;
@@ -84,20 +100,120 @@ class GpuHnswIndex {
   GpuHnswIndex(GpuHnswIndex&& other) noexcept;
   GpuHnswIndex& operator=(GpuHnswIndex&& other) noexcept;
 
-  // Batched GPU graph traversal. `ef` is clamped to [k, 256] (shared-memory beam capacity).
-  void search_batch(const float* queries, std::size_t n_queries, std::size_t k, std::size_t ef,
-                    std::uint64_t* out_labels, float* out_distances) const;
+  // Inserts or upserts `n` new vectors directly into the GPU graph, linking each to its nearest
+  // neighbors found on GPU (`ef_construction` beam width) and adding reciprocal links.
+  void add_batch(const std::uint64_t* labels, const float* vectors, std::size_t n, std::size_t ef_construction = 64);
 
-  std::size_t size() const noexcept;
+  // Tombstones `label` on the GPU so future searches never return it (still routes graph traversal).
+  bool remove(std::uint64_t label);
+  bool contains(std::uint64_t label) const noexcept;
+
+  // Compacts deleted slots out of VRAM, remapping live adjacency lists and updating entry_id.
+  // Returns the number of tombstones reclaimed.
+  std::size_t compact();
+
+  // Batched GPU graph traversal. Uses shared memory for ef <= 256 and global workspace up to ef <= 1024.
+  // Optional `allowed_mask` (length == slot_count()): 1 = allowed, 0 = excluded from top-k results.
+  void search_batch(const float* queries, std::size_t n_queries, std::size_t k, std::size_t ef,
+                    std::uint64_t* out_labels, float* out_distances,
+                    const std::uint8_t* allowed_mask = nullptr, std::size_t rerank = 0) const;
+
+  // Batched GPU graph traversal restricted to `allowed_labels[0..allowed_count)`.
+  void search_filtered(const float* queries, std::size_t n_queries, std::size_t k, std::size_t ef,
+                       std::uint64_t* out_labels, float* out_distances,
+                       const std::uint64_t* allowed_labels, std::size_t allowed_count,
+                       std::size_t rerank = 0) const;
+
+  std::size_t size() const noexcept;          // live vectors
+  std::size_t slot_count() const noexcept;    // physical graph slots
+  std::size_t deleted_count() const noexcept; // tombstoned slots
   std::size_t dim() const noexcept;
   Metric metric() const noexcept;
   bool use_fp16() const noexcept;
+  bool use_sq8() const noexcept;
+  bool rerank_on_gpu() const noexcept;
   int device_id() const noexcept;
   std::size_t vram_bytes() const noexcept;
 
  private:
   struct Impl;
   explicit GpuHnswIndex(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+};
+
+// Multi-GPU sharded exact search index: balances vectors across multiple CUDA devices, runs
+// search_batch / search_filtered in parallel across devices, and k-way merges exact top-k.
+class MultiGpuIndex {
+ public:
+  MultiGpuIndex(std::size_t dim, Metric metric = Metric::L2, bool use_fp16 = false,
+                std::vector<int> device_ids = {});
+  ~MultiGpuIndex();
+
+  MultiGpuIndex(const MultiGpuIndex&) = delete;
+  MultiGpuIndex& operator=(const MultiGpuIndex&) = delete;
+  MultiGpuIndex(MultiGpuIndex&& other) noexcept;
+  MultiGpuIndex& operator=(MultiGpuIndex&& other) noexcept;
+
+  void add_batch(const std::uint64_t* labels, const float* vectors, std::size_t n);
+  bool remove(std::uint64_t label);
+  std::size_t compact();
+  void search_batch(const float* queries, std::size_t n_queries, std::size_t k, std::uint64_t* out_labels,
+                    float* out_distances) const;
+  void search_filtered(const float* queries, std::size_t n_queries, std::size_t k, std::uint64_t* out_labels,
+                       float* out_distances, const std::uint64_t* allowed_labels, std::size_t allowed_count) const;
+
+  bool contains(std::uint64_t label) const noexcept;
+  std::size_t size() const noexcept;
+  std::size_t deleted_count() const noexcept;
+  std::size_t dim() const noexcept;
+  Metric metric() const noexcept;
+  bool use_fp16() const noexcept;
+  std::vector<int> device_ids() const;
+  std::size_t vram_bytes() const noexcept;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// Multi-GPU sharded HNSW graph index: distributes graph shards across CUDA devices (with optional
+// FP16 2x or SQ8 4x VRAM compression), fans out search_batch/search_filtered in parallel, and
+// k-way merges top-k results.
+class MultiGpuHnswIndex {
+ public:
+  static std::unique_ptr<MultiGpuHnswIndex> from_index(const HnswIndex& cpu_index, bool use_fp16 = true,
+                                                       std::vector<int> device_ids = {}, bool use_sq8 = false,
+                                                       bool rerank_on_gpu = false);
+  ~MultiGpuHnswIndex();
+
+  MultiGpuHnswIndex(const MultiGpuHnswIndex&) = delete;
+  MultiGpuHnswIndex& operator=(const MultiGpuHnswIndex&) = delete;
+  MultiGpuHnswIndex(MultiGpuHnswIndex&& other) noexcept;
+  MultiGpuHnswIndex& operator=(MultiGpuHnswIndex&& other) noexcept;
+
+  void add_batch(const std::uint64_t* labels, const float* vectors, std::size_t n, std::size_t ef_construction = 64);
+  bool remove(std::uint64_t label);
+  std::size_t compact();
+  void search_batch(const float* queries, std::size_t n_queries, std::size_t k, std::size_t ef,
+                    std::uint64_t* out_labels, float* out_distances, std::size_t rerank = 0) const;
+  void search_filtered(const float* queries, std::size_t n_queries, std::size_t k, std::size_t ef,
+                       std::uint64_t* out_labels, float* out_distances, const std::uint64_t* allowed_labels,
+                       std::size_t allowed_count, std::size_t rerank = 0) const;
+
+  bool contains(std::uint64_t label) const noexcept;
+  std::size_t size() const noexcept;
+  std::size_t deleted_count() const noexcept;
+  std::size_t dim() const noexcept;
+  Metric metric() const noexcept;
+  bool use_fp16() const noexcept;
+  bool use_sq8() const noexcept;
+  bool rerank_on_gpu() const noexcept;
+  std::vector<int> device_ids() const;
+  std::size_t vram_bytes() const noexcept;
+
+ private:
+  struct Impl;
+  explicit MultiGpuHnswIndex(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 };
 

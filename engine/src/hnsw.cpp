@@ -477,6 +477,7 @@ class HnswIndex::Scorer {
       c += query[i] * index.sq8_min_[i];
       qq += query[i] * query[i];
     }
+    if (index.params_.nav_dim != 0 && !index.nav_basis_.empty()) proj_norm_sq_ = qq;
     base_ = l2_ ? qq - 2.0f * c : 1.0f - c;
     if (!use_int) return;  // float SQ8 kernel
     // Integer kernel: single-pass top-(outliers + 1) selection to detect whether dominant outlier
@@ -694,6 +695,8 @@ class HnswIndex::Scorer {
     return full(id);
   }
   bool bounded_mode() const noexcept { return rbq_words_ != 0; }
+  float projected_norm_sq() const noexcept { return proj_norm_sq_; }
+  void fallback_to_exact() noexcept { adc_ = false; }
   // What the distance computation will read first, for prefetching.
   const void* address(id_t id) const noexcept {
     return adc_ ? static_cast<const void*>(index_.record(id)) : static_cast<const void*>(full_base_ + id * full_stride_);
@@ -719,6 +722,7 @@ class HnswIndex::Scorer {
   bool four_bit_ = false;
   bool l2_ = false;
   float base_ = 0.0f;
+  float proj_norm_sq_ = -1.0f;
   static constexpr std::size_t kInlineProj = 512;
   static constexpr std::size_t kInlineDim = 512;
   float proj_buf_[kInlineProj];
@@ -2371,8 +2375,10 @@ SearchFilter HnswIndex::make_filter(const std::uint64_t* labels, std::size_t cou
 std::vector<HnswIndex::Candidate> HnswIndex::select_neighbors(std::vector<Candidate> candidates,
                                                               std::size_t max_count) const {
   if (candidates.size() <= max_count) return candidates;
-  std::sort(candidates.begin(), candidates.end(),
-            [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; });
+  const auto closer = [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; };
+  if (!std::is_sorted(candidates.begin(), candidates.end(), closer)) {
+    std::sort(candidates.begin(), candidates.end(), closer);
+  }
 
   std::vector<Candidate> kept;
   std::vector<Candidate> pruned;
@@ -2569,26 +2575,53 @@ void HnswIndex::add(std::uint64_t label, const float* vector) {
   SearchStats unused;
   if (level < top_level) entry_point = greedy_descend(scorer, entry_point, top_level, level, unused, nullptr);
 
-  for (int layer = std::min(level, top_level); layer >= 0; --layer) {
+  const int max_connect = std::min(level, top_level);
+  if (max_connect == 0) {
     std::vector<Candidate> candidates =
-        search_layer(scorer, entry_point, params_.ef_construction, layer, unused, nullptr);
-    // A concurrent insert may have linked to us already, making us reachable from our own search.
+        search_layer(scorer, entry_point, params_.ef_construction, 0, unused, nullptr);
     std::erase_if(candidates, [id](const Candidate& c) { return c.id == id; });
     if (candidates.empty() && deleted_count_.load(std::memory_order_relaxed) > 0) {
-      // Every node the search reached is deleted (e.g. all of them were): new nodes normally don't
-      // link to tombstones, but with no live neighbour this one would be unreachable. Link through
-      // the tombstones instead; they keep routing searches until the index is compacted.
-      candidates = search_layer(scorer, entry_point, params_.ef_construction, layer, unused, nullptr, true);
+      candidates = search_layer(scorer, entry_point, params_.ef_construction, 0, unused, nullptr, true);
       std::erase_if(candidates, [id](const Candidate& c) { return c.id == id; });
     }
-    if (candidates.empty()) continue;
-    entry_point = candidates.front().id;
-    if (layer == 0 && params_.extra_backlinks > 0) {
-      const std::vector<Candidate> chosen = select_neighbors(candidates, params_.M);
+    if (!candidates.empty()) {
+      if (params_.extra_backlinks > 0) {
+        const std::vector<Candidate> chosen = select_neighbors(candidates, params_.M);
+        connect(id, chosen, 0);
+        add_extra_backlinks(id, candidates, chosen);
+      } else {
+        connect(id, select_neighbors(std::move(candidates), params_.M), 0);
+      }
+    }
+  } else {
+    // Find neighbors top-down, then connect bottom-up (layer 0 first) so a concurrent reader
+    // descending upper layers can never reach `id` at layer 0 while its layer-0 links are empty.
+    std::vector<std::vector<Candidate>> layer_chosen(static_cast<std::size_t>(max_connect) + 1);
+    std::vector<Candidate> layer0_candidates;
+    for (int layer = max_connect; layer >= 0; --layer) {
+      std::vector<Candidate> candidates =
+          search_layer(scorer, entry_point, params_.ef_construction, layer, unused, nullptr);
+      std::erase_if(candidates, [id](const Candidate& c) { return c.id == id; });
+      if (candidates.empty() && deleted_count_.load(std::memory_order_relaxed) > 0) {
+        candidates = search_layer(scorer, entry_point, params_.ef_construction, layer, unused, nullptr, true);
+        std::erase_if(candidates, [id](const Candidate& c) { return c.id == id; });
+      }
+      if (candidates.empty()) continue;
+      entry_point = candidates.front().id;
+      if (layer == 0 && params_.extra_backlinks > 0) {
+        layer_chosen[0] = select_neighbors(candidates, params_.M);
+        layer0_candidates = std::move(candidates);
+      } else {
+        layer_chosen[static_cast<std::size_t>(layer)] = select_neighbors(std::move(candidates), params_.M);
+      }
+    }
+    for (int layer = 0; layer <= max_connect; ++layer) {
+      const auto& chosen = layer_chosen[static_cast<std::size_t>(layer)];
+      if (chosen.empty()) continue;
       connect(id, chosen, layer);
-      add_extra_backlinks(id, candidates, chosen);
-    } else {
-      connect(id, select_neighbors(std::move(candidates), params_.M), layer);
+      if (layer == 0 && params_.extra_backlinks > 0) {
+        add_extra_backlinks(id, layer0_candidates, chosen);
+      }
     }
   }
 
@@ -2675,7 +2708,25 @@ std::size_t HnswIndex::search_core(const float* query, std::size_t k, const Sear
   }
 
   SearchStats stats;
-  const Scorer scorer(*this, query, /*adc=*/quantized() && !walk_full_);
+  Scorer scorer(*this, query, /*adc=*/quantized() && !walk_full_);
+  // Zero-sample online distribution-shift detection: when walking on principal directions with full
+  // vectors available, check how much of the query's squared norm lies inside the learned subspace
+  // (reusing the projection already computed by Scorer with zero extra matrix-vector work).
+  // Orthogonal / cross-modal queries lose nearly all energy in the data basis and automatically
+  // fall back to exact full-dimension traversal for this query.
+  if (options.auto_shift_fallback && scorer.projected_norm_sq() >= 0.0f &&
+      params_.nav_dim < params_.dim && has_full_vectors()) {
+    const float q_norm_sq = (params_.metric == Metric::Cosine) ? 1.0f : (1.0f - dot_(query, query, params_.dim));
+    if (q_norm_sq > 1e-12f) {
+      const float energy_ratio = scorer.projected_norm_sq() / q_norm_sq;
+      const float baseline = profile_.nav_variance > 0.0f ? profile_.nav_variance : 0.80f;
+      const float threshold = std::max(0.25f, 0.40f * baseline);
+      if (energy_ratio < threshold) {
+        scorer.fallback_to_exact();
+        stats.shift_fallback = true;
+      }
+    }
+  }
   const std::size_t ef = std::max(options.ef, k);
   bool scanned_exact = false;
   if (options.filter == nullptr) {
@@ -2710,7 +2761,7 @@ std::size_t HnswIndex::search_core(const float* query, std::size_t k, const Sear
 
   // Quantized: the beam ran on approximate distances; re-score the best candidates exactly.
   // (RaBitQ's beam and full-vector exact scans already hold exact distances.)
-  const bool beam_exact = scorer.bounded_mode() || scanned_exact;
+  const bool beam_exact = scorer.bounded_mode() || scanned_exact || stats.shift_fallback;
   if (quantized() && (full_ || half_) && !candidates.empty() && !beam_exact) {
     std::size_t rerank = options.rerank == 0 ? 2 * k : std::max(options.rerank, k);
     if (options.rerank_z > 0.0f) rerank = std::max(rerank, options.ef);   // the early stop ends it sooner
@@ -2923,8 +2974,13 @@ std::size_t HnswIndex::refine_links(std::size_t threads, std::size_t ef, bool ex
     }
     const Scorer scorer(*this, v, /*adc=*/!has_full_vectors() || (params_.fast_build && !exact));
     SearchStats unused;
-    id_t from = static_cast<id_t>(entry & 0xffffffffu);
-    if (top_level > 0) from = greedy_descend(scorer, from, top_level, 0, unused, nullptr);
+    // Start directly at `id` when it already has layer-0 links: skips upper-layer descent and
+    // launches the beam in `id`'s exact local Voronoi neighborhood.
+    id_t from = id;
+    if (load_link(links_of(id, 0)[0]) == 0) {
+      from = static_cast<id_t>(entry & 0xffffffffu);
+      if (top_level > 0) from = greedy_descend(scorer, from, top_level, 0, unused, nullptr);
+    }
     std::vector<Candidate> candidates = search_layer(scorer, from, ef, 0, unused, nullptr);
     std::erase_if(candidates, [id](const Candidate& c) { return c.id == id; });
     if (!candidates.empty()) connect(id, select_neighbors(std::move(candidates), max_links0_), 0);
@@ -2986,11 +3042,35 @@ std::size_t HnswIndex::fill_free_links(std::size_t threads) {
         scored.push_back({full_distance(anchor, filtered[k]), filtered[k]});
       }
     } else {
-      thread_local std::vector<float> weights;
-      if (folds_pairs()) weights.resize(code_dim());
-      const FoldedNode node = fold_node(id, folds_pairs() ? weights.data() : nullptr);
-      for (const id_t other : filtered) {
-        scored.push_back({pair_distance(node, other), other});
+      thread_local std::vector<float> anchor_buf;
+      const float* anchor = nullptr;
+      if (has_full_vectors()) {
+        anchor = full_floats(id, anchor_buf);
+      } else {
+        anchor_buf.resize(params_.dim);
+        decode(id, anchor_buf.data());
+        anchor = anchor_buf.data();
+      }
+      const Scorer scorer(*this, anchor, /*adc=*/true);
+      std::size_t k = 0;
+      if (scorer.can_score4()) {
+        float ds[4];
+        for (; k + 4 <= filtered.size(); k += 4) {
+          if (k + 8 <= filtered.size()) {
+            prefetch(scorer.address(filtered[k + 4]));
+            prefetch(scorer.address(filtered[k + 5]));
+            prefetch(scorer.address(filtered[k + 6]));
+            prefetch(scorer.address(filtered[k + 7]));
+          }
+          scorer.score4(filtered[k], filtered[k + 1], filtered[k + 2], filtered[k + 3], ds);
+          scored.push_back({ds[0], filtered[k]});
+          scored.push_back({ds[1], filtered[k + 1]});
+          scored.push_back({ds[2], filtered[k + 2]});
+          scored.push_back({ds[3], filtered[k + 3]});
+        }
+      }
+      for (; k < filtered.size(); ++k) {
+        scored.push_back({scorer(filtered[k]), filtered[k]});
       }
     }
     const std::size_t free_slots = std::min(max_links0_ - orig_count, scored.size());

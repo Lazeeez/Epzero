@@ -95,6 +95,7 @@ struct SearchStats {
   std::size_t full_distance_computations = 0;
   std::size_t nodes_expanded = 0;
   FilterStrategy strategy = FilterStrategy::Auto;  // what a filtered search used
+  bool shift_fallback = false;                     // true when zero-sample shift detection fell back to full-dim walk
 };
 
 // Which labels a search may return. Compiled against one index by HnswIndex::make_filter(), so
@@ -157,6 +158,10 @@ struct SearchOptions {
   // Optional: only labels the filter allows are returned. Must come from this index's make_filter().
   const SearchFilter* filter = nullptr;
   FilterStrategy strategy = FilterStrategy::Auto;  // with a filter: force a strategy (benchmarks)
+  // Zero-sample runtime distribution-shift protection: on principal-direction walks with kept full
+  // vectors, if a query's subspace energy ratio drops far below the corpus subspace energy, fall back
+  // to an exact full-dimension walk for that query automatically.
+  bool auto_shift_fallback = true;
 };
 
 // Why a label is, or isn't, in a search's results: the answer to "why wasn't this retrieved?".

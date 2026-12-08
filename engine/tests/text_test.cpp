@@ -119,6 +119,62 @@ TEST(TextIndex, StemsEnglishWords) {
   EXPECT_EQ(plain.terms("Connections"), (std::vector<std::string>{"connections"}));
 }
 
+TEST(TextIndex, CjkBigramsPhrasesPrefixAndFuzzy) {
+  // CJK overlapping bigrams + Unicode punctuation separation + Latin-1/Cyrillic case-folding.
+  EXPECT_EQ(TextIndex::tokenize("東京大学、検索エンジン"),
+            (std::vector<std::string>{"東京", "京大", "大学", "検索", "索エ", "エン", "ンジ", "ジン"}));
+  EXPECT_EQ(TextIndex::tokenize("CAFÉ ÜBER Москва"), (std::vector<std::string>{"café", "über", "москва"}));
+
+  TextIndex idx;
+  idx.add(1, "fast vector search engine in 東京大学");
+  idx.add(2, "search engine for fast vector queries");
+  idx.add(3, "embedded database with fuzzy matching");
+  idx.add(4, "東京タワーと検索システム");
+
+  // CJK bigram retrieval matches Tokyo University even on a 2-char query.
+  const auto cjk_hits = idx.search("東京大学", 5);
+  ASSERT_FALSE(cjk_hits.empty());
+  EXPECT_EQ(cjk_hits[0].label, 1u);
+
+  // Exact quoted phrase distinguishes adjacency ("vector search" is in doc 1, not doc 2).
+  EXPECT_EQ(labels_of(idx.search("\"vector search\"", 5)), (std::vector<std::uint64_t>{1}));
+  // Doc 2 is shorter than doc 1 (which also has 3 CJK bigrams), so BM25 ranks 2 slightly ahead of 1.
+  EXPECT_EQ(labels_of(idx.search("\"search engine\" vector", 5)), (std::vector<std::uint64_t>{2, 1}));
+
+  // Prefix wildcard matches "embedded" via "embed*".
+  EXPECT_EQ(labels_of(idx.search("embed*", 5)), (std::vector<std::uint64_t>{3}));
+
+  // Fuzzy matching via inline ~ and via TextSearchOptions::max_edits.
+  EXPECT_EQ(labels_of(idx.search("databse~", 5)), (std::vector<std::uint64_t>{3}));
+  EXPECT_EQ(labels_of(idx.search("vctor", 5, {.max_edits = 1, .prefix_len = 1})), (std::vector<std::uint64_t>{2, 1}));
+
+  // Positional postings survive save/load and compaction while keeping magic v2.
+  const TextIndex compacted = idx.compacted();
+  EXPECT_EQ(labels_of(compacted.search("\"vector search\"", 5)), (std::vector<std::uint64_t>{1}));
+  const auto path = (std::filesystem::temp_directory_path() / "epzero_text_phrase.idx").string();
+  idx.save(path);
+  const TextIndex loaded = TextIndex::load(path);
+  std::filesystem::remove(path);
+  EXPECT_EQ(labels_of(loaded.search("\"vector search\"", 5)), (std::vector<std::uint64_t>{1}));
+  EXPECT_EQ(labels_of(loaded.search("東京大学", 5))[0], 1u);
+
+  // Crafted OOM-bomb header claiming billions of docs in a tiny file is rejected immediately.
+  const auto bad_path = (std::filesystem::temp_directory_path() / "epzero_text_bad.idx").string();
+  {
+    std::ofstream out(bad_path, std::ios::binary | std::ios::trunc);
+    out.write("EPZRTXT2", 8);
+    const float k1 = 1.2f, b = 0.75f;
+    const std::uint8_t st = 1;
+    const std::uint64_t huge_docs = 1'000'000'000ull;
+    out.write(reinterpret_cast<const char*>(&k1), sizeof(k1));
+    out.write(reinterpret_cast<const char*>(&b), sizeof(b));
+    out.write(reinterpret_cast<const char*>(&st), sizeof(st));
+    out.write(reinterpret_cast<const char*>(&huge_docs), sizeof(huge_docs));
+  }
+  EXPECT_THROW(TextIndex::load(bad_path), std::runtime_error);
+  std::filesystem::remove(bad_path);
+}
+
 TEST(TextIndex, FilesKeepTheirStemmer) {
   const auto path = (std::filesystem::temp_directory_path() / "epzero_text_stem.idx").string();
   for (const auto stemmer : {TextIndex::Stemmer::None, TextIndex::Stemmer::Porter}) {

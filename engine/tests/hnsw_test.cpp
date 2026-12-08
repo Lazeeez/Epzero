@@ -1420,7 +1420,7 @@ TEST(Hnsw, RetrainNavAdaptsToDriftedSubspaceInPlaceAndResizes) {
     for (std::size_t q = 0; q < 20; ++q) {
       const float* qv = sub_b.data() + (q * 37 % n) * dim;
       const auto truth = idx.exact_search(qv, k);
-      const auto got = idx.search(qv, k, {.ef = 80, .rerank = 40});
+      const auto got = idx.search(qv, k, {.ef = 80, .rerank = 40, .auto_shift_fallback = false});
       for (const auto& r : got) for (const auto& t : truth) if (r.label == t.label) ++hits;
       total += truth.size();
     }
@@ -1444,6 +1444,59 @@ TEST(Hnsw, RetrainNavAdaptsToDriftedSubspaceInPlaceAndResizes) {
   const double rec_after = eval_sub_b();
   EXPECT_GT(rec_after, rec_before + 0.15);
   EXPECT_GE(rec_after, 0.95);
+}
+
+TEST(Hnsw, OnlineShiftFallbackRescuesOrthogonalQueries) {
+  constexpr std::size_t n = 600, dim = 96, k = 10, n_clusters = 15;
+  std::mt19937_64 rng(702);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  std::vector<float> centers_a(n_clusters * dim, 0.0f), centers_b(n_clusters * dim, 0.0f);
+  for (std::size_t c = 0; c < n_clusters; ++c) {
+    for (std::size_t d = 0; d < 24; ++d) centers_a[c * dim + d] = normal(rng) * 3.0f;
+    for (std::size_t d = 32; d < 64; ++d) centers_b[c * dim + d] = normal(rng) * 4.0f;
+  }
+  std::vector<float> sub_a(n * dim, 0.0f), sub_b(n * dim, 0.0f);
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::size_t c = i % n_clusters;
+    for (std::size_t d = 0; d < dim; ++d) {
+      sub_a[i * dim + d] = centers_a[c * dim + d] + normal(rng) * (d < 24 ? 0.35f : 0.03f);
+      sub_b[i * dim + d] = centers_b[c * dim + d] + normal(rng) * (d >= 32 && d < 64 ? 0.35f : 0.03f);
+    }
+  }
+  HnswParams p{.dim = dim, .metric = Metric::L2, .max_elements = 2 * n, .M = 16, .ef_construction = 96,
+               .quantization = Quantization::SQ8, .keep_vectors = true, .nav_dim = 32, .nav_rotate = true};
+  HnswIndex idx(p);
+  idx.train(sub_a.data(), n, 2);
+  for (std::size_t i = 0; i < n; ++i) idx.add(i, sub_a.data() + i * dim);
+  for (std::size_t i = 0; i < n; ++i) idx.add(n + i, sub_b.data() + i * dim);
+
+  // In-distribution sub_a queries stay on fast quantized subspace walk (no fallback).
+  std::size_t id_fallbacks = 0;
+  for (std::size_t q = 0; q < 10; ++q) {
+    SearchStats st;
+    (void)idx.search(sub_a.data() + (q * 19 % n) * dim, k, {.ef = 64, .rerank = 40, .stats = &st});
+    if (st.shift_fallback) ++id_fallbacks;
+  }
+  EXPECT_EQ(id_fallbacks, 0u);
+
+  // Orthogonal sub_b queries trigger automatic fallback and recover high recall with zero sample queries.
+  std::size_t hits_auto = 0, hits_off = 0, total = 0, ood_fallbacks = 0;
+  for (std::size_t q = 0; q < 20; ++q) {
+    const float* qv = sub_b.data() + (q * 37 % n) * dim;
+    const auto truth = idx.exact_search(qv, k);
+    SearchStats st_auto;
+    const auto got_auto = idx.search(qv, k, {.ef = 80, .rerank = 40, .stats = &st_auto});
+    const auto got_off = idx.search(qv, k, {.ef = 80, .rerank = 40, .auto_shift_fallback = false});
+    if (st_auto.shift_fallback) ++ood_fallbacks;
+    for (const auto& r : got_auto) for (const auto& t : truth) if (r.label == t.label) ++hits_auto;
+    for (const auto& r : got_off) for (const auto& t : truth) if (r.label == t.label) ++hits_off;
+    total += truth.size();
+  }
+  EXPECT_EQ(ood_fallbacks, 20u);
+  const double rec_auto = static_cast<double>(hits_auto) / static_cast<double>(total);
+  const double rec_off = static_cast<double>(hits_off) / static_cast<double>(total);
+  EXPECT_GE(rec_auto, 0.95);
+  EXPECT_GT(rec_auto, rec_off + 0.15);
 }
 
 TEST_F(HnswTest, SearchIntoMatchesSearchExactly) {

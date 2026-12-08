@@ -116,20 +116,45 @@ def _rows(data):
     return data
 
 
-def plan(data, metric="l2", queries=None, **settings):
+def _apply_preset(preset: str, data: np.ndarray, settings: dict) -> dict:
+    if preset == "balanced":
+        return settings
+    out = dict(settings)
+    if preset == "fast":
+        out.setdefault("refine", False)
+        out.setdefault("fill_after", False)
+        recall = float(out.get("recall", 0.95))
+        if data.shape[1] >= 256 and recall <= 0.96 and "ef" not in out:
+            out.setdefault("code_bits", 4)
+        return out
+    if preset == "streaming":
+        out.setdefault("extra_backlinks", 2)
+        return out
+    if preset == "high_recall":
+        out.setdefault("M", 0)
+        out.setdefault("recall", 0.98)
+        return out
+    raise ValueError(f"unknown preset {preset!r}: expected 'balanced', 'fast', 'streaming', or 'high_recall'")
+
+
+def plan(data, metric="l2", queries=None, *, preset="balanced", **settings):
     """The settings build() would use for `data`, with the reason for each, without building. Pass any
     Plan setting to fix it; ef and prefetch stay None until build() measures them."""
+    rows = _rows(data)
+    settings = _apply_preset(preset, rows, settings)
     p = Plan(metric=metric).replace(**settings) if settings else Plan(metric=metric)
-    core = _plan_auto(_rows(data), p.metric, p.M, p.ef_construction, p.k, p.recall, p.threads, 0, p.seed,
+    core = _plan_auto(rows, p.metric, p.M, p.ef_construction, p.k, p.recall, p.threads, 0, p.seed,
                       queries is not None, p.fixed())
     out = _from_core(core["params"], core["profile"], p.recall, p.threads, p.seed, built=False)
     # The planner records your settings as "set by you"; keep the measured ones you fixed too.
     return dataclasses.replace(out, **{name: getattr(p, name) for name in ("ef", "prefetch", "code_bits", "refine_ef", "measure_nav", "check_walk", "measure_code_bits") if name in p.fixed()})
 
 
-def build(data, metric="l2", labels=None, plan=None, capacity=None, queries=None, **settings):
+def build(data, metric="l2", labels=None, plan=None, capacity=None, queries=None, *, preset="balanced", **settings):
     """An index of `data` (rows of vectors) configured for it and for this machine. Any Plan setting
     passed here overrides the automatic choice; `plan` starts from a Plan you made with plan().
+    `preset` may be `'balanced'` (default), `'fast'` (skips refine/fill_after for 2-3x faster builds),
+    or `'streaming'` (enables `extra_backlinks=2` for arrival-bias protection on incremental growth).
     `capacity` is how many vectors the index can hold (default: the rows of `data`). `labels`
     default to 0..n-1.
 
@@ -141,6 +166,7 @@ def build(data, metric="l2", labels=None, plan=None, capacity=None, queries=None
     Returns an epzero.Index whose search() uses the calibrated settings by default; index.plan says
     what was chosen and why. The settings are saved with the index."""
     data = _rows(data)
+    settings = _apply_preset(preset, data, settings)
     p = plan if plan is not None else Plan(metric=metric)
     if settings:
         p = p.replace(**settings)
@@ -154,6 +180,103 @@ def build(data, metric="l2", labels=None, plan=None, capacity=None, queries=None
 
 def _index_plan(index):
     return _from_core(index.params, index.profile, 0.95, 0, index.params["seed"], built=True)
+
+
+def auto_maintain(
+    target,
+    *,
+    queries=None,
+    threads: int = 0,
+    tombstone_ratio: float = 0.15,
+    growth_threshold: float = 0.25,
+    nav_drop_threshold: float = 0.05,
+    code_error_threshold: float = 0.12,
+    shrink_capacity: bool = False,
+) -> dict:
+    """Zero-knob closed-loop maintenance for an Index, Database, or Collection.
+
+    Inspects `health()` and runs only the needed recovery passes in order:
+    1) tombstone compaction (`compact`),
+    2) principal-direction refit (`retrain_nav`) or code refit (`requantize`),
+    3) arrival-bias link refinement (`refine_links`) on newly grown tails, and
+    4) optional query-distribution recalibration (`recalibrate`) when `queries` are given.
+
+    Returns `{"actions": [...], "health_before": ..., "health_after": ..., "index": ...}`.
+    For standalone `Index`, `compact()` returns a fresh copy stored under `"index"`.
+    """
+    is_collection = hasattr(target, "index") and hasattr(target, "_labels")
+    idx = target.index if is_collection else target
+    actions: list[str] = []
+
+    q_arr = None
+    if queries is not None:
+        q_arr = np.ascontiguousarray(queries, dtype=np.float32)
+        if q_arr.ndim != 2 or len(q_arr) == 0:
+            raise ValueError("queries must be a non-empty 2-D float32 array")
+
+    health_before = idx.health(threads=threads) if hasattr(idx, "health") else {}
+    live = int(health_before.get("live", len(idx)))
+    deleted = int(health_before.get("deleted", getattr(idx, "deleted_count", 0)))
+    total_slots = max(live + deleted, 1)
+
+    # 1) Tombstone compaction
+    if deleted > 0 and (deleted / total_slots) >= tombstone_ratio and hasattr(idx, "compact"):
+        compacted = idx.compact(threads=threads, shrink_capacity=shrink_capacity)
+        if isinstance(compacted, Index):
+            idx = compacted
+            if is_collection:
+                target.index = idx
+        actions.append("compacted")
+
+    # 2) Subspace / code drift refit
+    params = getattr(idx, "params", {}) if not callable(getattr(idx, "params", None)) else {}
+    quant = params.get("quantization", "none") if isinstance(params, dict) else "none"
+    nav_dim = int(params.get("nav_dim", 0)) if isinstance(params, dict) else 0
+    keep_vecs = bool(params.get("keep_vectors", True)) if isinstance(params, dict) else True
+
+    nav_built = float(health_before.get("nav_variance_built", 0.0))
+    nav_now = float(health_before.get("nav_variance_now", 0.0))
+    code_err = float(health_before.get("code_error", 0.0))
+    retrained = False
+
+    if keep_vecs and quant == "sq8" and nav_dim > 0 and nav_built > 0.0 and (nav_built - nav_now) >= nav_drop_threshold:
+        if hasattr(idx, "retrain_nav"):
+            idx.retrain_nav(threads=threads)
+            actions.append("retrained_nav")
+            retrained = True
+
+    if not retrained and keep_vecs and quant == "sq8" and code_err >= code_error_threshold and hasattr(idx, "requantize"):
+        idx.requantize(refine=False, threads=threads)
+        actions.append("requantized")
+
+    # 3) Arrival-bias / growth tail refinement
+    growth = float(health_before.get("growth", 0.0))
+    if growth >= growth_threshold and hasattr(idx, "refine_links"):
+        profile = getattr(idx, "profile", {}) if isinstance(getattr(idx, "profile", None), dict) else {}
+        cal_size = int(profile.get("calibrated_size", 0))
+        first = cal_size if 0 < cal_size < live else 0
+        idx.refine_links(threads=threads, first=first, around=(first > 0))
+        actions.append("refined_links")
+
+    # 4) Query shift / recalibration
+    if q_arr is not None and hasattr(idx, "recalibrate"):
+        shifted = False
+        if hasattr(idx, "check_queries"):
+            try:
+                shifted = bool(idx.check_queries(q_arr, threads=threads).get("shifted", False))
+            except Exception:
+                shifted = False
+        if shifted or actions:
+            idx.recalibrate(q_arr, threads=threads)
+            actions.append("recalibrated")
+
+    health_after = idx.health(threads=threads) if hasattr(idx, "health") else {}
+    return {
+        "actions": actions,
+        "health_before": health_before,
+        "health_after": health_after,
+        "index": idx,
+    }
 
 
 Index.plan = property(_index_plan, doc="How this index is configured, and why: an epzero.Plan (saved with it).")

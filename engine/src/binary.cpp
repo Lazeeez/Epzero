@@ -1,4 +1,5 @@
 #include "epzero/binary.h"
+#include "epzero/parallel.h"
 
 #include <algorithm>
 #include <bit>
@@ -299,6 +300,85 @@ void BinaryIndex::add_int8(std::uint64_t label, const std::int8_t* vec, std::siz
   add_words_locked(label, buf.data());
 }
 
+void BinaryIndex::add_batch_bits(const std::uint64_t* labels, const std::uint8_t* packed_bytes, std::size_t n,
+                                 std::size_t threads) {
+  if (n == 0) return;
+  if (labels == nullptr || packed_bytes == nullptr) {
+    throw std::invalid_argument("BinaryIndex::add_batch_bits requires non-null inputs");
+  }
+  const std::size_t bs = byte_size();
+  std::vector<std::uint64_t> all_words(n * words_, 0);
+  parallel_for(0, n, threads, [&](std::size_t i) {
+    pack_bytes(packed_bytes + i * bs, bs, all_words.data() + i * words_);
+  });
+  std::unique_lock lock(lock_);
+  const std::size_t need = labels_.size() + n;
+  data_.reserve(need * words_);
+  labels_.reserve(need);
+  deleted_.reserve(need);
+  links_.reserve(need);
+  slot_of_.reserve(need);
+  for (std::size_t i = 0; i < n; ++i) {
+    add_words_locked(labels[i], all_words.data() + i * words_);
+  }
+}
+
+void BinaryIndex::add_batch_float(const std::uint64_t* labels, const float* vecs, std::size_t n, std::size_t threads) {
+  if (n == 0) return;
+  if (labels == nullptr || vecs == nullptr) {
+    throw std::invalid_argument("BinaryIndex::add_batch_float requires non-null inputs");
+  }
+  const std::size_t d = params_.dim_bits;
+  for (std::size_t i = 0; i < n * d; ++i) {
+    if (!std::isfinite(vecs[i])) throw std::invalid_argument("float vector values must be finite");
+  }
+  std::vector<std::uint64_t> all_words(n * words_, 0);
+  parallel_for(0, n, threads, [&](std::size_t row) {
+    const float* v = vecs + row * d;
+    std::uint64_t* dst = all_words.data() + row * words_;
+    for (std::size_t i = 0; i < d; ++i) {
+      if (v[i] > 0.0f) dst[i >> 6] |= (std::uint64_t{1} << (i & 63));
+    }
+  });
+  std::unique_lock lock(lock_);
+  const std::size_t need = labels_.size() + n;
+  data_.reserve(need * words_);
+  labels_.reserve(need);
+  deleted_.reserve(need);
+  links_.reserve(need);
+  slot_of_.reserve(need);
+  for (std::size_t i = 0; i < n; ++i) {
+    add_words_locked(labels[i], all_words.data() + i * words_);
+  }
+}
+
+void BinaryIndex::add_batch_int8(const std::uint64_t* labels, const std::int8_t* vecs, std::size_t n,
+                                 std::size_t threads) {
+  if (n == 0) return;
+  if (labels == nullptr || vecs == nullptr) {
+    throw std::invalid_argument("BinaryIndex::add_batch_int8 requires non-null inputs");
+  }
+  const std::size_t d = params_.dim_bits;
+  std::vector<std::uint64_t> all_words(n * words_, 0);
+  parallel_for(0, n, threads, [&](std::size_t row) {
+    const std::int8_t* v = vecs + row * d;
+    std::uint64_t* dst = all_words.data() + row * words_;
+    for (std::size_t i = 0; i < d; ++i) {
+      if (v[i] > 0) dst[i >> 6] |= (std::uint64_t{1} << (i & 63));
+    }
+  });
+  std::unique_lock lock(lock_);
+  const std::size_t need = labels_.size() + n;
+  data_.reserve(need * words_);
+  labels_.reserve(need);
+  deleted_.reserve(need);
+  links_.reserve(need);
+  slot_of_.reserve(need);
+  for (std::size_t i = 0; i < n; ++i) {
+    add_words_locked(labels[i], all_words.data() + i * words_);
+  }
+}
+
 bool BinaryIndex::remove(std::uint64_t label) {
   std::unique_lock lock(lock_);
   const auto it = slot_of_.find(label);
@@ -411,9 +491,52 @@ std::vector<SearchResult> BinaryIndex::search_filtered_bits(const std::uint8_t* 
   return search_words_locked(buf.data(), k, ef, &allowed);
 }
 
+std::vector<SearchResult> BinaryIndex::search_filtered_float(const float* query, std::size_t dim, std::size_t k,
+                                                             const std::uint64_t* allowed_labels,
+                                                             std::size_t allowed_count, std::size_t ef) const {
+  if (dim != params_.dim_bits || query == nullptr) {
+    throw std::invalid_argument("BinaryIndex::search_filtered_float dim mismatch");
+  }
+  if (allowed_count == 0) return {};
+  if (allowed_labels == nullptr) throw std::invalid_argument("allowed_labels must be non-null");
+  std::vector<std::uint64_t> buf(words_, 0);
+  for (std::size_t i = 0; i < dim; ++i) {
+    if (!std::isfinite(query[i])) throw std::invalid_argument("query values must be finite");
+    if (query[i] > 0.0f) buf[i >> 6] |= (std::uint64_t{1} << (i & 63));
+  }
+  std::shared_lock lock(lock_);
+  std::vector<std::uint8_t> allowed(labels_.size(), 0);
+  for (std::size_t i = 0; i < allowed_count; ++i) {
+    if (const auto it = slot_of_.find(allowed_labels[i]); it != slot_of_.end()) {
+      allowed[it->second] = 1;
+    }
+  }
+  return search_words_locked(buf.data(), k, ef, &allowed);
+}
+
+BinaryIndex BinaryIndex::compacted() const {
+  std::shared_lock lock(lock_);
+  BinaryIndex out(params_);
+  out.data_.reserve(live_ * words_);
+  out.labels_.reserve(live_);
+  out.deleted_.reserve(live_);
+  out.links_.reserve(live_);
+  out.slot_of_.reserve(live_);
+  for (std::size_t i = 0; i < labels_.size(); ++i) {
+    if (deleted_[i]) continue;
+    out.add_words_locked(labels_[i], data_.data() + i * words_);
+  }
+  return out;
+}
+
 std::size_t BinaryIndex::size() const {
   std::shared_lock lock(lock_);
   return live_;
+}
+
+std::size_t BinaryIndex::deleted_count() const {
+  std::shared_lock lock(lock_);
+  return labels_.size() - live_;
 }
 
 bool BinaryIndex::contains(std::uint64_t label) const {
@@ -454,8 +577,13 @@ void BinaryIndex::save(const std::string& path) const {
 }
 
 BinaryIndex BinaryIndex::load(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) throw std::runtime_error("could not open binary index: " + path);
+  const std::streamoff end_off = in.tellg();
+  if (end_off < 61) throw std::runtime_error("not an epzero binary index file: " + path);
+  const std::uint64_t file_bytes = static_cast<std::uint64_t>(end_off);
+  in.seekg(0, std::ios::beg);
+
   char magic[8]{};
   if (!in.read(magic, sizeof(magic)) || std::memcmp(magic, kMagic, sizeof(kMagic)) != 0) {
     throw std::runtime_error("not an epzero binary index file: " + path);
@@ -463,11 +591,16 @@ BinaryIndex BinaryIndex::load(const std::string& path) {
   if (read_pod<std::uint32_t>(in) != kVersion) throw std::runtime_error("unsupported binary index version");
   BinaryParams p;
   p.dim_bits = static_cast<std::size_t>(read_pod<std::uint64_t>(in));
+  if (p.dim_bits == 0 || p.dim_bits > 65536u) throw std::runtime_error("invalid dim_bits in binary index");
   p.M = static_cast<std::size_t>(read_pod<std::uint64_t>(in));
   p.ef_construction = static_cast<std::size_t>(read_pod<std::uint64_t>(in));
   p.seed = read_pod<std::uint64_t>(in);
   const auto n = read_pod<std::uint64_t>(in);
-  if (n > kMaxElements) throw std::runtime_error("binary index exceeds element limit");
+  const std::uint64_t words = (static_cast<std::uint64_t>(p.dim_bits) + 63u) / 64u;
+  const std::uint64_t min_elem_bytes = words * sizeof(std::uint64_t) + sizeof(std::uint64_t) + 1u + 4u;
+  if (n > kMaxElements || n > file_bytes / min_elem_bytes) {
+    throw std::runtime_error("binary index exceeds element limit");
+  }
 
   BinaryIndex idx(p);
   idx.entry_point_ = read_pod<std::uint32_t>(in);

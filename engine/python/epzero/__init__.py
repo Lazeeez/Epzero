@@ -26,6 +26,8 @@ from ._core import (
     GpuIndex,
     Index,
     Metadata,
+    MultiGpuHnswIndex,
+    MultiGpuIndex,
     MultiVectorIndex,
     RecallGuard,
     SparseIndex,
@@ -38,7 +40,7 @@ from ._core import (
     machine,
     simd_level,
 )
-from .auto import Plan, build, plan
+from .auto import Plan, auto_maintain, build, plan
 from .ir import Collection
 
 try:
@@ -58,11 +60,14 @@ __all__ = [
     "GpuIndex",
     "Index",
     "Metadata",
+    "MultiGpuHnswIndex",
+    "MultiGpuIndex",
     "MultiVectorIndex",
     "Plan",
     "RecallGuard",
     "SparseIndex",
     "TextIndex",
+    "auto_maintain",
     "build",
     "fuse_rankings",
     "gpu_available",

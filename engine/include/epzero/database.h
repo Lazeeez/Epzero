@@ -1,7 +1,11 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -28,6 +32,10 @@ struct DatabaseOptions {
   double compact_ratio = 0.25;
   // Grow capacity automatically (doubling via reserve()) instead of throwing length_error when full.
   bool auto_grow = false;
+  // Leader/follower WAL group commit under SyncMode::Always: concurrent upsert()/remove() callers
+  // share a single contiguous write + fsync without spawning background threads.
+  bool group_commit = true;
+  std::size_t group_commit_max_batch = 64;
 };
 
 // One logged write. Replication ships these verbatim, so a replica's log is the primary's log.
@@ -135,8 +143,20 @@ class Database {
   bool contains(std::uint64_t label) const;
   bool get_vector(std::uint64_t label, float* out) const;
   const HnswIndex& index() const { return *index_; }
+  std::uint64_t fsync_count() const noexcept { return fsync_count_.load(std::memory_order_relaxed); }
+  std::uint64_t group_commit_batches() const noexcept { return group_commit_batches_.load(std::memory_order_relaxed); }
 
  private:
+  struct PendingWrite {
+    LogRecord::Type type = LogRecord::Type::Upsert;
+    std::uint64_t label = 0;
+    const float* vector = nullptr;
+    LogRecord result;
+    bool has_result = false;
+    std::exception_ptr error;
+    bool done = false;
+  };
+  void submit_group_write(PendingWrite& req);
   Database(std::string dir, const HnswParams& params, const DatabaseOptions& options);
   void recover();
   void check_upserts(const std::uint64_t* labels, const float* vectors, std::size_t n) const;
@@ -162,6 +182,11 @@ class Database {
   RecoveryInfo recovery_;
   mutable std::mutex write_lock_;          // serializes writers: log order == apply order
   mutable std::shared_mutex index_lock_;   // exclusive only to swap in a compacted index
+  std::mutex gc_mutex_;
+  std::condition_variable gc_cv_;
+  std::deque<PendingWrite*> gc_queue_;
+  std::atomic<std::uint64_t> fsync_count_{0};
+  std::atomic<std::uint64_t> group_commit_batches_{0};
 };
 
 // CRC-32C (Castagnoli), as used by the log records.

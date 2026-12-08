@@ -298,7 +298,10 @@ void Database::check_upserts(const std::uint64_t* labels, const float* vectors, 
 void Database::append(const std::vector<std::uint8_t>& bytes, bool sync) {
   write_all(wal_fd_, bytes.data(), bytes.size());
   wal_bytes_ += bytes.size();
-  if (sync) sync_fd(wal_fd_);
+  if (sync) {
+    sync_fd(wal_fd_);
+    fsync_count_.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
 void Database::train(const float* data, std::size_t n, std::size_t threads) {
@@ -368,7 +371,138 @@ void Database::apply_record(const LogRecord& record) {
   }
 }
 
+void Database::submit_group_write(PendingWrite& req) {
+  std::unique_lock qlock(gc_mutex_);
+  gc_queue_.push_back(&req);
+  gc_cv_.wait(qlock, [&] { return req.done || gc_queue_.front() == &req; });
+  if (req.done) {
+    qlock.unlock();
+    if (req.error) std::rethrow_exception(req.error);
+    return;
+  }
+
+  // Leader: release gc_mutex_ before taking write_lock_ (we remain at gc_queue_.front(),
+  // so no other thread can elect itself leader while concurrently arriving writers enqueue behind us).
+  qlock.unlock();
+  std::lock_guard wlock(write_lock_);
+  qlock.lock();
+  const std::size_t limit = std::max<std::size_t>(1, options_.group_commit_max_batch);
+  std::vector<PendingWrite*> batch;
+  batch.reserve(std::min(limit, gc_queue_.size()));
+  while (!gc_queue_.empty() && batch.size() < limit) {
+    batch.push_back(gc_queue_.front());
+    gc_queue_.pop_front();
+  }
+  qlock.unlock();
+
+  try {
+    std::vector<std::uint8_t> bytes;
+    std::vector<PendingWrite*> logged;
+    logged.reserve(batch.size());
+    std::uint64_t next_lsn = lsn_ + 1;
+    bool all_distinct_upserts = true;
+    std::unordered_set<std::uint64_t> seen_labels;
+    {
+      std::shared_lock shared(index_lock_);
+      const bool is_trained = index_->trained();
+      std::unordered_set<std::uint64_t> sim_added;
+      std::unordered_set<std::uint64_t> sim_removed;
+      for (PendingWrite* p : batch) {
+        if (p->type == LogRecord::Type::Upsert) {
+          bool finite = true;
+          for (std::size_t d = 0; d < params_.dim; ++d) {
+            if (!std::isfinite(p->vector[d])) {
+              finite = false;
+              break;
+            }
+          }
+          if (!finite) {
+            p->error = std::make_exception_ptr(
+                std::invalid_argument("vector for label " + std::to_string(p->label) + " is not finite"));
+            continue;
+          }
+          if (!is_trained) {
+            p->error = std::make_exception_ptr(
+                std::logic_error("a quantized database must be trained before the first upsert"));
+            continue;
+          }
+          const bool currently_present =
+              (index_->contains(p->label) && !sim_removed.contains(p->label)) || sim_added.contains(p->label);
+          if (!options_.auto_grow && !currently_present) {
+            const std::size_t live_after = index_->live_count() + sim_added.size() - sim_removed.size() + 1;
+            if (live_after > params_.max_elements) {
+              p->error = std::make_exception_ptr(std::length_error("database is full"));
+              continue;
+            }
+          }
+          sim_removed.erase(p->label);
+          if (!index_->contains(p->label)) sim_added.insert(p->label);
+          if (!seen_labels.insert(p->label).second) all_distinct_upserts = false;
+          p->result = {LogRecord::Type::Upsert, next_lsn++, p->label,
+                       std::vector<float>(p->vector, p->vector + params_.dim)};
+          p->has_result = true;
+          frame(bytes, p->result);
+          logged.push_back(p);
+        } else {
+          all_distinct_upserts = false;
+          const bool currently_present =
+              (index_->contains(p->label) && !sim_removed.contains(p->label)) || sim_added.contains(p->label);
+          if (!currently_present) {
+            p->has_result = false;
+            continue;
+          }
+          sim_added.erase(p->label);
+          if (index_->contains(p->label)) sim_removed.insert(p->label);
+          p->result = {LogRecord::Type::Remove, next_lsn++, p->label, {}};
+          p->has_result = true;
+          frame(bytes, p->result);
+          logged.push_back(p);
+        }
+      }
+    }
+
+    if (!bytes.empty()) {
+      append(bytes, /*sync=*/true);
+      lsn_ = next_lsn - 1;
+      if (all_distinct_upserts && logged.size() >= 2) {
+        {
+          std::shared_lock shared(index_lock_);
+          for (PendingWrite* p : logged) index_->remove(p->label);
+        }
+        ensure_capacity(logged.size());
+        std::shared_lock shared(index_lock_);
+        parallel_for(0, logged.size(), 0, [&](std::size_t i) {
+          index_->add(logged[i]->label, logged[i]->result.vector.data());
+        });
+      } else {
+        for (PendingWrite* p : logged) apply_record(p->result);
+      }
+      maybe_checkpoint();
+      group_commit_batches_.fetch_add(1, std::memory_order_relaxed);
+    }
+  } catch (...) {
+    auto ep = std::current_exception();
+    for (PendingWrite* p : batch) {
+      if (!p->error) p->error = ep;
+    }
+  }
+
+  qlock.lock();
+  for (PendingWrite* p : batch) p->done = true;
+  qlock.unlock();
+  gc_cv_.notify_all();
+  if (req.error) std::rethrow_exception(req.error);
+}
+
 LogRecord Database::upsert(std::uint64_t label, const float* vector) {
+  if (options_.group_commit && options_.sync == SyncMode::Always) {
+    PendingWrite req;
+    req.type = LogRecord::Type::Upsert;
+    req.label = label;
+    req.vector = vector;
+    submit_group_write(req);
+    return std::move(req.result);
+  }
   std::lock_guard lock(write_lock_);
   check_upserts(&label, vector, 1);
   LogRecord record{LogRecord::Type::Upsert, lsn_ + 1, label, std::vector<float>(vector, vector + params_.dim)};
@@ -411,6 +545,14 @@ std::vector<LogRecord> Database::upsert_batch(const std::uint64_t* labels, const
 }
 
 std::optional<LogRecord> Database::remove(std::uint64_t label) {
+  if (options_.group_commit && options_.sync == SyncMode::Always) {
+    PendingWrite req;
+    req.type = LogRecord::Type::Remove;
+    req.label = label;
+    submit_group_write(req);
+    if (!req.has_result) return std::nullopt;
+    return std::move(req.result);
+  }
   std::lock_guard lock(write_lock_);
   {
     std::shared_lock shared(index_lock_);
@@ -574,6 +716,7 @@ void Database::search_batch_into(const float* queries, std::size_t n_queries, st
 void Database::flush() {
   std::lock_guard lock(write_lock_);
   sync_fd(wal_fd_);
+  fsync_count_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Database::checkpoint() {

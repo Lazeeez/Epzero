@@ -23,13 +23,18 @@ namespace epzero {
 
 // Okapi BM25 over short documents, keyed by the same labels as the vector index.
 //
-// Tokens are maximal runs of letters and digits, lowercased (ASCII); bytes of multi-byte UTF-8
-// characters count as letters, so words in other scripts stay whole (they are matched exactly, not
-// case-folded). English words are then stemmed (Porter), unless Options::stemmer says not to. There is
-// no stop-word list: BM25's idf already discounts common words, and removing them changed nDCG@10 on
-// SciFact and NFCorpus by under 0.001 once words were stemmed.
+// Tokens are maximal runs of Unicode word characters (ASCII/Latin-1/Cyrillic case-folded) plus
+// overlapping character bigrams for CJK scripts (Han/Hiragana/Katakana/Hangul). English ASCII
+// words are stemmed (Porter) unless Options::stemmer is None. Queries support standard BM25 terms,
+// exact "quoted phrases" (verified via positional postings), prefix wildcards (term*), and fuzzy
+// typo matching (term~ / term~1 / term~2 or TextSearchOptions::max_edits).
 //
 // Thread safety: add() and remove() may run concurrently with search() and with each other.
+struct TextSearchOptions {
+  std::size_t max_edits = 0;   // 0 = exact only; 1 or 2 = bounded Damerau-Levenshtein fuzzy matching
+  std::size_t prefix_len = 1;  // leading bytes required to match for fuzzy candidates (0 = unrestricted)
+};
+
 class TextIndex {
  public:
   enum class Stemmer : std::uint8_t {
@@ -53,9 +58,13 @@ class TextIndex {
   // The k best matches for `query`, best first. SearchResult::distance is the negated BM25 score,
   // so smaller is better, as everywhere else. Documents sharing no term with the query are omitted.
   std::vector<SearchResult> search(std::string_view query, std::size_t k) const;
+  std::vector<SearchResult> search(std::string_view query, std::size_t k, const TextSearchOptions& opts) const;
   // Same, restricted to documents whose label appears in `allowed_labels[0..allowed_count)`.
   std::vector<SearchResult> search_filtered(std::string_view query, std::size_t k,
                                             const std::uint64_t* allowed_labels, std::size_t allowed_count) const;
+  std::vector<SearchResult> search_filtered(std::string_view query, std::size_t k,
+                                            const std::uint64_t* allowed_labels, std::size_t allowed_count,
+                                            const TextSearchOptions& opts) const;
 
   std::size_t size() const;
   bool contains(std::uint64_t label) const;
@@ -83,6 +92,7 @@ class TextIndex {
   struct Posting {
     std::uint32_t doc;  // slot in docs_
     std::uint32_t tf;
+    std::vector<std::uint32_t> positions;  // sorted 0-based token positions for exact phrase queries
   };
   struct Doc {
     std::uint64_t label;

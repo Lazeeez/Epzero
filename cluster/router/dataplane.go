@@ -202,6 +202,17 @@ func (r *Router) reportsInSync(name string, shard int) bool {
 	return false
 }
 
+// WriteConcern controls durability vs availability for mutations.
+type WriteConcern string
+
+const (
+	WriteConcernPrimary WriteConcern = "primary" // default: commit on primary, replicate when replica is in sync
+	WriteConcernQuorum  WriteConcern = "quorum"  // require in-sync replica acknowledgement (2/2 quorum)
+)
+
+// ErrInsufficientISR is returned when a quorum write cannot satisfy MinInSyncReplicas.
+var ErrInsufficientISR = errors.New("insufficient in-sync replicas for quorum write")
+
 // WriteResult reports a write's outcome per shard.
 type WriteResult struct {
 	Written    int  `json:"written"`
@@ -210,6 +221,15 @@ type WriteResult struct {
 
 // Upsert routes each vector to its shard's primary. vectors is len(labels)*Dim values.
 func (r *Router) Upsert(ctx context.Context, labels []uint64, vectors []float32) (*WriteResult, error) {
+	concern := WriteConcernPrimary
+	if r.cfg.MinInSyncReplicas >= 1 {
+		concern = WriteConcernQuorum
+	}
+	return r.UpsertWith(ctx, labels, vectors, concern)
+}
+
+// UpsertWith routes each vector to its shard's primary enforcing the requested WriteConcern.
+func (r *Router) UpsertWith(ctx context.Context, labels []uint64, vectors []float32, concern WriteConcern) (*WriteResult, error) {
 	if len(vectors) != len(labels)*r.cfg.Dim {
 		return nil, fmt.Errorf("expected %d vector values, got %d", len(labels)*r.cfg.Dim, len(vectors))
 	}
@@ -236,7 +256,7 @@ func (r *Router) Upsert(ctx context.Context, labels []uint64, vectors []float32)
 		wg.Add(1)
 		go func(shard int, req *batch) {
 			defer wg.Done()
-			replicated, err := r.writeToPrimary(ctx, shard, func(ctx context.Context, client Node, epoch uint64) (bool, error) {
+			replicated, err := r.writeToPrimaryWith(ctx, shard, concern, func(ctx context.Context, client Node, epoch uint64) (bool, error) {
 				return client.Upsert(ctx, shard, epoch, req.Labels, req.Vectors)
 			})
 			mu.Lock()
@@ -258,8 +278,17 @@ func (r *Router) Upsert(ctx context.Context, labels []uint64, vectors []float32)
 
 // Remove deletes a label from its shard.
 func (r *Router) Remove(ctx context.Context, label uint64) (*WriteResult, error) {
+	concern := WriteConcernPrimary
+	if r.cfg.MinInSyncReplicas >= 1 {
+		concern = WriteConcernQuorum
+	}
+	return r.RemoveWith(ctx, label, concern)
+}
+
+// RemoveWith deletes a label from its shard enforcing the requested WriteConcern.
+func (r *Router) RemoveWith(ctx context.Context, label uint64, concern WriteConcern) (*WriteResult, error) {
 	shard := ShardOf(label, r.cfg.Shards)
-	replicated, err := r.writeToPrimary(ctx, shard, func(ctx context.Context, client Node, epoch uint64) (bool, error) {
+	replicated, err := r.writeToPrimaryWith(ctx, shard, concern, func(ctx context.Context, client Node, epoch uint64) (bool, error) {
 		return client.Remove(ctx, shard, epoch, label)
 	})
 	if err != nil {
@@ -274,17 +303,32 @@ func (r *Router) Remove(ctx context.Context, label uint64) (*WriteResult, error)
 // later would reorder it after newer writes. Its error goes back to the client instead.
 func (r *Router) writeToPrimary(ctx context.Context, shard int,
 	call func(context.Context, Node, uint64) (bool, error)) (bool, error) {
+	concern := WriteConcernPrimary
+	if r.cfg.MinInSyncReplicas >= 1 {
+		concern = WriteConcernQuorum
+	}
+	return r.writeToPrimaryWith(ctx, shard, concern, call)
+}
+
+func (r *Router) writeToPrimaryWith(ctx context.Context, shard int, concern WriteConcern,
+	call func(context.Context, Node, uint64) (bool, error)) (bool, error) {
+	requireQuorum := concern == WriteConcernQuorum
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		r.mu.RLock()
 		s := r.shards[shard]
 		r.mu.RUnlock()
-		if r.isUp(s.Primary) {
+		if requireQuorum && (!r.isUp(s.Primary) || !r.isUp(s.Replica) || !r.replicaReadable(s)) {
+			err = fmt.Errorf("%w: primary=%s replica=%s", ErrInsufficientISR, s.Primary, s.Replica)
+		} else if r.isUp(s.Primary) {
 			cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			var replicated bool
 			replicated, err = call(cctx, r.nodes[s.Primary].client, s.Epoch)
 			cancel()
 			if err == nil {
+				if requireQuorum && !replicated {
+					return false, fmt.Errorf("%w: replica did not acknowledge write", ErrInsufficientISR)
+				}
 				return replicated, nil
 			}
 			if !errors.Is(err, ErrRejected) {

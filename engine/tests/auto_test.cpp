@@ -599,5 +599,42 @@ TEST(Auto, FixedEfSkipsTrialAndBuildsCleanly) {
   EXPECT_EQ(index->live_count(), 1200u);
 }
 
+TEST(Auto, BuildPresetsFastAndStreaming) {
+  const auto base = low_rank(2000, 256, 24, 39);
+  AutoOptions fast_opts;
+  fast_opts.preset = BuildPreset::Fast;
+  fast_opts.recall = 0.95f;
+  const AutoPlan fast_plan = plan_auto(base.data(), 2000, 256, fast_opts);
+  EXPECT_FALSE(fast_plan.profile.refined);
+  EXPECT_FALSE(fast_plan.profile.filled);
+
+  // When code_dim >= 128 (e.g. wide/flat spectrum), Fast preset also selects 4-bit codes at moderate recall.
+  std::mt19937_64 rng(901);
+  std::normal_distribution<float> normal;
+  std::vector<float> flat(1500 * 256);
+  for (float& v : flat) v = normal(rng);
+  const AutoPlan fast_flat = plan_auto(flat.data(), 1500, 256, fast_opts);
+  EXPECT_EQ(fast_flat.code_bits, 4u);
+  EXPECT_FALSE(fast_flat.profile.refined);
+
+  AutoOptions stream_opts;
+  stream_opts.preset = BuildPreset::Streaming;
+  const AutoPlan stream_plan = plan_auto(base.data(), 2000, 256, stream_opts);
+  EXPECT_EQ(stream_plan.params.extra_backlinks, 2u);
+  EXPECT_TRUE(stream_plan.profile.refined);
+
+  // HighRecall / adaptive M (M=0): flat isotropic dim>=64 selects M=32, ef_construction>=300;
+  // concentrated spectrum selects M=24, ef_construction>=240.
+  AutoOptions hr_opts;
+  hr_opts.preset = BuildPreset::HighRecall;
+  hr_opts.recall = 0.98f;
+  const AutoPlan hr_flat = plan_auto(flat.data(), 1500, 256, hr_opts);
+  EXPECT_EQ(hr_flat.params.M, 32u);
+  EXPECT_GE(hr_flat.params.ef_construction, 300u);
+  const AutoPlan hr_low = plan_auto(base.data(), 2000, 256, hr_opts);
+  EXPECT_EQ(hr_low.params.M, 24u);
+  EXPECT_GE(hr_low.params.ef_construction, 240u);
+}
+
 }  // namespace
 }  // namespace epzero

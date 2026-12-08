@@ -26,7 +26,10 @@
 #include <string>
 #include <thread>
 
+#include "epzero/binary.h"
 #include "epzero/database.h"
+#include "epzero/multivector.h"
+#include "epzero/sparse.h"
 #include "epzero/v1/epzero.grpc.pb.h"
 
 namespace fs = std::filesystem;
@@ -46,10 +49,15 @@ struct Config {
   std::string auth_token;  // optional Bearer token required on every RPC (Authorization: Bearer <token>)
   std::string tls_cert;    // optional PEM certificate chain for gRPC TLS
   std::string tls_key;     // optional PEM private key for gRPC TLS
+  std::string tls_ca;      // optional PEM CA bundle for dialing peer nodes over gRPC TLS
+  std::string tls_server_name;  // optional TLS server name override for peer connections
   epzero::HnswParams params{.dim = 512, .metric = epzero::Metric::Cosine, .max_elements = 200'000, .M = 16,
                           .ef_construction = 128};
   epzero::SyncMode sync = epzero::SyncMode::Always;
   bool auto_grow = true;
+  std::size_t multivector_dim = 0;
+  bool multivector_sq8 = false;
+  std::size_t min_in_sync_replicas = 0;  // >=1: reject writes if no in-sync replica is attached
 };
 
 std::string read_file_all(const std::string& path) {
@@ -94,6 +102,23 @@ class Shard {
     options.sync = config.sync;
     options.auto_grow = config.auto_grow;
     db_ = epzero::Database::open(dir_.string(), config.params, options);
+    const fs::path sp_path = dir_ / "sparse.epzero";
+    sparse_ = fs::exists(sp_path) ? epzero::SparseIndex::load(sp_path.string()) : epzero::SparseIndex();
+    const fs::path bin_path = dir_ / "binary.epzero";
+    if (fs::exists(bin_path)) {
+      binary_ = std::make_unique<epzero::BinaryIndex>(epzero::BinaryIndex::load(bin_path.string()));
+    } else {
+      binary_ = std::make_unique<epzero::BinaryIndex>(epzero::BinaryParams{.dim_bits = config.params.dim});
+    }
+    if (config.multivector_dim > 0) {
+      const fs::path mv_path = dir_ / "multivector.epzero";
+      if (fs::exists(mv_path)) {
+        multivector_ = std::make_unique<epzero::MultiVectorIndex>(epzero::MultiVectorIndex::load(mv_path.string()));
+      } else {
+        multivector_ = std::make_unique<epzero::MultiVectorIndex>(epzero::MultiVectorOptions{
+            .dim = config.multivector_dim, .metric = config.params.metric, .quantize_sq8 = config.multivector_sq8});
+      }
+    }
     std::ifstream in(dir_ / "ASSIGNMENT");
     int role = 0;
     if (in >> role >> assignment_.epoch) {
@@ -104,8 +129,65 @@ class Shard {
 
   std::uint32_t id() const { return id_; }
   epzero::Database& db() { return *db_; }
+  epzero::SparseIndex& sparse() { return sparse_; }
+  epzero::MultiVectorIndex* multivector() { return multivector_.get(); }
+  epzero::BinaryIndex& binary() { return *binary_; }
+  void save_sparse() const {
+    const fs::path tmp = dir_ / "sparse.epzero.tmp";
+    sparse_.save(tmp.string());
+    fs::rename(tmp, dir_ / "sparse.epzero");
+  }
+  void save_multivector() const {
+    if (!multivector_) return;
+    const fs::path tmp = dir_ / "multivector.epzero.tmp";
+    multivector_->save(tmp.string());
+    fs::rename(tmp, dir_ / "multivector.epzero");
+  }
+  void save_binary() const {
+    if (!binary_) return;
+    const fs::path tmp = dir_ / "binary.epzero.tmp";
+    binary_->save(tmp.string());
+    fs::rename(tmp, dir_ / "binary.epzero");
+  }
+  std::string export_sidecar_file(const char* filename) const {
+    const fs::path p = dir_ / filename;
+    if (!fs::exists(p)) return {};
+    return read_file_all(p.string());
+  }
+  void import_sparse_snapshot(const std::string& bytes) {
+    if (bytes.empty()) return;
+    const fs::path tmp = dir_ / "sparse.epzero.tmp";
+    {
+      std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+      out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    fs::rename(tmp, dir_ / "sparse.epzero");
+    sparse_ = epzero::SparseIndex::load((dir_ / "sparse.epzero").string());
+  }
+  void import_multivector_snapshot(const std::string& bytes) {
+    if (bytes.empty()) return;
+    const fs::path tmp = dir_ / "multivector.epzero.tmp";
+    {
+      std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+      out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    fs::rename(tmp, dir_ / "multivector.epzero");
+    multivector_ = std::make_unique<epzero::MultiVectorIndex>(
+        epzero::MultiVectorIndex::load((dir_ / "multivector.epzero").string()));
+  }
+  void import_binary_snapshot(const std::string& bytes) {
+    if (bytes.empty()) return;
+    const fs::path tmp = dir_ / "binary.epzero.tmp";
+    {
+      std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+      out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    fs::rename(tmp, dir_ / "binary.epzero");
+    binary_ = std::make_unique<epzero::BinaryIndex>(epzero::BinaryIndex::load((dir_ / "binary.epzero").string()));
+  }
 
   std::mutex mu;                      // writes, role changes and forwarding, in log order
+  mutable std::shared_mutex sidecar_mu;  // guards sparse_ and multivector_ against concurrent reads/writes
   std::condition_variable caught_up;  // signalled when a catch-up finishes
   std::atomic<bool> catching_up{false};
   std::atomic<bool> confirmed{false}; // the router has (re)assigned us since start
@@ -133,6 +215,9 @@ class Shard {
   std::uint32_t id_;
   fs::path dir_;
   std::unique_ptr<epzero::Database> db_;
+  epzero::SparseIndex sparse_;
+  std::unique_ptr<epzero::MultiVectorIndex> multivector_;
+  std::unique_ptr<epzero::BinaryIndex> binary_;
   mutable std::mutex assignment_mu_;
   Assignment assignment_;
 };
@@ -172,6 +257,9 @@ class NodeService final : public pb::Node::Service {
     }
     std::unique_lock lock(s->mu);
     if (grpc::Status st = check_primary(*s, req->epoch()); !st.ok()) return st;
+    if (config_.min_in_sync_replicas >= 1 && (!s->in_sync || !s->peer_stub)) {
+      return {StatusCode::FAILED_PRECONDITION, "quorum unavailable: no in-sync replica"};
+    }
     try {
       if (!s->db().index().trained()) {
         s->db().train(req->vectors().data(), n);
@@ -196,6 +284,9 @@ class NodeService final : public pb::Node::Service {
     if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
     std::unique_lock lock(s->mu);
     if (grpc::Status st = check_primary(*s, req->epoch()); !st.ok()) return st;
+    if (config_.min_in_sync_replicas >= 1 && (!s->in_sync || !s->peer_stub)) {
+      return {StatusCode::FAILED_PRECONDITION, "quorum unavailable: no in-sync replica"};
+    }
     const auto record = s->db().remove(req->label());
     reply->set_lsn(s->db().last_lsn());
     reply->set_replicated(record ? forward(*s, {*record}) : true);
@@ -224,7 +315,8 @@ class NodeService final : public pb::Node::Service {
     return grpc::Status::OK;
   }
 
-  grpc::Status Replicate(ServerContext*, const pb::ReplicateRequest* req, pb::ReplicateReply* reply) override {
+  grpc::Status Replicate(ServerContext* ctx, const pb::ReplicateRequest* req, pb::ReplicateReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
     Shard* s = shard(req->shard(), false);
     if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
     std::unique_lock lock(s->mu);
@@ -248,7 +340,8 @@ class NodeService final : public pb::Node::Service {
     return grpc::Status::OK;
   }
 
-  grpc::Status Fetch(ServerContext*, const pb::FetchRequest* req, pb::FetchReply* reply) override {
+  grpc::Status Fetch(ServerContext* ctx, const pb::FetchRequest* req, pb::FetchReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
     Shard* s = shard(req->shard(), false);
     if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
     std::unique_lock lock(s->mu);
@@ -266,12 +359,19 @@ class NodeService final : public pb::Node::Service {
       reply->set_snapshot_lsn(lsn);
       reply->set_snapshot(std::move(bytes));
     }
+    {
+      std::shared_lock slock(s->sidecar_mu);
+      if (auto sp = s->export_sidecar_file("sparse.epzero"); !sp.empty()) reply->set_sparse_snapshot(std::move(sp));
+      if (auto mv = s->export_sidecar_file("multivector.epzero"); !mv.empty()) reply->set_multivector_snapshot(std::move(mv));
+      if (auto bn = s->export_sidecar_file("binary.epzero"); !bn.empty()) reply->set_binary_snapshot(std::move(bn));
+    }
     // From here on every write is forwarded; it queues behind the replica applying this reply.
     s->in_sync = true;
     return grpc::Status::OK;
   }
 
-  grpc::Status Assign(ServerContext*, const pb::AssignRequest* req, pb::AssignReply*) override {
+  grpc::Status Assign(ServerContext* ctx, const pb::AssignRequest* req, pb::AssignReply*) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
     Shard* s = shard(req->shard(), true);
     bool start_catch_up = false;
     {
@@ -292,7 +392,8 @@ class NodeService final : public pb::Node::Service {
     return grpc::Status::OK;
   }
 
-  grpc::Status Status(ServerContext*, const pb::StatusRequest*, pb::StatusReply* reply) override {
+  grpc::Status Status(ServerContext* ctx, const pb::StatusRequest*, pb::StatusReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
     reply->set_node(config_.name);
     reply->set_started_unix_ms(started_);
     reply->set_simd(std::string(epzero::to_string(epzero::active_simd_level())));
@@ -321,17 +422,340 @@ class NodeService final : public pb::Node::Service {
     return grpc::Status::OK;
   }
 
+  grpc::Status Health(ServerContext* ctx, const pb::HealthRequest* req, pb::HealthReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
+    Shard* s = shard(req->shard(), false);
+    if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
+    try {
+      const auto h = s->db().health(req->threads());
+      reply->set_live(h.live);
+      reply->set_deleted(h.deleted);
+      reply->set_growth(static_cast<float>(h.growth));
+      reply->set_nav_variance_built(static_cast<float>(h.nav_variance_built));
+      reply->set_nav_variance_now(static_cast<float>(h.nav_variance_now));
+      reply->set_code_error(static_cast<float>(h.code_error));
+      std::string advice;
+      for (std::size_t i = 0; i < h.advice.size(); ++i) {
+        if (i > 0) advice += "; ";
+        advice += h.advice[i];
+      }
+      reply->set_advice(std::move(advice));
+    } catch (const std::exception& e) {
+      return {StatusCode::INTERNAL, e.what()};
+    }
+    return grpc::Status::OK;
+  }
+
+  grpc::Status Compact(ServerContext* ctx, const pb::CompactRequest* req, pb::CompactReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
+    Shard* s = shard(req->shard(), false);
+    if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
+    std::unique_lock lock(s->mu);
+    if (grpc::Status st = check_primary(*s, req->epoch()); !st.ok()) return st;
+    try {
+      reply->set_removed(s->db().compact(req->threads(), req->shrink_capacity()));
+    } catch (const std::exception& e) {
+      return {StatusCode::INTERNAL, e.what()};
+    }
+    return grpc::Status::OK;
+  }
+
+  grpc::Status RetrainNav(ServerContext* ctx, const pb::RetrainNavRequest* req, pb::RetrainNavReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
+    Shard* s = shard(req->shard(), false);
+    if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
+    std::unique_lock lock(s->mu);
+    if (grpc::Status st = check_primary(*s, req->epoch()); !st.ok()) return st;
+    try {
+      s->db().retrain_nav(req->nav_dim(), req->threads());
+      reply->set_lsn(s->db().last_lsn());
+    } catch (const std::exception& e) {
+      return {StatusCode::FAILED_PRECONDITION, e.what()};
+    }
+    return grpc::Status::OK;
+  }
+
+  grpc::Status RefineLinks(ServerContext* ctx, const pb::RefineLinksRequest* req, pb::RefineLinksReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
+    Shard* s = shard(req->shard(), false);
+    if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
+    std::unique_lock lock(s->mu);
+    if (grpc::Status st = check_primary(*s, req->epoch()); !st.ok()) return st;
+    try {
+      reply->set_updated(s->db().refine_links(req->threads(), req->ef(), req->first(), req->around()));
+    } catch (const std::exception& e) {
+      return {StatusCode::INTERNAL, e.what()};
+    }
+    return grpc::Status::OK;
+  }
+
+  grpc::Status UpsertSparse(ServerContext* ctx, const pb::UpsertSparseRequest* req, pb::WriteReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
+    Shard* s = shard(req->shard(), false);
+    if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
+    std::unique_lock lock(s->mu);
+    if (grpc::Status st = check_primary(*s, req->epoch()); !st.ok()) return st;
+    if (config_.min_in_sync_replicas >= 1 && !s->in_sync.load(std::memory_order_acquire)) {
+      return {StatusCode::FAILED_PRECONDITION, "quorum unavailable: no in-sync replica"};
+    }
+    {
+      std::unique_lock sidecar_lock(s->sidecar_mu);
+      try {
+        for (const auto& item : req->items()) {
+          if (item.indices_size() != item.values_size()) {
+            return {StatusCode::INVALID_ARGUMENT, "sparse indices and values must have equal length"};
+          }
+          s->sparse().add(item.label(), item.indices().data(), item.values().data(),
+                          static_cast<std::size_t>(item.indices_size()));
+        }
+        s->save_sparse();
+      } catch (const std::exception& e) {
+        return {StatusCode::INVALID_ARGUMENT, e.what()};
+      }
+    }
+    pb::ReplicateSidecarRequest sreq;
+    sreq.set_shard(s->id());
+    sreq.set_epoch(s->assignment().epoch);
+    for (const auto& item : req->items()) *sreq.add_sparse_items() = item;
+    reply->set_lsn(s->db().last_lsn());
+    reply->set_replicated(forward_sidecar(*s, sreq));
+    return grpc::Status::OK;
+  }
+
+  grpc::Status SearchSparse(ServerContext* ctx, const pb::SearchSparseRequest* req, pb::SearchReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
+    Shard* s = shard(req->shard(), false);
+    if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
+    if (req->indices_size() != req->values_size()) {
+      return {StatusCode::INVALID_ARGUMENT, "sparse query indices and values must have equal length"};
+    }
+    const auto start = Clock::now();
+    const auto k = std::max(1u, req->k());
+    std::shared_lock sidecar_lock(s->sidecar_mu);
+    const auto hits = req->allowed_labels_size() > 0
+                          ? s->sparse().search_filtered(req->indices().data(), req->values().data(),
+                                                        static_cast<std::size_t>(req->indices_size()), k,
+                                                        req->allowed_labels().data(),
+                                                        static_cast<std::size_t>(req->allowed_labels_size()))
+                          : s->sparse().search(req->indices().data(), req->values().data(),
+                                               static_cast<std::size_t>(req->indices_size()), k);
+    reply->set_micros(static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()));
+    for (const auto& h : hits) {
+      auto* hit = reply->add_hits();
+      hit->set_label(h.label);
+      hit->set_distance(h.distance);
+    }
+    return grpc::Status::OK;
+  }
+
+  grpc::Status UpsertMultiVector(ServerContext* ctx, const pb::UpsertMultiVectorRequest* req,
+                                 pb::WriteReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
+    Shard* s = shard(req->shard(), false);
+    if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
+    if (!s->multivector()) return {StatusCode::FAILED_PRECONDITION, "node started without --multivector-dim"};
+    std::unique_lock lock(s->mu);
+    if (grpc::Status st = check_primary(*s, req->epoch()); !st.ok()) return st;
+    if (config_.min_in_sync_replicas >= 1 && !s->in_sync.load(std::memory_order_acquire)) {
+      return {StatusCode::FAILED_PRECONDITION, "quorum unavailable: no in-sync replica"};
+    }
+    {
+      std::unique_lock sidecar_lock(s->sidecar_mu);
+      const std::size_t mv_dim = s->multivector()->dim();
+      try {
+        for (const auto& item : req->items()) {
+          if (item.num_tokens() == 0 || static_cast<std::size_t>(item.tokens_size()) != item.num_tokens() * mv_dim) {
+            return {StatusCode::INVALID_ARGUMENT, "multivector tokens length must equal num_tokens * mv_dim"};
+          }
+          s->multivector()->add(item.label(), item.tokens().data(), item.num_tokens());
+        }
+        s->save_multivector();
+      } catch (const std::exception& e) {
+        return {StatusCode::INVALID_ARGUMENT, e.what()};
+      }
+    }
+    pb::ReplicateSidecarRequest sreq;
+    sreq.set_shard(s->id());
+    sreq.set_epoch(s->assignment().epoch);
+    for (const auto& item : req->items()) *sreq.add_multivector_items() = item;
+    reply->set_lsn(s->db().last_lsn());
+    reply->set_replicated(forward_sidecar(*s, sreq));
+    return grpc::Status::OK;
+  }
+
+  grpc::Status SearchMultiVector(ServerContext* ctx, const pb::SearchMultiVectorRequest* req,
+                                 pb::SearchReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
+    Shard* s = shard(req->shard(), false);
+    if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
+    if (!s->multivector()) return {StatusCode::FAILED_PRECONDITION, "node started without --multivector-dim"};
+    const std::size_t mv_dim = s->multivector()->dim();
+    if (req->num_tokens() == 0 || static_cast<std::size_t>(req->query_tokens_size()) != req->num_tokens() * mv_dim) {
+      return {StatusCode::INVALID_ARGUMENT, "multivector query_tokens length must equal num_tokens * mv_dim"};
+    }
+    const auto start = Clock::now();
+    const auto k = std::max(1u, req->k());
+    std::shared_lock sidecar_lock(s->sidecar_mu);
+    const auto hits = req->allowed_labels_size() > 0
+                          ? s->multivector()->search_filtered(req->query_tokens().data(), req->num_tokens(), k,
+                                                              req->allowed_labels().data(),
+                                                              static_cast<std::size_t>(req->allowed_labels_size()))
+                          : s->multivector()->search(req->query_tokens().data(), req->num_tokens(), k,
+                                                     req->candidate_docs());
+    reply->set_micros(static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()));
+    for (const auto& h : hits) {
+      auto* hit = reply->add_hits();
+      hit->set_label(h.label);
+      hit->set_distance(h.distance);
+    }
+    return grpc::Status::OK;
+  }
+
+  grpc::Status UpsertBinary(ServerContext* ctx, const pb::UpsertBinaryRequest* req, pb::WriteReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
+    Shard* s = shard(req->shard(), false);
+    if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
+    const std::size_t dim = config_.params.dim;
+    const std::size_t n = static_cast<std::size_t>(req->labels_size());
+    if (static_cast<std::size_t>(req->vectors_size()) != n * dim) {
+      return {StatusCode::INVALID_ARGUMENT, "binary vectors length must equal labels.size() * dim"};
+    }
+    std::unique_lock lock(s->mu);
+    if (grpc::Status st = check_primary(*s, req->epoch()); !st.ok()) return st;
+    if (config_.min_in_sync_replicas >= 1 && !s->in_sync.load(std::memory_order_acquire)) {
+      return {StatusCode::FAILED_PRECONDITION, "quorum unavailable: no in-sync replica"};
+    }
+    {
+      std::unique_lock sidecar_lock(s->sidecar_mu);
+      try {
+        for (std::size_t i = 0; i < n; ++i) {
+          s->binary().add_float(req->labels(static_cast<int>(i)), req->vectors().data() + i * dim, dim);
+        }
+        s->save_binary();
+      } catch (const std::exception& e) {
+        return {StatusCode::INVALID_ARGUMENT, e.what()};
+      }
+    }
+    pb::ReplicateSidecarRequest sreq;
+    sreq.set_shard(s->id());
+    sreq.set_epoch(s->assignment().epoch);
+    for (std::size_t i = 0; i < n; ++i) sreq.add_binary_labels(req->labels(static_cast<int>(i)));
+    for (int i = 0; i < req->vectors_size(); ++i) sreq.add_binary_vectors(req->vectors(i));
+    reply->set_lsn(s->db().last_lsn());
+    reply->set_replicated(forward_sidecar(*s, sreq));
+    return grpc::Status::OK;
+  }
+
+  grpc::Status SearchBinary(ServerContext* ctx, const pb::SearchBinaryRequest* req, pb::SearchReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
+    Shard* s = shard(req->shard(), false);
+    if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
+    const std::size_t dim = config_.params.dim;
+    if (static_cast<std::size_t>(req->query_size()) != dim) {
+      return {StatusCode::INVALID_ARGUMENT, "binary query has the wrong dimension"};
+    }
+    const auto start = Clock::now();
+    const auto k = std::max(1u, req->k());
+    const auto ef = std::max<std::size_t>(req->ef(), 16);
+    std::shared_lock sidecar_lock(s->sidecar_mu);
+    const auto hits = req->allowed_labels_size() > 0
+                          ? s->binary().search_filtered_float(req->query().data(), dim, k,
+                                                              req->allowed_labels().data(),
+                                                              static_cast<std::size_t>(req->allowed_labels_size()), ef)
+                          : s->binary().search_float(req->query().data(), dim, k, ef);
+    reply->set_micros(static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()));
+    for (const auto& h : hits) {
+      auto* hit = reply->add_hits();
+      hit->set_label(h.label);
+      hit->set_distance(h.distance);
+    }
+    return grpc::Status::OK;
+  }
+
+  grpc::Status ReplicateSidecar(ServerContext* ctx, const pb::ReplicateSidecarRequest* req,
+                                pb::ReplicateSidecarReply* reply) override {
+    if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
+    Shard* s = shard(req->shard(), false);
+    if (!s) return {StatusCode::NOT_FOUND, "shard not hosted here"};
+    std::unique_lock lock(s->mu);
+    s->caught_up.wait_for(lock, std::chrono::seconds(20), [&] { return !s->catching_up; });
+    const Assignment a = s->assignment();
+    if (a.role != pb::ROLE_REPLICA || req->epoch() != a.epoch) {
+      return {StatusCode::FAILED_PRECONDITION, "not a replica in this epoch"};
+    }
+    std::uint64_t applied = 0;
+    std::unique_lock sidecar_lock(s->sidecar_mu);
+    try {
+      if (req->sparse_items_size() > 0) {
+        for (const auto& item : req->sparse_items()) {
+          if (item.indices_size() != item.values_size()) {
+            return {StatusCode::INVALID_ARGUMENT, "sparse indices and values length mismatch"};
+          }
+          s->sparse().add(item.label(), item.indices().data(), item.values().data(),
+                          static_cast<std::size_t>(item.indices_size()));
+          ++applied;
+        }
+        s->save_sparse();
+      }
+      if (req->multivector_items_size() > 0 && s->multivector()) {
+        const std::size_t mv_dim = s->multivector()->dim();
+        for (const auto& item : req->multivector_items()) {
+          if (item.num_tokens() == 0 || static_cast<std::size_t>(item.tokens_size()) != item.num_tokens() * mv_dim) {
+            return {StatusCode::INVALID_ARGUMENT, "multivector tokens length mismatch"};
+          }
+          s->multivector()->add(item.label(), item.tokens().data(), item.num_tokens());
+          ++applied;
+        }
+        s->save_multivector();
+      }
+      if (req->binary_labels_size() > 0) {
+        const std::size_t dim = config_.params.dim;
+        const std::size_t n = static_cast<std::size_t>(req->binary_labels_size());
+        if (static_cast<std::size_t>(req->binary_vectors_size()) != n * dim) {
+          return {StatusCode::INVALID_ARGUMENT, "binary vectors length mismatch"};
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+          s->binary().add_float(req->binary_labels(static_cast<int>(i)), req->binary_vectors().data() + i * dim, dim);
+          ++applied;
+        }
+        s->save_binary();
+      }
+    } catch (const std::exception& e) {
+      return {StatusCode::INTERNAL, e.what()};
+    }
+    reply->set_applied(applied);
+    return grpc::Status::OK;
+  }
+
  private:
   static std::uint64_t now_ms() {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
   }
 
+  void attach_auth(grpc::ClientContext& ctx) const {
+    if (!config_.auth_token.empty()) {
+      ctx.AddMetadata("authorization", "Bearer " + config_.auth_token);
+    }
+  }
+
   std::unique_ptr<pb::Node::Stub> stub(const std::string& address) {
     grpc::ChannelArguments args;
     args.SetMaxReceiveMessageSize(256 << 20);  // match server limit so >4 MiB snapshot Fetch succeeds
     args.SetMaxSendMessageSize(256 << 20);
-    return pb::Node::NewStub(grpc::CreateCustomChannel(address, grpc::InsecureChannelCredentials(), args));
+    std::shared_ptr<grpc::ChannelCredentials> creds = grpc::InsecureChannelCredentials();
+    if (!config_.tls_ca.empty()) {
+      grpc::SslCredentialsOptions opts;
+      opts.pem_root_certs = read_file_all(config_.tls_ca);
+      creds = grpc::SslCredentials(opts);
+      if (!config_.tls_server_name.empty()) {
+        args.SetSslTargetNameOverride(config_.tls_server_name);
+      }
+    }
+    return pb::Node::NewStub(grpc::CreateCustomChannel(address, creds, args));
   }
 
   Shard* shard(std::uint32_t id, bool create) {
@@ -361,10 +785,23 @@ class NodeService final : public pb::Node::Service {
     req.set_epoch(s.assignment().epoch);
     for (const auto& r : records) *req.add_records() = to_proto(r);
     grpc::ClientContext ctx;
+    attach_auth(ctx);
     ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(3));
     pb::ReplicateReply reply;
     const auto status = s.peer_stub->Replicate(&ctx, req, &reply);
     if (!status.ok()) s.in_sync = false;  // degraded until the replica fetches again
+    return status.ok();
+  }
+
+  // Caller holds s.mu. Returns whether the replica applied the sidecar update.
+  bool forward_sidecar(Shard& s, const pb::ReplicateSidecarRequest& req) {
+    if (!s.peer_stub || !s.in_sync) return false;
+    grpc::ClientContext ctx;
+    attach_auth(ctx);
+    ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+    pb::ReplicateSidecarReply reply;
+    const auto status = s.peer_stub->ReplicateSidecar(&ctx, req, &reply);
+    if (!status.ok()) s.in_sync = false;
     return status.ok();
   }
 
@@ -389,6 +826,7 @@ class NodeService final : public pb::Node::Service {
         }
         // The RPC runs without our lock: the primary may be blocked forwarding to us.
         grpc::ClientContext ctx;
+        attach_auth(ctx);
         ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(60));
         pb::FetchReply reply;
         const auto status = primary->Fetch(&ctx, req, &reply);
@@ -400,6 +838,12 @@ class NodeService final : public pb::Node::Service {
               std::vector<epzero::LogRecord> records;
               for (const auto& r : reply.records()) records.push_back(from_proto(r));
               s->db().apply(records);
+              {
+                std::unique_lock slock(s->sidecar_mu);
+                if (!reply.sparse_snapshot().empty()) s->import_sparse_snapshot(reply.sparse_snapshot());
+                if (!reply.multivector_snapshot().empty()) s->import_multivector_snapshot(reply.multivector_snapshot());
+                if (!reply.binary_snapshot().empty()) s->import_binary_snapshot(reply.binary_snapshot());
+              }
               force_snapshot_[id] = false;
               s->in_sync = true;
             }
@@ -472,8 +916,18 @@ Config parse(int argc, char** argv) {
       c.tls_cert = value();
     } else if (arg == "--tls-key") {
       c.tls_key = value();
+    } else if (arg == "--tls-ca") {
+      c.tls_ca = value();
+    } else if (arg == "--tls-server-name") {
+      c.tls_server_name = value();
     } else if (arg == "--no-auto-grow") {
       c.auto_grow = false;
+    } else if (arg == "--multivector-dim") {
+      c.multivector_dim = std::stoul(value());
+    } else if (arg == "--multivector-sq8") {
+      c.multivector_sq8 = true;
+    } else if (arg == "--min-in-sync-replicas") {
+      c.min_in_sync_replicas = std::stoul(value());
     } else {
       throw std::invalid_argument("unknown argument " + arg);
     }

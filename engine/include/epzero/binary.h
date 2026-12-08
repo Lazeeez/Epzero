@@ -41,6 +41,12 @@ class BinaryIndex {
   // Sign-binarizes an int8 vector (bit i = 1 iff vec[i] > 0).
   void add_int8(std::uint64_t label, const std::int8_t* vec, std::size_t dim);
 
+  // Batch ingestion: pre-packs/binarizes in parallel and inserts under one write lock.
+  void add_batch_bits(const std::uint64_t* labels, const std::uint8_t* packed_bytes, std::size_t n,
+                      std::size_t threads = 0);
+  void add_batch_float(const std::uint64_t* labels, const float* vecs, std::size_t n, std::size_t threads = 0);
+  void add_batch_int8(const std::uint64_t* labels, const std::int8_t* vecs, std::size_t n, std::size_t threads = 0);
+
   bool remove(std::uint64_t label);
 
   // Searches for k nearest neighbors by Hamming distance (distance = number of differing bits).
@@ -51,11 +57,18 @@ class BinaryIndex {
   std::vector<SearchResult> search_filtered_bits(const std::uint8_t* packed_bytes, std::size_t byte_len, std::size_t k,
                                                  const std::uint64_t* allowed_labels, std::size_t allowed_count,
                                                  std::size_t ef = 64) const;
+  std::vector<SearchResult> search_filtered_float(const float* query, std::size_t dim, std::size_t k,
+                                                  const std::uint64_t* allowed_labels, std::size_t allowed_count,
+                                                  std::size_t ef = 64) const;
+
+  // Rebuilds from live vectors only, reclaiming tombstones and dead graph links.
+  BinaryIndex compacted() const;
 
   std::size_t dim_bits() const noexcept { return params_.dim_bits; }
   std::size_t byte_size() const noexcept { return (params_.dim_bits + 7) / 8; }
   std::size_t word_count() const noexcept { return words_; }
   std::size_t size() const;
+  std::size_t deleted_count() const;
   bool contains(std::uint64_t label) const;
 
   void save(const std::string& path) const;

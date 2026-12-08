@@ -17,9 +17,11 @@ measured, on what, and what to do about it. Losses against other libraries are a
   made 4-bit walks 1.03-1.17x faster on the four datasets measured and lets GIST reach 0.97, but there they are still a
   per-dataset choice against the 8-bit default (0.95-1.08x on AG News, arXiv and DBpedia, 0.36x on GIST).
   `measure_code_bits` times rotated 4-bit walks against unrotated 8-bit walks whenever principal directions are used.
-  Since 1.2.0, on flat high-dimensional spaces (`nav_dim == 0`, `dim >= 256`) at moderate recall (`<= 0.96`), `epzero.build`
-  automatically selects 4-bit SQ8 codes (override with `code_bits=8`), and `Quantization::RaBitQ` with `code_bits=4`
-  supports zero-rerank compressed-only indexes (`keep_vectors=False`, ~7.5x RAM reduction).
+  `epzero.build(..., preset="fast")` skips `refine`/`fill_after` and selects 4-bit SQ8 codes on `dim >= 256` at
+  moderate recall (`<= 0.96`) for 2-3x faster builds (override with `code_bits=8`); `preset="high_recall"` (or `M=0`
+  adaptive `M`) widens graph connectivity (`M=24..32`, `ef_construction>=240..300`) for high-recall flat/isotropic
+  workloads; and `Quantization::RaBitQ` with `code_bits=4` supports zero-rerank compressed-only indexes
+  (`keep_vectors=False`, ~7.5x RAM reduction).
 - **Most published server numbers predate 1.1.** Rounds 16 and 17 measured 1.0.1 on a Xeon Gold 6226 (the same
   default walk as 1.1.0; 1-17% faster than 0.6.0 in round 15). The other server results, on Gold 6226, EPYC 7513
   and Threadripper, were taken on 0.3-0.6 and are being rerun on 1.2.1.
@@ -28,8 +30,9 @@ measured, on what, and what to do about it. Losses against other libraries are a
   reported separately (it matched hand-tuned settings within 1-5% in round 7).
 - **Builds.** 0.4-0.8x the time of Glass's full-precision build, but 1.1-2.2x the time of Glass's 4-bit build,
   and 2.5-5.5x on text-to-image sets where `build` also checks the walk on your queries (round 16, Xeon Gold 6226,
-  12 datasets at k = 10 and 100). The refine pass, fill-after and calibration cost the difference; each can be
-  turned off (`refine=False`, `fill_after=False`, a fixed `ef`), at some speed at a given recall.
+  12 datasets at k = 10 and 100). The refine pass, fill-after and calibration cost the difference; use
+  `preset="fast"` (or turn off `refine=False`, `fill_after=False`, or fix `ef`) for 2-3x faster builds at a small
+  recall/QPS trade-off.
 
 ## Recall and quality
 
@@ -37,9 +40,9 @@ measured, on what, and what to do about it. Losses against other libraries are a
   That estimates average recall on similar queries; it is not a per-query guarantee and says nothing about queries
   unlike the sample.
 - **Averages hide who is missed.** In incrementally grown graphs the newest vectors can be found less often than the
-  oldest, by about 1-3 points of miss rate in our measurements, while the average recall barely moves. Extra
-  back-links (`extra_backlinks`) and `refine_links(first=...)` reduce this at extra insertion cost; they are opt-in,
-  because whether they beat a wider search or a rebuild at the same cost is still being measured.
+  oldest, by about 1-3 points of miss rate in our measurements, while the average recall barely moves. Pass
+  `preset="streaming"` (which enables `extra_backlinks=2`) or call `refine_links(first=...)` to mitigate arrival bias
+  at extra insertion cost; the default `preset="balanced"` keeps standard insertions for static/bulk-built graphs.
 - **GloVe-100 tops out below 0.98** with the graph sizes tried (0.955 in VIBE's runs, whose grid stops at M 32; about
   0.97 at 10 neighbours with M 16). For comparison, hnswlib reaches 0.986 there only at M 96; larger graphs for
   Epzero on GloVe are not yet measured.
@@ -48,10 +51,14 @@ measured, on what, and what to do about it. Losses against other libraries are a
 
 ## Queries from a different distribution
 
-- Walking on principal directions learned from the data fails for queries from a different distribution (for
-  example text searching image vectors: recall tops out below 0.90 on COCO). Pass sample queries to `epzero.build`
-  (`queries=...`) and set `check_walk=True`, which falls back to a full-dimension walk when the direction walk does
-  not help them. Without sample queries Epzero cannot detect the shift.
+- Walking on principal directions learned from the data can lose recall for queries from a different distribution (for
+  example text searching image vectors: unadapted recall tops out below 0.90 on COCO). Two layers protect against this:
+  - **Zero-sample online fallback (`auto_shift_fallback=True`, on by default):** at search time, Epzero checks each
+    query's energy ratio inside the learned principal-direction subspace (reusing the query projection with negligible
+    overhead); orthogonal / severely shifted queries automatically fall back to exact full-dimension traversal for that
+    query when full vectors are in RAM (`SearchStats::shift_fallback`).
+  - **Build-time calibration:** for best speed on a known shifted workload, pass sample queries to `epzero.build`
+    (`queries=...`) and set `check_walk=True` so the beam width and walk mode are calibrated directly on them.
 
 ## Persistence and concurrency
 
@@ -67,11 +74,16 @@ measured, on what, and what to do about it. Losses against other libraries are a
   and new graphs.
 - **Durability boundaries.** Atomic generation saves and WAL fsyncs survive process crashes and torn WAL tails;
   unbuffered power loss on consumer drives and network filesystems (NFS/SMB) are not certified.
-- **Single-writer maintenance lock.** Concurrent readers run lock-free across threads via a shared reader lock
-  with a persistent thread pool, while mutations (`add`, `remove`, `compact`, `retrain_nav`, `refine_links`)
-  serialize on the writer lock. `Database::compact()` rebuilds the compacted graph off the read lock and swaps
-  atomically.
-- Snapshot parsing is bounds-checked and fuzzed, but loading untrusted files is not a security boundary.
+- **Concurrency model.** Concurrent searches run lock-free across threads via a shared reader lock with a persistent
+  thread pool. `Index.add()` takes only the shared lock on the fast path (allowing concurrent readers and concurrent
+  writers to scale in parallel on HNSW's per-node locks), acquiring the exclusive lock only when capacity must grow
+  (`reserve()`). Under `SyncMode::Always`, concurrent `Database::upsert()`/`remove()` callers automatically coalesce
+  into a single leader/follower WAL group-commit `fsync` (`group_commit=true`, up to `group_commit_max_batch=64`
+  writers per flush). Structural maintenance (`compact`, `retrain_nav`, `refine_links`) still serializes mutations;
+  `Database::compact()` rebuilds the compacted graph off the read lock and swaps atomically.
+- Snapshot and sidecar parsers (`HnswIndex`, `TextIndex`, `SparseIndex`, `MultiVectorIndex`, `BinaryIndex`) enforce
+  strict `file_bytes` bounds before allocating buffers to reject truncated or OOM-bomb files, though loading untrusted
+  files from hostile sources is still not a formal security sandbox.
 
 ## Filtering and metadata
 
@@ -91,16 +103,32 @@ measured, on what, and what to do about it. Losses against other libraries are a
   at runtime; ARM64 runs baseline NEON and dispatches ARMv8.2 SDOT (`vdotq_s32`) integer SQ8/SQ4 kernels at
   runtime (`getauxval` / `sysctlbyname`) on CPUs that support them (Graviton 2/3/4, Ampere Altra, Apple Silicon).
   Other platforms need a source build and are untested.
-- **Multi-modal & GPU support:** Epzero 1.2.1 includes native `SparseIndex` (Block-Max WAND for SPLADE/BGE-M3/BM42),
-  `MultiVectorIndex` (ColBERT/ColPali MaxSim in FP32 or 4x SQ8), `BinaryIndex` (32x bit-packed Hamming HNSW with
-  hardware POPCNT), direct `Index.add_int8()`, a zero-dependency HTTP/REST server (`epzero-serve` / `EpzeroServer` with
-  OpenAPI 3.0 and Bearer auth), and an optional native CUDA C++ GPU backend (`EPZERO_BUILD_CUDA=AUTO|ON|OFF`:
-  `GpuIndex` FP32/FP16 Tensor-Core GEMM + `GpuHnswIndex` warp-cooperative graph traversal + GPU PCA/exact-kNN offload).
-  GPU acceleration requires an NVIDIA CUDA GPU and CUDA Toolkit (`nvcc` + `cuBLAS`); CPU-only builds compile cleanly
-  without CUDA.
+- **Multi-modal, full-text & GPU support:** Epzero 1.2.1 integrates `SparseIndex` (Block-Max WAND with automatic
+  dead-majority compaction for SPLADE/BGE-M3/BM42), `MultiVectorIndex` (ColBERT/ColPali MaxSim in FP32 or 4x SQ8
+  with sublinear HNSW centroid stage-1 pruning and `compact()`), `BinaryIndex` (32x bit-packed Hamming HNSW with
+  hardware POPCNT, parallel batch ingestion/search, filtered float search, and `compact()`), and `TextIndex` (BM25 with
+  UTF-8 Unicode case-folding, CJK overlapping bigrams, exact `"phrase"` matching, `prefix*` wildcards, and bounded
+  Damerau-Levenshtein fuzzy `term~` / `max_edits`) directly into standalone `Collection` (both snapshot and durable
+  `docs.wal` modes, including hybrid RRF and ColBERT stage-2 reranking). Also includes direct `Index.add_int8()`, a
+  hardened zero-dependency HTTP/REST server (`epzero-serve` / `EpzeroServer` with OpenAPI 3.0, Bearer auth, native TLS,
+  Prometheus `/metrics`, request body/timeout limits, and crash-safe CRC32 `sidecars.wal`), and an optional native
+  CUDA C++ GPU backend (`EPZERO_BUILD_CUDA=AUTO|ON|OFF`: `GpuIndex` FP32/FP16 Tensor-Core GEMM with
+  `remove`/`upsert`/`compact`/`filter`, `MultiGpuIndex` multi-device sharded exact search with parallel fan-out,
+  `GpuHnswIndex` warp-cooperative graph traversal with optional 4x VRAM-compressed GPU-resident SQ8 (`use_sq8=True`)
+  and optional on-GPU FP16/FP32 exact top-K rerank (`rerank_on_gpu=True`), live incremental `add_batch()`, VRAM
+  `compact()`, `filter`, `remove`, and `ef` up to 1024, `MultiGpuHnswIndex` multi-device sharded HNSW with parallel
+  fan-out, plus GPU PCA/exact-kNN offload). GPU acceleration requires an NVIDIA CUDA GPU and CUDA Toolkit (`nvcc` +
+  `cuBLAS`); CPU-only builds compile cleanly without CUDA.
 - The distributed cluster (`epzero-node` / `epzero-router`) and browser demo are experimental and outside the
-  1.2 support contract; `epzero-node` supports `--quantization none|sq8|rabitq`, `--nav-dim`, `--code-bits`,
-  `--half-vectors`, `--auth-token`, and `--tls-cert`/`--tls-key`, and auto-grows shards by default (`--no-auto-grow`
-  to opt out), but there is no Raft consensus or automatic failover.
+  1.2 support contract. `epzero-node` supports `--quantization none|sq8|rabitq`, `--nav-dim`, `--code-bits`,
+  `--half-vectors`, `--multivector-dim`, `--min-in-sync-replicas`, `--auth-token`, `--tls-cert`/`--tls-key`/`--tls-ca`,
+  auto-grow shards (`--no-auto-grow` to opt out), and online maintenance & replicated multi-modal gRPC RPCs (`Health`,
+  `Compact`, `RetrainNav`, `RefineLinks`, `UpsertSparse`/`SearchSparse`, `UpsertMultiVector`/`SearchMultiVector`,
+  `UpsertBinary`/`SearchBinary`, `ReplicateSidecar`). `epzero-router` wires those RPCs to `/v1/admin/*` and
+  `/v1/{sparse,multivector,binary}/*` HTTP endpoints, supports `-node-tls-ca` and `-node-auth-token-file` for
+  end-to-end TLS + Bearer-authenticated node gRPC, and provides shard epoch fencing, quorum/ISR fencing (`-min-isr`,
+  `-strict-failover`, `WriteConcernQuorum`), primary-to-replica failover, hedged reads, strong linearizable
+  consistency, and optional `etcd` multi-router leader election; full Raft-replicated shard consensus is not
+  implemented.
 - Embedding models, chunking and relevance quality are the application's responsibility; `epzero.ir` evaluates
   retrieval but does not choose a model.

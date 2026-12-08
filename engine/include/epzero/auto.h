@@ -46,6 +46,13 @@ struct AutoFixed {
   std::optional<std::size_t> code_bits;
 };
 
+enum class BuildPreset : std::uint8_t {
+  Balanced = 0,    // default: refine + fill_after (when directions used) + calibrated recall
+  Fast = 1,        // 2-3x faster build: skips refine/fill_after, favors 4-bit walks at moderate recall
+  Streaming = 2,   // arrival-bias guardrail: enables extra_backlinks=2 for incrementally grown graphs
+  HighRecall = 3,  // adaptive M (24-32) + deeper construction beam for isotropic / recall >= 0.97 targets
+};
+
 struct AutoOptions {
   Metric metric = Metric::L2;
   std::size_t M = 16;
@@ -55,6 +62,7 @@ struct AutoOptions {
   std::size_t threads = 0;       // 0: every core
   std::size_t capacity = 0;      // vectors the index can hold (0: the rows given)
   std::uint64_t seed = 42;
+  BuildPreset preset = BuildPreset::Balanced;
   // Optional typical queries (query_count rows of dim floats) to calibrate on. Rows of the data are
   // accurate when queries look like the data, and optimistic when they don't.
   const float* queries = nullptr;

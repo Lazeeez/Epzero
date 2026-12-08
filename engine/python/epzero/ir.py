@@ -30,7 +30,33 @@ import numpy as np
 from . import auto
 from . import snapshots
 from . import collection_ids
-from ._core import Database, Index, Metadata, TextIndex, fuse_rankings
+from ._core import BinaryIndex, Database, Index, Metadata, MultiVectorIndex, SparseIndex, TextIndex, fuse_rankings
+
+
+def _parse_sparse_item(item) -> tuple[np.ndarray, np.ndarray]:
+    if isinstance(item, dict):
+        idx = np.ascontiguousarray(item["indices"], dtype=np.uint32)
+        val = np.ascontiguousarray(item["values"], dtype=np.float32)
+    else:
+        raw_idx, raw_val = item
+        idx = np.ascontiguousarray(raw_idx, dtype=np.uint32)
+        val = np.ascontiguousarray(raw_val, dtype=np.float32)
+    if idx.ndim != 1 or val.ndim != 1 or len(idx) != len(val):
+        raise ValueError("each sparse vector must have 1-D indices and values of equal length")
+    return idx, val
+
+
+def _parse_multivector_item(item, expected_dim: int | None = None) -> np.ndarray:
+    arr = np.ascontiguousarray(item, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 1:
+        raise ValueError("each multivector must be a non-empty 2-D float32 array of shape (tokens, dim)")
+    if expected_dim is not None and arr.shape[1] != expected_dim:
+        raise ValueError(f"expected multivector token dim {expected_dim}, got {arr.shape[1]}")
+    if not np.isfinite(arr).all():
+        raise ValueError("multivectors must be finite")
+    return arr
 
 Run = dict[str, list[tuple[str, float]]]   # query id -> [(document id, score)], best first
 Qrels = dict[str, dict[str, int]]           # query id -> {document id: relevance}
@@ -117,11 +143,15 @@ class Collection:
     """
 
     def __init__(self, index: Index | Database, text: TextIndex | None, doc_ids: list[str | None],
-                 metadata: Metadata | None = None):
+                 metadata: Metadata | None = None, *, sparse: SparseIndex | None = None,
+                 multivector: MultiVectorIndex | None = None, binary: BinaryIndex | None = None):
         self._lock = RLock()
         self.index = index
         self.text = text
         self.metadata = metadata if metadata is not None else Metadata()
+        self.sparse = sparse
+        self.multivector = multivector
+        self.binary = binary
         self._ids, self._next_label = collection_ids.decode(doc_ids, 1)  # Live label -> document ID only.
         self._labels = {doc: label for label, doc in self._ids.items()}
         self._durable_dir: str | None = None
@@ -177,15 +207,17 @@ class Collection:
 
     @classmethod
     def open(cls, folder: str, *, dim: int | None = None, metric: str = "cosine", text: bool = False,
+             sparse: bool = False, multivector_dim: int = 0, multivector_sq8: bool = False, binary: bool = False,
              sync: str = "always", checkpoint_mb: float = 256.0, quantization: str = "none",
              max_elements: int = 65_536, M: int = 16, ef_construction: int = 200,
              lock: bool = True, **db_kwargs) -> Collection:
         """Opens (or creates) a crash-safe WAL-backed Collection directory.
 
         Vectors are stored in a C++ WAL-backed ``epzero.Database`` (with ``auto_grow=True`` by default)
-        and document IDs, BM25 text, and metadata are logged in a CRC32-checksummed ``docs.wal``.
-        An exclusive non-blocking process lock prevents concurrent writers from corrupting the WAL
-        (released on ``close()`` or context-manager exit). Both WALs auto-checkpoint at ``checkpoint_mb``.
+        and document IDs, BM25 text, metadata, and optional Sparse/MultiVector/Binary indexes are logged
+        in a CRC32-checksummed ``docs.wal``. An exclusive non-blocking process lock prevents concurrent
+        writers from corrupting the WAL (released on ``close()`` or context-manager exit). Both WALs
+        auto-checkpoint at ``checkpoint_mb``.
         """
         root = os.fspath(folder)
         os.makedirs(root, exist_ok=True)
@@ -197,6 +229,9 @@ class Collection:
             docs_snap = os.path.join(root, "docs.snapshot.json")
             text_snap = os.path.join(root, "text.epzero")
             meta_snap = os.path.join(root, "metadata.epzero")
+            sparse_snap = os.path.join(root, "sparse.epzero")
+            mv_snap = os.path.join(root, "multivector.epzero")
+            bin_snap = os.path.join(root, "binary.epzero")
 
             checkpoint_seq = 0
             if os.path.exists(meta_path):
@@ -205,12 +240,18 @@ class Collection:
                 dim = int(cfg["dim"])
                 metric = str(cfg["metric"])
                 text = bool(cfg["text"])
+                sparse = bool(cfg.get("sparse", False))
+                multivector_dim = int(cfg.get("multivector_dim", 0))
+                multivector_sq8 = bool(cfg.get("multivector_sq8", False))
+                binary = bool(cfg.get("binary", False))
                 checkpoint_seq = int(cfg.get("checkpoint_seq", 0))
             else:
                 if dim is None or dim < 1:
                     raise ValueError("dim must be a positive integer when creating a new durable Collection")
                 _write_json_atomically(meta_path, {
-                    "version": 1, "dim": int(dim), "metric": metric, "text": bool(text), "checkpoint_seq": 0,
+                    "version": 1, "dim": int(dim), "metric": metric, "text": bool(text),
+                    "sparse": bool(sparse), "multivector_dim": int(multivector_dim),
+                    "multivector_sq8": bool(multivector_sq8), "binary": bool(binary), "checkpoint_seq": 0,
                 })
 
             db_kwargs.setdefault("auto_grow", True)
@@ -220,13 +261,20 @@ class Collection:
 
             txt = TextIndex.load(text_snap) if (text and os.path.exists(text_snap)) else (TextIndex() if text else None)
             md = Metadata.load(meta_snap) if os.path.exists(meta_snap) else Metadata()
+            sp = SparseIndex.load(sparse_snap) if (sparse and os.path.exists(sparse_snap)) else (SparseIndex() if sparse else None)
+            mv = None
+            if multivector_dim > 0:
+                mv = MultiVectorIndex.load(mv_snap) if os.path.exists(mv_snap) else MultiVectorIndex(
+                    dim=multivector_dim, metric=metric, quantize_sq8=multivector_sq8
+                )
+            bn = BinaryIndex.load(bin_snap) if (binary and os.path.exists(bin_snap)) else (BinaryIndex(dim_bits=int(dim)) if binary else None)
             if os.path.exists(docs_snap):
                 with open(docs_snap, encoding="utf-8") as f:
                     ids, next_label = collection_ids.decode(json.load(f, object_pairs_hook=collection_ids.unique_object), 2)
             else:
                 ids, next_label = {}, 0
 
-            col = cls(db, txt, [], metadata=md)
+            col = cls(db, txt, [], metadata=md, sparse=sp, multivector=mv, binary=bn)
             col._ids = ids
             col._next_label = next_label
             col._labels = {doc: label for label, doc in ids.items()}
@@ -249,12 +297,20 @@ class Collection:
                     replaced = [int(x) for x in rec.get("replaced", [])]
                     rec_texts = rec.get("texts")
                     rec_metas = rec.get("metadatas")
+                    rec_sparse = rec.get("sparse_vectors")
+                    rec_mv = rec.get("multivectors")
                     for old_l in replaced:
                         old_doc = col._ids.pop(old_l, None)
                         if old_doc is not None and col._labels.get(old_doc) == old_l:
                             col._labels.pop(old_doc, None)
                         if col.text is not None:
                             col.text.remove(old_l)
+                        if col.sparse is not None:
+                            col.sparse.remove(old_l)
+                        if col.multivector is not None:
+                            col.multivector.remove(old_l)
+                        if col.binary is not None:
+                            col.binary.remove(old_l)
                         col.metadata.remove(old_l)
                         if old_l in db:
                             db.remove(old_l)
@@ -266,6 +322,15 @@ class Collection:
                             col.text.add(np.array([lbl], dtype=np.int64), [rec_texts[i]])
                         if rec_metas is not None and rec_metas[i]:
                             col.metadata.set(lbl, rec_metas[i])
+                        if col.sparse is not None and rec_sparse is not None and rec_sparse[i] is not None:
+                            s_idx, s_val = _parse_sparse_item(rec_sparse[i])
+                            col.sparse.add(lbl, s_idx, s_val)
+                        if col.multivector is not None and rec_mv is not None and rec_mv[i] is not None:
+                            col.multivector.add(lbl, _parse_multivector_item(rec_mv[i], col.multivector.dim))
+                        if col.binary is not None and lbl in db:
+                            vec = db.get_vector(lbl)
+                            if vec is not None:
+                                col.binary.add_float(vec.reshape(1, -1), np.array([lbl], dtype=np.int64))
                     replayed += 1
                 elif op == "remove":
                     for lbl in [int(x) for x in rec["labels"]]:
@@ -274,6 +339,12 @@ class Collection:
                             col._labels.pop(old_doc, None)
                         if col.text is not None:
                             col.text.remove(lbl)
+                        if col.sparse is not None:
+                            col.sparse.remove(lbl)
+                        if col.multivector is not None:
+                            col.multivector.remove(lbl)
+                        if col.binary is not None:
+                            col.binary.remove(lbl)
                         col.metadata.remove(lbl)
                         if lbl in db:
                             db.remove(lbl)
@@ -300,6 +371,12 @@ class Collection:
                     col._labels.pop(doc_id, None)
                 if col.text is not None:
                     col.text.remove(lbl)
+                if col.sparse is not None:
+                    col.sparse.remove(lbl)
+                if col.multivector is not None:
+                    col.multivector.remove(lbl)
+                if col.binary is not None:
+                    col.binary.remove(lbl)
                 col.metadata.remove(lbl)
             # 2) Uncommitted vector labels written before a crash prior to docs.wal commit.
             uncommitted_vectors = 0
@@ -356,8 +433,13 @@ class Collection:
         self.index.flush()
 
     @_serialized
+    def maintain(self, *, queries=None, threads: int = 0, **kwargs) -> dict:
+        """Zero-knob closed-loop maintenance: inspects health() and runs only needed recovery passes."""
+        return auto.auto_maintain(self, queries=queries, threads=threads, **kwargs)
+
+    @_serialized
     def checkpoint(self) -> None:
-        """Checkpoints vectors, text, metadata, and document IDs atomically, truncating both WALs."""
+        """Checkpoints vectors, text, metadata, multi-modal sidecars, and document IDs atomically."""
         if self._durable_dir is None:
             raise RuntimeError("checkpoint() applies only to durable collections opened with Collection.open()")
         root = self._durable_dir
@@ -367,6 +449,21 @@ class Collection:
             self.text.save(tmp_t)
             _sync_file(tmp_t)
             os.replace(tmp_t, os.path.join(root, "text.epzero"))
+        if self.sparse is not None:
+            tmp_s = os.path.join(root, f".sparse.{uuid.uuid4().hex}.tmp")
+            self.sparse.save(tmp_s)
+            _sync_file(tmp_s)
+            os.replace(tmp_s, os.path.join(root, "sparse.epzero"))
+        if self.multivector is not None:
+            tmp_mv = os.path.join(root, f".multivector.{uuid.uuid4().hex}.tmp")
+            self.multivector.save(tmp_mv)
+            _sync_file(tmp_mv)
+            os.replace(tmp_mv, os.path.join(root, "multivector.epzero"))
+        if self.binary is not None:
+            tmp_b = os.path.join(root, f".binary.{uuid.uuid4().hex}.tmp")
+            self.binary.save(tmp_b)
+            _sync_file(tmp_b)
+            os.replace(tmp_b, os.path.join(root, "binary.epzero"))
         tmp_m = os.path.join(root, f".meta.{uuid.uuid4().hex}.tmp")
         self.metadata.save(tmp_m)
         _sync_file(tmp_m)
@@ -378,6 +475,10 @@ class Collection:
             "dim": int(self.index.dim),
             "metric": str(self.index.params["metric"]),
             "text": self.text is not None,
+            "sparse": self.sparse is not None,
+            "multivector_dim": 0 if self.multivector is None else int(self.multivector.dim),
+            "multivector_sq8": False if self.multivector is None else bool(self.multivector.quantize_sq8),
+            "binary": self.binary is not None,
             "checkpoint_seq": self._wal_seq,
         })
         if self._wal_fd is not None:
@@ -388,9 +489,12 @@ class Collection:
 
     @classmethod
     def build(cls, doc_ids: Sequence[str], vectors: np.ndarray, texts: Sequence[str] | None = None,
-              metric: str = "cosine", metadatas: Sequence[dict] | None = None, **settings) -> Collection:
+              metric: str = "cosine", metadatas: Sequence[dict] | None = None, *,
+              sparse_vectors: Sequence | None = None, multivectors: Sequence | None = None,
+              multivector_sq8: bool = False, binary: bool = False, **settings) -> Collection:
         """Indexes `vectors` with epzero.build (settings such as recall=, queries= or M= pass through),
-        `texts` with BM25 when given, and `metadatas` in epzero.Metadata when given."""
+        plus optional BM25 `texts`, `metadatas`, `sparse_vectors` (SPLADE/BGE-M3), `multivectors`
+        (ColBERT/ColPali MaxSim), and 32x bit-packed `binary=True` Hamming HNSW."""
         doc_ids = [str(d) for d in doc_ids]
         if len(set(doc_ids)) != len(doc_ids):
             raise ValueError("document ids must be unique")
@@ -399,6 +503,16 @@ class Collection:
             raise ValueError("one vector (and text) per document id")
         if metadatas is not None and len(metadatas) != len(doc_ids):
             raise ValueError("one metadata dict per document id")
+        if sparse_vectors is not None and len(sparse_vectors) != len(doc_ids):
+            raise ValueError("one sparse vector per document id")
+        if multivectors is not None and len(multivectors) != len(doc_ids):
+            raise ValueError("one multivector per document id")
+        parsed_sparse = None if sparse_vectors is None else [_parse_sparse_item(s) for s in sparse_vectors]
+        parsed_mv = None
+        if multivectors is not None:
+            first_mv = _parse_multivector_item(multivectors[0]) if len(multivectors) > 0 else None
+            mv_dim = int(first_mv.shape[1]) if first_mv is not None else int(vectors.shape[1])
+            parsed_mv = [_parse_multivector_item(m, mv_dim) for m in multivectors]
         index = auto.build(vectors, metric=metric, **settings)
         text = None
         if texts is not None:
@@ -407,7 +521,23 @@ class Collection:
         md = Metadata()
         if metadatas is not None:
             md.set_many(np.arange(len(doc_ids), dtype=np.int64), [dict(m or {}) for m in metadatas])
-        return cls(index, text, list(doc_ids), metadata=md)
+        sp = None
+        if parsed_sparse is not None:
+            sp = SparseIndex()
+            for i, (s_idx, s_val) in enumerate(parsed_sparse):
+                sp.add(i, s_idx, s_val)
+        mv = None
+        if parsed_mv is not None:
+            mv = MultiVectorIndex(dim=int(parsed_mv[0].shape[1]) if parsed_mv else int(vectors.shape[1]),
+                                  metric=metric, quantize_sq8=multivector_sq8)
+            for i, arr in enumerate(parsed_mv):
+                mv.add(i, arr)
+        bn = None
+        if binary:
+            bn = BinaryIndex(dim_bits=int(vectors.shape[1]))
+            if len(doc_ids) > 0:
+                bn.add_float(vectors, np.arange(len(doc_ids), dtype=np.int64))
+        return cls(index, text, list(doc_ids), metadata=md, sparse=sp, multivector=mv, binary=bn)
 
     @_serialized
     def __len__(self) -> int:
@@ -519,6 +649,18 @@ class Collection:
             t_path = os.path.join(root, "text.epzero")
             self.text.save(t_path)
             _sync_file(t_path)
+        if self.sparse is not None:
+            s_path = os.path.join(root, "sparse.epzero")
+            self.sparse.save(s_path)
+            _sync_file(s_path)
+        if self.multivector is not None:
+            mv_path = os.path.join(root, "multivector.epzero")
+            self.multivector.save(mv_path)
+            _sync_file(mv_path)
+        if self.binary is not None:
+            b_path = os.path.join(root, "binary.epzero")
+            self.binary.save(b_path)
+            _sync_file(b_path)
         if len(self.metadata) > 0:
             m_path = os.path.join(root, "metadata.epzero")
             self.metadata.save(m_path)
@@ -526,7 +668,12 @@ class Collection:
         _write_json_atomically(os.path.join(root, "docs.snapshot.json"),
                                collection_ids.encode(self._ids, self._next_label))
         _write_json_atomically(os.path.join(root, "durable.json"), {
-            "version": 1, "dim": dim, "metric": metric, "text": self.text is not None, "checkpoint_seq": 0,
+            "version": 1, "dim": dim, "metric": metric, "text": self.text is not None,
+            "sparse": self.sparse is not None,
+            "multivector_dim": 0 if self.multivector is None else int(self.multivector.dim),
+            "multivector_sq8": False if self.multivector is None else bool(self.multivector.quantize_sq8),
+            "binary": self.binary is not None,
+            "checkpoint_seq": 0,
         })
         return Collection.open(root, sync=sync, checkpoint_mb=checkpoint_mb)
 
@@ -560,7 +707,8 @@ class Collection:
 
     @_serialized
     def add(self, doc_ids: Sequence[str], vectors: np.ndarray, texts: Sequence[str] | None = None,
-            metadatas: Sequence[dict] | None = None) -> None:
+            metadatas: Sequence[dict] | None = None, *, sparse_vectors: Sequence | None = None,
+            multivectors: Sequence | None = None) -> None:
         """Adds documents; an id already present is replaced. The index grows as needed.
 
         Input is validated before mutation, and old documents remain live until their replacements
@@ -589,6 +737,24 @@ class Collection:
             parsed_metas = [dict(m or {}) for m in metadatas]
             if len(parsed_metas) != len(doc_ids):
                 raise ValueError("one metadata dict per document id")
+        parsed_sparse = None
+        wal_sparse = None
+        if sparse_vectors is not None:
+            if self.sparse is None:
+                raise ValueError("collection was not created with sparse=True")
+            if len(sparse_vectors) != len(doc_ids):
+                raise ValueError("one sparse vector per document id")
+            parsed_sparse = [None if s is None else _parse_sparse_item(s) for s in sparse_vectors]
+            wal_sparse = [None if p is None else {"indices": p[0].tolist(), "values": p[1].tolist()} for p in parsed_sparse]
+        parsed_mv = None
+        wal_mv = None
+        if multivectors is not None:
+            if self.multivector is None:
+                raise ValueError("collection was not created with multivector_dim > 0")
+            if len(multivectors) != len(doc_ids):
+                raise ValueError("one multivector per document id")
+            parsed_mv = [None if m is None else _parse_multivector_item(m, self.multivector.dim) for m in multivectors]
+            wal_mv = [None if m is None else m.tolist() for m in parsed_mv]
         if not doc_ids:
             return
         first = self._next_label
@@ -606,26 +772,48 @@ class Collection:
                 # atomic publication point; a crash before docs.wal leaves old labels intact and uncommitted
                 # vector slots are cleaned on reopen.
                 self.index.upsert(vectors, labels=labels)
-                self._append_wal({
+                wal_rec = {
                     "op": "add",
                     "labels": labels.tolist(),
                     "ids": doc_ids,
                     "replaced": replaced_labels,
                     "texts": texts,
                     "metadatas": parsed_metas,
-                })
+                }
+                if wal_sparse is not None:
+                    wal_rec["sparse_vectors"] = wal_sparse
+                if wal_mv is not None:
+                    wal_rec["multivectors"] = wal_mv
+                self._append_wal(wal_rec)
             else:
                 self.index.add(vectors, labels=labels)
             if self.text is not None:
                 self.text.add(labels, texts)
             if parsed_metas is not None:
                 self.metadata.set_many(labels, parsed_metas)
+            if parsed_sparse is not None:
+                for lbl, sp_item in zip(labels.tolist(), parsed_sparse):
+                    if sp_item is not None:
+                        self.sparse.add(int(lbl), sp_item[0], sp_item[1])
+            if parsed_mv is not None:
+                for lbl, mv_item in zip(labels.tolist(), parsed_mv):
+                    if mv_item is not None:
+                        self.multivector.add(int(lbl), mv_item)
+            if self.binary is not None:
+                self.binary.add_float(vectors, labels)
         except Exception:
             for label in labels:
-                self.index.remove(int(label))
+                lbl_i = int(label)
+                self.index.remove(lbl_i)
                 if self.text is not None:
-                    self.text.remove(int(label))
-                self.metadata.remove(int(label))
+                    self.text.remove(lbl_i)
+                if self.sparse is not None:
+                    self.sparse.remove(lbl_i)
+                if self.multivector is not None:
+                    self.multivector.remove(lbl_i)
+                if self.binary is not None:
+                    self.binary.remove(lbl_i)
+                self.metadata.remove(lbl_i)
             raise
         if replaced_labels:
             for d, old_l in zip(replaced_docs, replaced_labels):
@@ -634,6 +822,12 @@ class Collection:
                 self.index.remove(old_l)
                 if self.text is not None:
                     self.text.remove(old_l)
+                if self.sparse is not None:
+                    self.sparse.remove(old_l)
+                if self.multivector is not None:
+                    self.multivector.remove(old_l)
+                if self.binary is not None:
+                    self.binary.remove(old_l)
                 self.metadata.remove(old_l)
         self._ids.update({int(label): doc for label, doc in zip(labels, doc_ids)})
         self._labels.update({d: int(l) for d, l in zip(doc_ids, labels)})
@@ -657,6 +851,12 @@ class Collection:
             self.index.remove(label)
             if self.text is not None:
                 self.text.remove(label)
+            if self.sparse is not None:
+                self.sparse.remove(label)
+            if self.multivector is not None:
+                self.multivector.remove(label)
+            if self.binary is not None:
+                self.binary.remove(label)
             self.metadata.remove(label)
         self._maybe_checkpoint()
         return len(removed_labels)
@@ -675,6 +875,12 @@ class Collection:
             self.index.compact(threads=threads, shrink_capacity=shrink_capacity)
             if self.text is not None:
                 self.text = self.text.compact()
+            if self.sparse is not None:
+                self.sparse = self.sparse.compact()
+            if self.multivector is not None:
+                self.multivector = self.multivector.compact()
+            if self.binary is not None:
+                self.binary = self.binary.compact()
             self.checkpoint()
             after_bytes = int(self.index.memory_bytes)
             return {"removed_tombstones": before_deleted, "native_bytes_before": before_bytes,
@@ -685,6 +891,9 @@ class Collection:
                     "text_after": None if self.text is None else self.text.storage_stats}
         replacement = self.index.compact(threads=threads, shrink_capacity=shrink_capacity)
         replacement_text = None if self.text is None else self.text.compact()
+        replacement_sparse = None if self.sparse is None else self.sparse.compact()
+        replacement_mv = None if self.multivector is None else self.multivector.compact()
+        replacement_bin = None if self.binary is None else self.binary.compact()
         if len(replacement) != len(self._labels) or replacement.deleted_count != 0:
             raise ValueError("compacted index has inconsistent document counts")
         if replacement_text is not None and len(replacement_text) != len(self._labels):
@@ -694,6 +903,9 @@ class Collection:
         ids, labels = dict(self._ids), dict(self._labels)
         self.index = replacement
         self.text = replacement_text
+        self.sparse = replacement_sparse
+        self.multivector = replacement_mv
+        self.binary = replacement_bin
         self._ids, self._labels = ids, labels
         return {"removed_tombstones": before_deleted, "native_bytes_before": before_bytes,
                 "native_bytes_after": after_bytes, "peak_native_bytes_lower_bound": before_bytes + after_bytes,
@@ -705,29 +917,61 @@ class Collection:
     @_serialized
     def retrieve(self, query_ids: Sequence[str], vectors: np.ndarray | None = None, texts: Sequence[str] | None = None,
                  k: int = 100, mode: str = "dense", candidates: int | None = None, rrf_k: float = 60.0,
-                 weights: tuple[float, float] = (1.0, 1.0), ef: int | None = None, threads: int = 0,
-                 where: dict | None = None, offset: int = 0) -> Run:
+                 weights: tuple[float, float] | Sequence[float] = (1.0, 1.0), ef: int | None = None, threads: int = 0,
+                 where: dict | None = None, offset: int = 0, *, sparse_queries: Sequence | None = None,
+                 multivector_queries: Sequence | None = None, sparse_weight: float = 1.0,
+                 binary_weight: float = 1.0, max_edits: int = 0) -> Run:
         """A run: for each query, the k best documents (skipping `offset` for pagination).
-        mode "dense" uses `vectors`, "keyword" uses `texts` (BM25), and "hybrid" fuses both by
-        reciprocal rank fusion. `where` applies epzero.Metadata filters natively to both retrievers."""
+
+        Supported modes:
+        - ``"dense"``: HNSW dense vectors (``vectors``).
+        - ``"keyword"``: BM25 full-text (``texts``, supports phrases, ``term*``, ``term~``, ``max_edits``).
+        - ``"sparse"``: Block-Max WAND sparse retrieval (``sparse_queries``).
+        - ``"multivector"``: ColBERT/ColPali MaxSim (``multivector_queries``).
+        - ``"binary"``: 32x bit-packed Hamming HNSW over sign-binarized ``vectors``.
+        - ``"hybrid"``: RRF fusion across whichever signals are passed (dense, keyword, sparse, binary),
+          with optional stage-2 ColBERT MaxSim reranking when ``multivector_queries`` is also supplied.
+        """
         query_ids = [str(q) for q in query_ids]
         if offset < 0:
             raise ValueError("offset must be >= 0")
-        if mode not in ("dense", "keyword", "hybrid"):
-            raise ValueError("mode must be 'dense', 'keyword' or 'hybrid'")
-        if mode != "keyword" and (vectors is None or len(vectors) != len(query_ids)):
-            raise ValueError(f"mode '{mode}' needs one query vector per query id")
-        if mode != "dense" and (texts is None or len(texts) != len(query_ids) or self.text is None):
-            raise ValueError(f"mode '{mode}' needs query texts and a collection built with texts")
+        valid_modes = ("dense", "keyword", "sparse", "multivector", "binary", "hybrid")
+        if mode not in valid_modes:
+            raise ValueError("mode must be one of " + ", ".join(repr(m) for m in valid_modes))
+        if mode == "dense" and (vectors is None or len(vectors) != len(query_ids)):
+            raise ValueError("mode 'dense' needs one query vector per query id")
+        if mode == "keyword" and (texts is None or len(texts) != len(query_ids) or self.text is None):
+            raise ValueError("mode 'keyword' needs query texts and a collection built with texts")
+        if mode == "sparse" and (sparse_queries is None or len(sparse_queries) != len(query_ids) or self.sparse is None):
+            raise ValueError("mode 'sparse' needs sparse_queries and a collection with sparse=True")
+        if mode == "multivector" and (multivector_queries is None or len(multivector_queries) != len(query_ids) or self.multivector is None):
+            raise ValueError("mode 'multivector' needs multivector_queries and a collection with multivector_dim > 0")
+        if mode == "binary" and (vectors is None or len(vectors) != len(query_ids) or self.binary is None):
+            raise ValueError("mode 'binary' needs query vectors and a collection with binary=True")
+        if mode == "hybrid":
+            if vectors is not None and len(vectors) != len(query_ids):
+                raise ValueError("vectors length must match query_ids")
+            if texts is not None and (len(texts) != len(query_ids) or self.text is None):
+                raise ValueError("mode 'hybrid' with texts needs a collection built with texts and one text per query")
+            if sparse_queries is not None and (len(sparse_queries) != len(query_ids) or self.sparse is None):
+                raise ValueError("mode 'hybrid' with sparse_queries needs a collection with sparse=True")
+            if multivector_queries is not None and (len(multivector_queries) != len(query_ids) or self.multivector is None):
+                raise ValueError("mode 'hybrid' with multivector_queries needs a collection with multivector_dim > 0")
+            if vectors is None and texts is None and sparse_queries is None:
+                raise ValueError("mode 'hybrid' needs query texts, vectors, or sparse_queries")
+            if texts is None and sparse_queries is None and multivector_queries is None:
+                raise ValueError("mode 'hybrid' needs query texts (or sparse_queries / multivector_queries)")
         allowed = None
         if where is not None:
             allowed = self.metadata.select(where)
             if len(allowed) == 0:
                 return {qid: [] for qid in query_ids}
         need = k + offset
-        depth = need if mode == "dense" else max(need, candidates or 2 * need)
+        use_rerank_mv = multivector_queries is not None and mode != "multivector"
+        depth = need if (mode in ("dense", "binary", "multivector") and not use_rerank_mv) else max(need, candidates or 2 * need)
+
         dense = None
-        if mode != "keyword":
+        if mode == "dense" or (mode == "hybrid" and vectors is not None):
             q_arr = np.ascontiguousarray(vectors, dtype=np.float32)
             if self._durable_dir is not None:
                 dense = self.index.search(q_arr, k=depth, ef=max(64, depth) if ef is None else max(ef, depth),
@@ -736,18 +980,62 @@ class Collection:
                 flt = None if allowed is None else self.index.filter(allowed)
                 dense = self.index.search(q_arr, k=depth, threads=threads,
                                           ef=None if ef is None else max(ef, depth), filter=flt)
+
+        bin_res = None
+        if mode == "binary":
+            q_arr = np.ascontiguousarray(vectors, dtype=np.float32)
+            bin_res = self.binary.search_float(q_arr, k=depth, ef=max(64, depth) if ef is None else max(ef, depth),
+                                               filter=allowed, threads=threads)
+
+        w_list = list(weights)
+        vec_w = float(w_list[0]) if len(w_list) >= 1 else 1.0
+        txt_w = float(w_list[1]) if len(w_list) >= 2 else 1.0
+
         run: Run = {}
         for i, qid in enumerate(query_ids):
-            if mode == "dense":
+            if mode == "dense" and not use_rerank_mv:
                 pairs = [(int(l), -float(d)) for l, d in zip(*[x[i] for x in dense]) if l >= 0]
+            elif mode == "binary" and not use_rerank_mv:
+                pairs = [(int(l), -float(d)) for l, d in zip(*[x[i] for x in bin_res]) if l >= 0]
+            elif mode == "keyword" and not use_rerank_mv:
+                kl, ks = self.text.search(texts[i], k=depth, filter=allowed, max_edits=max_edits)
+                pairs = list(zip(kl.tolist(), ks.tolist()))
+            elif mode == "sparse" and not use_rerank_mv:
+                s_idx, s_val = _parse_sparse_item(sparse_queries[i])
+                sl, ss = self.sparse.search(s_idx, s_val, k=depth, filter=allowed)
+                pairs = list(zip(sl.tolist(), ss.tolist()))
+            elif mode == "multivector":
+                qt = _parse_multivector_item(multivector_queries[i], self.multivector.dim)
+                ml, ms = self.multivector.search(qt, k=need, candidate_docs=candidates or 0, filter=allowed)
+                pairs = list(zip(ml.tolist(), ms.tolist()))
             else:
-                keyword_labels, keyword_scores = self.text.search(texts[i], k=depth, filter=allowed)
-                if mode == "keyword":
-                    pairs = list(zip(keyword_labels.tolist(), keyword_scores.tolist()))
+                rankings: list[list[int]] = []
+                r_weights: list[float] = []
+                if dense is not None:
+                    rankings.append([int(l) for l in dense[0][i] if l >= 0])
+                    r_weights.append(vec_w)
+                if bin_res is not None:
+                    rankings.append([int(l) for l in bin_res[0][i] if l >= 0])
+                    r_weights.append(binary_weight)
+                if texts is not None and self.text is not None:
+                    kl, _ = self.text.search(texts[i], k=depth, filter=allowed, max_edits=max_edits)
+                    rankings.append(kl.tolist())
+                    r_weights.append(txt_w)
+                if sparse_queries is not None and self.sparse is not None:
+                    s_idx, s_val = _parse_sparse_item(sparse_queries[i])
+                    sl, _ = self.sparse.search(s_idx, s_val, k=depth, filter=allowed)
+                    rankings.append(sl.tolist())
+                    r_weights.append(float(sparse_weight))
+                if len(rankings) == 1 and not use_rerank_mv:
+                    fused, scores = fuse_rankings(rankings, k=need, rrf_k=rrf_k, weights=r_weights)
+                    pairs = list(zip(fused.tolist(), scores.tolist()))
+                elif use_rerank_mv:
+                    fused, _ = fuse_rankings(rankings, k=depth, rrf_k=rrf_k, weights=r_weights)
+                    qt = _parse_multivector_item(multivector_queries[i], self.multivector.dim)
+                    ml, ms = self.multivector.search(qt, k=need, filter=fused)
+                    pairs = list(zip(ml.tolist(), ms.tolist()))
                 else:
-                    dense_labels = [int(l) for l in dense[0][i] if l >= 0]
-                    fused, scores = fuse_rankings([dense_labels, keyword_labels.tolist()], k=need, rrf_k=rrf_k,
-                                                  weights=list(weights))
+                    fused, scores = fuse_rankings(rankings, k=need, rrf_k=rrf_k, weights=r_weights)
                     pairs = list(zip(fused.tolist(), scores.tolist()))
             run[qid] = [(self._ids[l], s) for l, s in pairs[offset:need] if l in self._ids]
         return run
@@ -790,6 +1078,15 @@ class Collection:
         if self.text is not None:
             self.text.save(os.path.join(path, "text.epzero"))
             _sync_file(os.path.join(path, "text.epzero"))
+        if self.sparse is not None:
+            self.sparse.save(os.path.join(path, "sparse.epzero"))
+            _sync_file(os.path.join(path, "sparse.epzero"))
+        if self.multivector is not None:
+            self.multivector.save(os.path.join(path, "multivector.epzero"))
+            _sync_file(os.path.join(path, "multivector.epzero"))
+        if self.binary is not None:
+            self.binary.save(os.path.join(path, "binary.epzero"))
+            _sync_file(os.path.join(path, "binary.epzero"))
         if len(self.metadata) > 0:
             self.metadata.save(os.path.join(path, "metadata.epzero"))
             _sync_file(os.path.join(path, "metadata.epzero"))
@@ -799,7 +1096,14 @@ class Collection:
             os.fsync(f.fileno())
         _sync_directory(path)
         _sync_directory(folder)
-        manifest = {"version": 2, "generation": generation, "text": self.text is not None}
+        manifest = {
+            "version": 2,
+            "generation": generation,
+            "text": self.text is not None,
+            "sparse": self.sparse is not None,
+            "multivector": self.multivector is not None,
+            "binary": self.binary is not None,
+        }
         temporary = os.path.join(folder, "." + generation + ".json")
         with open(temporary, "x", encoding="utf-8") as f:
             json.dump(manifest, f)
@@ -848,6 +1152,15 @@ class Collection:
         text_path = os.path.join(folder, "text.epzero")
         has_text = manifest["text"] if manifest is not None else os.path.exists(text_path)
         text = TextIndex.load(text_path) if has_text else None
+        sparse_path = os.path.join(folder, "sparse.epzero")
+        has_sparse = bool(manifest.get("sparse", False)) if manifest is not None else os.path.exists(sparse_path)
+        sparse = SparseIndex.load(sparse_path) if (has_sparse and os.path.exists(sparse_path)) else None
+        mv_path = os.path.join(folder, "multivector.epzero")
+        has_mv = bool(manifest.get("multivector", False)) if manifest is not None else os.path.exists(mv_path)
+        mv = MultiVectorIndex.load(mv_path) if (has_mv and os.path.exists(mv_path)) else None
+        bin_path = os.path.join(folder, "binary.epzero")
+        has_bin = bool(manifest.get("binary", False)) if manifest is not None else os.path.exists(bin_path)
+        bn = BinaryIndex.load(bin_path) if (has_bin and os.path.exists(bin_path)) else None
         meta_path = os.path.join(folder, "metadata.epzero")
         md = Metadata.load(meta_path) if os.path.exists(meta_path) else Metadata()
         index = Index.load(os.path.join(folder, "vectors.epzero"))
@@ -857,7 +1170,7 @@ class Collection:
             raise ValueError("collection next_label is behind native insertion history")
         if any(label not in index or (text is not None and label not in text) for label in ids):
             raise ValueError("collection live labels do not match native components")
-        result = cls(index, text, [], metadata=md)
+        result = cls(index, text, [], metadata=md, sparse=sparse, multivector=mv, binary=bn)
         result._ids, result._next_label = ids, next_label
         result._labels = {doc: label for label, doc in ids.items()}
         result._loaded_generation = manifest["generation"] if manifest is not None else None

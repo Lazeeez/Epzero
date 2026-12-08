@@ -105,6 +105,18 @@ void SparseIndex::remove_locked(std::uint64_t label) {
   slot_of_.erase(it);
 }
 
+void SparseIndex::maybe_auto_compact_locked() {
+  // Match TextIndex's automatic cleanup trigger: compact once >= 1,024 slots exist and dead docs are the majority.
+  if (docs_.size() >= 1024 && live_ * 2 <= docs_.size()) {
+    SparseIndex fresh = compacted_locked();
+    lists_ = std::move(fresh.lists_);
+    docs_ = std::move(fresh.docs_);
+    slot_of_ = std::move(fresh.slot_of_);
+    live_ = fresh.live_;
+    negative_docs_ = fresh.negative_docs_;
+  }
+}
+
 void SparseIndex::add(std::uint64_t label, const std::uint32_t* indices, const float* values, std::size_t count) {
   if (count > 0 && (indices == nullptr || values == nullptr)) {
     throw std::invalid_argument("sparse indices and values must be non-null when count > 0");
@@ -146,6 +158,7 @@ void SparseIndex::add(std::uint64_t label, const std::uint32_t* indices, const f
   docs_.push_back(std::move(doc));
   slot_of_.emplace(label, slot);
   ++live_;
+  maybe_auto_compact_locked();
 }
 
 bool SparseIndex::remove(std::uint64_t label) {
@@ -153,6 +166,7 @@ bool SparseIndex::remove(std::uint64_t label) {
   const auto it = slot_of_.find(label);
   if (it == slot_of_.end()) return false;
   remove_locked(label);
+  maybe_auto_compact_locked();
   return true;
 }
 
@@ -471,8 +485,13 @@ void SparseIndex::save(const std::string& path) const {
 }
 
 SparseIndex SparseIndex::load(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) throw std::runtime_error("could not open sparse index file: " + path);
+  const std::streamoff end_off = in.tellg();
+  if (end_off < 28) throw std::runtime_error("not an epzero sparse index file: " + path);
+  const std::uint64_t file_bytes = static_cast<std::uint64_t>(end_off);
+  in.seekg(0, std::ios::beg);
+
   char magic[8]{};
   if (!in.read(magic, sizeof(magic)) || std::memcmp(magic, kMagic, sizeof(kMagic)) != 0) {
     throw std::runtime_error("not an epzero sparse index file: " + path);
@@ -481,7 +500,7 @@ SparseIndex SparseIndex::load(const std::string& path) {
   if (version != kVersion) throw std::runtime_error("unsupported sparse index version");
   const auto num_docs = read_pod<std::uint64_t>(in);
   const auto num_dims = read_pod<std::uint64_t>(in);
-  if (num_docs > kMaxDocs || num_dims > kMaxPostings) {
+  if (num_docs > kMaxDocs || num_dims > kMaxPostings || num_docs > file_bytes / 8u || num_dims > file_bytes / 12u) {
     throw std::runtime_error("sparse index header exceeds limits");
   }
 
