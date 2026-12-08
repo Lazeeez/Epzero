@@ -51,8 +51,8 @@ data nodes behind a Go router).
 
 ## Editions
 
-- **Epzero Open Source (this repository, MIT):** The complete C++20 HNSW engine, 8-bit & 4-bit quantization, principal-direction traversal, `epzero.build` auto-configuration, Recall Guard, hybrid BM25 + vector search, `epzero.ir`, LangChain / LlamaIndex / Haystack adapters, WebAssembly demo, and Go cluster (`pip install epzero`).
-- **Epzero Pro (Proprietary):** The commercial edition adding **`SAH-SQ4`** — our proprietary coupled subspace-rotated 4-bit quantization engine built for high-dimensional in-distribution and cross-modal out-of-distribution workloads, with a drop-in `epzero` Python API. In its first server results (Xeon Gold 6226, recall 0.95, an early build) it answered 1.06–1.20× as many queries per second as this edition on text embeddings and 1.61–1.89× on two text-to-image sets, and was slower on DBpedia, GIST, ImageNet-CLIP, GloVe and ImageNet-ALIGN ([table](https://epzero.dev/benchmarks#pro-benchmarks)). Commercial and academic evaluation licenses: **licensing@epzero.dev**.
+- **Epzero Open Source (this repository, MIT):** The complete C++20 HNSW engine, 8-bit & 4-bit SQ8 and 4-bit RaBitQ quantization, principal-direction traversal, `epzero.build` auto-configuration, Recall Guard, multi-modal retrieval (dense + BM25 + `SparseIndex` + `MultiVectorIndex` ColBERT/ColPali + `BinaryIndex` + `add_int8`), Metadata v2 (arrays, geo-radius, trigram `$contains`, payload-aware graph links), optional native CUDA C++ GPU backend (`GpuIndex` / `GpuHnswIndex`), WAL-backed `Collection.open()`, `epzero-serve` HTTP/REST server, `epzero.ir`, LangChain / LlamaIndex / Haystack adapters, WebAssembly demo, and Go cluster (`pip install epzero`).
+- **Epzero Pro (Proprietary, `1.3.0`):** The commercial edition adding **`SAH-SQ4`** — our proprietary coupled subspace-rotated 4-bit quantization engine built for high-dimensional in-distribution and cross-modal out-of-distribution workloads — together with single-file disk-tiered `v7 mmap` with batched async page prefetch, a writable RAM delta overlay (`MmapOverlay`) with atomic flush, GPU-accelerated `SAH-SQ4` training and bridging, C++ automatic 4-bit/8-bit fallback (`measure_quantization`) with an `ef`-inflation cost-model planner, and `epzero-node --quantization sah4 --mmap-checkpoints`, all behind a drop-in `epzero` Python API. In its first server results (Xeon Gold 6226, recall 0.95, an early build) `SAH-SQ4` answered 1.06–1.20× as many queries per second as Epzero 1.0 on text embeddings and 1.61–1.89× on two text-to-image sets, and was slower on DBpedia, GIST, ImageNet-CLIP, GloVe and ImageNet-ALIGN ([table](https://epzero.dev/benchmarks#pro-benchmarks)). Commercial and academic evaluation licenses: **licensing@epzero.dev**.
 
 **[Live demo →](https://epzero.dev/)** The engine compiled to
 WebAssembly (SIMD128 + threads), running entirely in your browser:
@@ -90,11 +90,13 @@ WebAssembly (SIMD128 + threads), running entirely in your browser:
   for recall against queries per second, with cosine, L2 or inner product. By
   default it **configures itself**, as `epzero.build` does, and shows each choice
   with its reason and the recall calibration promised beside what the queries got.
-- **[Download](https://epzero.dev/download).** `pip install epzero`, what 1.0
-  adds, copyable code for every workflow (automatic builds, upkeep, growing
-  indexes, local collection CLI, metadata filters, filtered hybrid search,
-  retrieval evaluation, LangChain, LlamaIndex, Haystack) and the BEIR results;
-  the highlighted button in every page's header.
+- **[Download](https://epzero.dev/download).** `pip install epzero`, what `1.2`
+  adds, copyable code for every workflow (automatic builds, multi-modal sparse /
+  ColBERT / binary search, native CUDA GPU acceleration, Metadata v2 with
+  arrays / geo / trigrams and payload links, durable WAL collections, the
+  `epzero-serve` HTTP/REST server, upkeep, local CLI, retrieval evaluation,
+  LangChain, LlamaIndex, Haystack) and the BEIR results; the highlighted button
+  in every page's header.
 - **[Play](https://epzero.dev/play).** *Out-navigate Epzero*: hop
   from photo to photo along the real base-layer links to reach a target,
   then see the route Epzero's search took through its express layers.
@@ -114,20 +116,22 @@ The site works in Chrome, Edge, Firefox and Safari (16.4+), on desktop and
 mobile, and offline after one visit. Browsers without WebGL get everything but
 the 3D view; browsers too old for WebAssembly SIMD get a clear explanation.
 
-> **Status:** `1.1.0` is the current stable release on PyPI (December 2026). It adds
-> rotated principal directions for 4-bit walks (`code_bits=4`) to the 1.0 series, which
-> established the [Python 1.0 compatibility contract](docs/python-1.0-contract.md), adds
-> durable atomic `epzero.ir.Collection` snapshots with live-only metadata, compaction
-> (`--shrink-capacity`) and the `epzero-collection` CLI (including local batched `embed`),
-> native filtered BM25 and hybrid search (`TextIndex.search(filter=...)`,
-> `hybrid_search(..., filter=...)`), live index growth while `RecallGuard` is attached,
-> 4-way SIMD and zero-branch search hot-path optimizations (+7–19% QPS on local interleaved
-> A/B benchmarks), striped writer locks, contiguous `TombstoneBeam` deletion search, and
-> lean zero-duplicate-vector adapters for LangChain, LlamaIndex and Haystack
-> ([changelog](engine/CHANGELOG.md)). Next: rerun the PACE server benchmarks and VIBE
-> container validation on `1.1.0`, submit the upstream VIBE PR, and close the remaining `k = 100`
-> text-embedding gap against Glass's 4-bit walk. The cluster is built and tested in CI on
-> every push; its cloud deployment is on hold. See the [roadmap](#roadmap).
+> **Status:** `1.2.1` is the current stable release on PyPI (December 2026). The `1.2`
+> series adds an optional native CUDA C++ GPU backend (`GpuIndex` FP32/FP16 Tensor-Core GEMM,
+> `GpuHnswIndex` warp-cooperative graph traversal, `Index.to_gpu()`, and cuBLAS PCA/exact-kNN
+> offload), native multi-modal retrieval (`SparseIndex` with Block-Max WAND for SPLADE/BGE-M3/BM42,
+> `MultiVectorIndex` for ColBERT/ColPali MaxSim in FP32 and 4× SQ8, `BinaryIndex` 32× bit-packed
+> Hamming HNSW with hardware POPCNT, and direct `Index.add_int8()`), Metadata v2 (`GeoPoint`
+> `$geo_radius`, array `$contains_any`/`$contains_all`, opt-in 3-gram `$contains` index,
+> compound `$and`/`$or`/`$not`, `patch`/`facets`/`stats`), Qdrant-style `build_payload_links()`,
+> 4-bit Extended RaBitQ compressed-only mode (~7.5× RAM reduction) and smart auto-4bit on flat
+> high-dimensional spaces, crash-safe WAL-backed `Collection.open()`, a zero-dependency HTTP/REST
+> server (`epzero-serve` / `epzero.EpzeroServer` with OpenAPI 3.0 and Bearer auth), ARMv8.2 SDOT
+> kernels, and upgraded `epzero-node` flags (`--quantization`, `--auth-token`, `--tls-cert`)
+> ([changelog](engine/CHANGELOG.md)). Next: rerun the PACE server benchmarks and VIBE container
+> validation on `1.2.1`, submit the upstream VIBE PR, and benchmark the new GPU and 4-bit paths on
+> dedicated servers. The cluster is built and tested in CI on every push; its cloud deployment is on
+> hold. See the [roadmap](#roadmap).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/sift1m-recall-qps-dark.svg">
@@ -186,14 +190,36 @@ project was called Oryx until October 2026.)
   back to a rebuild's 12, in half a rebuild's time); `index.check_queries(queries)` spots queries unlike the data (text against images:
   recall calibrated on the data was 0.74-0.80 for a 0.95 target, and 0.945-0.960 once recalibrated
   on the queries). Indexes grow in place as vectors are added, keeping the graph.
-- **Metadata filters in the engine:** `epzero.Metadata` keeps fields per label with an inverted
-  index and answers `{"year": {"$gte": 2022}, "lang": ["en", "de"]}`-style filters for a filtered
-  search; the framework stores use it instead of filtering in Python.
-- **Durable local collections and CLI (1.0):** `epzero.ir.Collection` publishes vector, text
-  and live-only document ID generations atomically with folder locking, preview-first snapshot
-  pruning, and tombstone/capacity compaction (`shrink_capacity=True`). `epzero-collection`
-  exposes `build`, `upsert`, `remove`, `query`, `inspect`, `compact`, `prune` and optional
-  local-model `embed`/`encode-query` from the command line ([contract](docs/python-1.0-contract.md)).
+- **Metadata v2 & payload-aware links (`1.2`):** `epzero.Metadata` keeps typed fields per label
+  (`str`, `int`, `float`, `bool`, `list[str]`, `list[int]`, and `{"lat", "lon"}` geo coordinates)
+  with inverted, sorted numeric, latitude-band geo, and opt-in 3-gram substring indexes. Supports
+  equality/range, `$in`/`$nin`, `$exists`, `$prefix`/`$contains` (with `$icase`), array
+  `$contains_any`/`$contains_all`, exact Haversine `$geo_radius`, compound `$and`/`$or`/`$not`
+  trees, in-place `patch()`, and `count()`/`facets()`/`stats()`. For categorical filters in the
+  0.5–10% selectivity valley, `Index.build_payload_links(groups)` adds intra-group HNSW shortcut
+  edges.
+- **Native multi-modal retrieval (`1.2`):** Beyond dense FP32/FP16/SQ8/SQ4 vectors and BM25
+  keywords, Epzero ships `SparseIndex` (Block-Max WAND exact top-k for SPLADE, BGE-M3 and BM42),
+  `MultiVectorIndex` (ColBERT / ColPali late-interaction MaxSim in FP32 or 4× compressed SQ8),
+  `BinaryIndex` (32× bit-packed Hamming HNSW with hardware `POPCNT`), and direct `Index.add_int8()`
+  for pre-quantized int8 embeddings without float32 expansion.
+- **Optional native CUDA C++ GPU backend (`1.2`):** Build with `-DEPZERO_BUILD_CUDA=AUTO|ON`
+  (requires CUDA Toolkit + cuBLAS) for `GpuIndex` (batched FP32 and FP16 Tensor-Core GEMM exact
+  search), `GpuHnswIndex` (warp-cooperative 32-thread GPU HNSW traversal), zero-rebuild
+  `Index.to_gpu()` transfer, and automatic cuBLAS offload during PCA training and exact-kNN
+  calibration. CPU-only builds compile cleanly with zero CUDA dependency.
+- **4-bit Extended RaBitQ & smart auto-4bit (`1.2`):** `Quantization::RaBitQ` with `code_bits=4`
+  and `keep_vectors=False` delivers ~7.5× RAM compression with 4-way SIMD integer scoring, while
+  `epzero.build` automatically selects 4-bit SQ8 on flat high-dimensional spaces (`nav_dim == 0`,
+  `dim >= 256`, `recall <= 0.96`).
+- **Durable local collections, WAL & HTTP/REST server (`1.0`–`1.2`):** `epzero.ir.Collection`
+  supports both atomic generation snapshots (`save()`/`load()` with `if_unmodified=True` optimistic
+  locking, preview-first pruning, and `compact(shrink_capacity=True)`) and crash-safe incremental
+  durability via `Collection.open(folder, dim=..., text=...)` (combining `epzero.Database`'s
+  CRC32C WAL with a CRC32-framed `docs.wal` and atomic `checkpoint()`). Ship locally with the
+  `epzero-collection` CLI or expose collections over HTTP/JSON via the zero-dependency
+  `epzero-serve` / `epzero.EpzeroServer` server (OpenAPI 3.0 `/openapi.json`, Bearer auth,
+  multi-modal dense/BM25/sparse/3-way-hybrid/ColBERT-MaxSim).
 - **LangChain, LlamaIndex and Haystack** vector stores, each passing its framework's own
   conformance suite, reading vectors directly from the engine (no duplicate float32 copies in
   Python), running filters and hybrid BM25 natively in C++, and persisting/loading native
@@ -242,8 +268,8 @@ project was called Oryx until October 2026.)
 - **Near-linear multicore scaling:** lock-free reads reach 10× on the 12 cores of
   one socket, at identical recall, and 109k queries per second on a two-socket
   node with one index copy per socket (+30% over one shared copy).
-- **Hand-written SIMD** for AVX2, AVX-512, NEON and WebAssembly SIMD128, picked
-  at runtime; up to 10.9× faster than scalar code.
+- **Hand-written SIMD** for AVX2, AVX-VNNI, AVX-512, AVX-512 VNNI, NEON, ARMv8.2 SDOT
+  (`vdotq_s32`), and WebAssembly SIMD128, picked at runtime; up to 10.9× faster than scalar code.
 - **8-bit quantization** with exact re-ranking: +48% QPS at identical recall.
   Integer distance kernels (one VNNI instruction per 32–64 dimensions) and
   re-ranking only the best few (now 2 × k) made it up to 1.95× faster again on
@@ -268,18 +294,18 @@ project was called Oryx until October 2026.)
 ```mermaid
 flowchart LR
   subgraph core["C++20 engine (engine/)"]
-    HNSW["HNSW index<br/>lock-free search, SQ8,<br/>automatic configuration"]
-    TEXT["BM25 text index<br/>and metadata index"]
-    SIMD["Distance kernels<br/>AVX2 · AVX-512 · NEON · SIMD128"]
-    DB["Database<br/>write-ahead log, snapshots"]
+    HNSW["HNSW index<br/>lock-free search, SQ8/SQ4/RaBitQ,<br/>payload links, auto-config"]
+    MODAL["Multi-modal & metadata<br/>BM25 · Sparse (BMW) · ColBERT<br/>Binary HNSW · Metadata v2"]
+    SIMD["Compute kernels<br/>AVX2 · AVX-512 · VNNI · NEON/SDOT<br/>WASM SIMD128 · CUDA/cuBLAS"]
+    DB["Database<br/>CRC32C WAL, checkpoints, snapshots"]
     HNSW --> SIMD
-    TEXT -- "hybrid search, filters" --> HNSW
+    MODAL -- "hybrid search, filters" --> HNSW
     DB --> HNSW
   end
-  core --> PY["Python package<br/>(pybind11): epzero.ir,<br/>LangChain, LlamaIndex, Haystack"]
+  core --> PY["Python package (pybind11)<br/>epzero.ir · Collection.open() · epzero-serve<br/>LangChain · LlamaIndex · Haystack"]
   core --> BENCH["Benchmarks (bench/)<br/>vs. Glass, hnswlib, FAISS,<br/>USearch, VSAG"]
   core --> WASM["WebAssembly<br/>threaded + single-threaded"]
-  core --> NODE["epzero-node<br/>(gRPC data node)"]
+  core --> NODE["epzero-node<br/>(gRPC data node: SQ8/RaBitQ, auth, TLS)"]
   WASM --> SITE["Website (web/)<br/>Svelte 5, three.js, CLIP in the browser"]
   NODE --> ROUTER["Go router (cluster/)<br/>sharding, replication, failover"]
   PIPE["Dataset pipeline (pipeline/)<br/>CLIP, UMAP, int8, prebuilt graph"] --> SITE
@@ -301,8 +327,8 @@ flowchart LR
 
 | Area | Tools |
 |---|---|
-| Engine | C++20 (GCC, Clang, MSVC), CMake, AVX2 / AVX-512 / NEON / WASM SIMD128 intrinsics, pybind11 + scikit-build-core |
-| Integrations | LangChain, LlamaIndex, Haystack; BEIR, TREC run files, VIBE and ann-benchmarks adapters |
+| Engine | C++20 (GCC, Clang, MSVC), CMake, AVX2 / AVX-VNNI / AVX-512 / NEON / ARMv8.2 SDOT / WASM SIMD128 intrinsics, optional CUDA + cuBLAS, pybind11 + scikit-build-core |
+| Integrations | Zero-dependency HTTP/REST server (`epzero-serve`, OpenAPI 3.0), LangChain, LlamaIndex, Haystack; BEIR, TREC run files, VIBE and ann-benchmarks adapters |
 | Cluster | Go 1.27, gRPC, Protocol Buffers, Prometheus text metrics |
 | Web | Svelte 5, TypeScript, Vite, three.js, Emscripten (pthreads, SIMD), transformers.js on ONNX Runtime Web (CLIP ViT-B/32), service worker |
 | Data | PyTorch + CLIP, UMAP, Open Images V7 |
@@ -559,10 +585,42 @@ index.recalibrate(sample_queries)               # re-measure the beam width on r
 index.requantize()                              # refit the 8-bit codes after the data drifted
 index.add(more_vectors)                         # grows in place past its capacity
 
-# Metadata, filtered in the engine
+# Metadata v2 (arrays, geo-radius, trigram substring search) + payload-aware links
 meta = epzero.Metadata()
-meta.set_many(labels, [{"lang": "en", "year": 2024}, ...])
-hits, _ = index.search(queries, k=10, filter=index.filter(meta.select({"year": {"$gte": 2022}})))
+meta.enable_trigram_index("title")
+meta.set_many(labels, [{"lang": "en", "year": 2024, "tags": ["rag", "cpp"], "loc": {"lat": 37.77, "lon": -122.42}, "title": "Epzero Guide"}, ...])
+allowed = meta.select({"$and": [
+    {"tags": {"$contains_any": ["rag"]}},
+    {"loc": {"$geo_radius": {"lat": 37.78, "lon": -122.41, "radius_m": 5000}}},
+    {"title": {"$contains": "epzero", "$icase": True}},
+]})
+hits, _ = index.search(queries, k=10, filter=index.filter(allowed))
+index.build_payload_links({"en": en_labels, "de": de_labels})  # shortcut edges for selective filters
+
+# Multi-modal: Sparse (SPLADE/BGE-M3), ColBERT MaxSim, Binary HNSW, direct int8
+sparse = epzero.SparseIndex()
+sparse.add(0, np.array([12, 88], dtype=np.uint32), np.array([1.4, 0.9], dtype=np.float32))
+s_labels, s_scores = sparse.search(np.array([12], dtype=np.uint32), np.array([1.0], dtype=np.float32), k=10)
+
+colbert = epzero.MultiVectorIndex(dim=128, metric="cosine", quantize_sq8=True)
+colbert.add(0, doc_token_embeddings)            # shape (n_tokens, 128)
+c_labels, c_scores = colbert.search(query_token_embeddings, k=10)
+
+binary = epzero.BinaryIndex(dim_bits=1024)
+binary.add_float(vectors)                       # 32x sign-bit packed Hamming HNSW
+b_labels, b_dists = binary.search_float(queries, k=10)
+
+# Optional native CUDA GPU backend (when built with CUDA)
+if epzero.cuda_available():
+    gpu = index.to_gpu()                        # or epzero.GpuIndex(dim=128, metric="cosine", fp16=True)
+    g_labels, g_dists = gpu.search(queries, k=10, ef=64)
+
+# Crash-safe WAL-backed collection (vectors + text + metadata) & zero-dependency REST server
+col = epzero.Collection.open("./my_collection", dim=128, text=True)
+col.upsert(["doc-1"], vectors[:1], texts=["hello world"], metadata=[{"lang": "en"}])
+col.checkpoint()
+# Launch REST + OpenAPI 3.0 server from CLI:
+# epzero-serve --data-dir ./my_collection --port 8080 --auth-token "$TOKEN"
 
 # Retrieval experiments, scored as trec_eval scores them
 from epzero import ir
@@ -699,7 +757,9 @@ python pipeline/build_dataset.py --work data/openimages --out web/public/data/op
 ## Cluster
 
 `cluster/` holds the distributed version: C++ data nodes (`epzero-node`, gRPC,
-each with its own write-ahead log) and a Go router in front of them.
+each with its own write-ahead log, supporting `--quantization none|sq8|rabitq`,
+`--nav-dim`, `--code-bits`, `--half-vectors`, `--no-keep-vectors`,
+`--auth-token`, and `--tls-cert`/`--tls-key`) and a Go router in front of them.
 
 - **Sharding and replication.** Each shard has a primary and a backup on
   different nodes. Writes go to the primary, which forwards them synchronously
@@ -807,7 +867,9 @@ dedicated-server runs are in [`scripts/pace/`](scripts/pace/).
 23. ✅ (0.5) Retrieval evaluation (`epzero.ir`): TREC runs, trec_eval-exact measures, BEIR, English stemming; released as 0.5.0 with a download page on the site
 24. ✅ (0.6) Growing-index link maintenance (`extra_backlinks`, `refine_links(first=...)`), opt-in 4-bit codes (`code_bits=4`), measured direction/walk selection (`measure_nav`, `check_walk`), deeper re-rank at k = 100, F16C 16-bit builds, and clear input validation; released as 0.6.0
 25. ✅ (1.0) Python 1.0 compatibility contract, atomic generation-based `Collection` snapshots with live-only v2 metadata, compaction (`--shrink-capacity`) and `epzero-collection` CLI; engine/SIMD hot-path optimizations (+7–19% QPS on local interleaved A/B runs), concurrency/durability/cluster bug fixes, native filtered BM25/hybrid search, live growth with `RecallGuard` attached, and zero-duplicate-vector framework adapters; released on PyPI as `1.0.0`
-26. Next: run `1.0.0` PACE server benchmarks and VIBE container validation, submit the upstream VIBE PR on `1.0.0`, and close the remaining `k = 100` text-embedding gap against Glass's 4-bit walk
+26. ✅ (1.1) Rotated principal directions for 4-bit walks (`code_bits=4`); released on PyPI as `1.1.0`
+27. ✅ (1.2 / 1.2.1) Native CUDA C++ GPU backend (`GpuIndex`, `GpuHnswIndex`, `Index.to_gpu()`, cuBLAS PCA/exact-kNN offload), native multi-modal indexes (`SparseIndex` Block-Max WAND, `MultiVectorIndex` ColBERT/ColPali MaxSim, `BinaryIndex` 32× Hamming HNSW, `Index.add_int8()`), Metadata v2 (`GeoPoint` `$geo_radius`, array fields, opt-in 3-gram `$contains`, compound boolean trees, `patch`/`facets`/`stats`), Qdrant-style `build_payload_links()`, 4-bit Extended RaBitQ (~7.5× RAM compression) & smart auto-4bit, WAL-backed `Collection.open()`, zero-dependency `epzero-serve` HTTP/REST server, ARMv8.2 SDOT kernels, and upgraded `epzero-node` (quantization, Bearer auth, TLS); released as `1.2.1`
+28. Next: rerun the PACE server benchmarks and VIBE container validation on `1.2.1`, benchmark the CUDA GPU and 4-bit paths on dedicated servers, and submit the upstream VIBE PR
 
 ## License
 

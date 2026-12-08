@@ -511,12 +511,14 @@
   </section>
 
   <section id="pro-benchmarks" class="container block pro-bench" aria-labelledby="pro-bench-title">
-    <h2 id="pro-bench-title" class="block-title" use:reveal>Epzero Pro (in progress): first SAH-SQ4 server results</h2>
+    <h2 id="pro-bench-title" class="block-title" use:reveal>Epzero Pro: first SAH-SQ4 server results</h2>
     <p class="caption lead" use:reveal>
-      <strong>Epzero Pro</strong> adds our proprietary <strong>SAH-SQ4</strong> (Signal-Aligned Hadamard 4-bit) traversal on top of the
-      same C++20 SIMD core. First server results: one Intel Xeon Gold 6226 core, 10 neighbours, queries per second at recall 0.95, an
-      early SAH-SQ4 build against Epzero 1.0's automatic configuration on the same machine. It is faster on 6 of 11 datasets and slower
-      on 5. The current build and the AMD EPYC and Intel Xeon 6 runs are still to be measured.
+      <strong>Epzero Pro 1.3</strong> adds our proprietary <strong>SAH-SQ4</strong> (Signal-Aligned Hadamard 4-bit) traversal,
+      disk-tiered <code>v7 mmap</code> with async prefetch and writable <code>MmapOverlay</code>, GPU SAH-SQ4 offload, and C++
+      automatic 4-bit/8-bit fallback on top of the same C++20 SIMD core. First server results below compare an early SAH-SQ4 build
+      (before C++ automatic 8-bit fallback) against Epzero 1.0's automatic configuration on one Intel Xeon Gold 6226 core (10
+      neighbours, recall 0.95). It was faster on 6 of 11 datasets and slower on 5. Reruns of Pro 1.3.0 on Xeon Gold, AMD EPYC and
+      Intel Xeon 6 are next.
     </p>
     <div class="card panel" use:reveal use:spotlight>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -557,8 +559,9 @@
     </div>
     <p class="caption" use:reveal>
       Pro reranks with 16-bit vectors; so does Epzero 1.0 on the in-distribution rows (on text → image rows it keeps 32-bit vectors,
-      with check_walk). Text → image rows learn from 1,000 training queries, never the test queries. Pro loses
-      where 4 bits cannot hold the ranking (DBpedia, ImageNet-CLIP, GloVe): the next build is to fall back to 8 bits there. Earlier
+      with check_walk). Text → image rows learn from 1,000 training queries, never the test queries. The early build lost where 4 bits
+      could not hold the ranking (DBpedia, ImageNet-CLIP, GloVe); Pro 1.3.0 now ships native C++ <code>measure_quantization</code>
+      automatic 8-bit fallback and an upgraded <code>ef</code>-inflation cost-model planner to handle those regimes automatically. Earlier
       checks on a synthetic 8,000-vector, 512-d text → image benchmark (laptop, one thread) kept recall@10 at 99.45–99.95% with
       50–5,000 training queries, against 88.70–97.80% for a query-only projection. See the
       <a href={router.href("home", "#pro")}>Epzero Pro preview</a> or

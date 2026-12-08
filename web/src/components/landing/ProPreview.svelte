@@ -5,24 +5,24 @@
 
   const pillars = [
     {
-      tag: "Cross-modal & OOD",
+      tag: "Cross-modal & GPU",
       title: "Aligned to both corpus and queries",
-      text: "Corpus-only PCA degrades when queries follow a different distribution (such as text searching image embeddings). SAH-SQ4 aligns its 4-bit subspace jointly to corpus and query signal geometry, with automatic small-sample shrinkage.",
+      text: "Corpus-only PCA degrades when queries follow a different distribution (such as text searching image embeddings). SAH-SQ4 aligns its 4-bit subspace jointly to corpus and query signal geometry with automatic small-sample shrinkage—now with native CUDA cuBLAS offload for Gram training and cross-modal graph bridging.",
     },
     {
-      tag: "4-bit + FP16 rerank",
-      title: "1–3 cache lines per node, half the vector RAM",
-      text: "Hadamard coordinate equalization eliminates outlier spikes so 4-bit integer kernels (AVX-512 VNNI, AVX-VNNI, AVX2, NEON) score compact codes directly, while optional FP16 reranking halves full-vector memory with negligible recall loss.",
+      tag: "Disk-tiered mmap + overlay",
+      title: "Out-of-core v7 mmap & writable MmapOverlay",
+      text: "Keep compact 4-bit codes and the HNSW graph in RAM while streaming page-aligned rerank vectors from NVMe via batched async OS prefetch (MADV_WILLNEED / PrefetchVirtualMemory). MmapOverlay layers live RAM inserts, updates and deletes over immutable v7 files with atomic flush.",
     },
     {
-      tag: "Zero-trial auto-config",
-      title: "Analytical dimension selection",
-      text: "Instead of slow trial builds or grid sweeps, Epzero Pro picks the traversal subspace width directly from the cross-moment spectrum—keeping the same one-line epzero.build(..., quantization='sah4') workflow.",
+      tag: "Zero-trial C++ planner",
+      title: "Cost-model width & auto 4-bit/8-bit fallback",
+      text: "An ef-inflation distance-cost model selects the traversal subspace width analytically, while native C++ measure_quantization automatically falls back to 8-bit codes whenever 4-bit compression cannot hold target recall—all behind epzero.build(..., quantization='sah4').",
     },
     {
-      tag: "Drop-in compatible",
-      title: "Same API, snapshots, and adapters",
-      text: "Built on the same C++20 HNSW core as Epzero Open Source (MIT). Snapshots, compaction, Recall Guard, metadata filters, and framework integrations carry over without rewriting application code.",
+      tag: "Drop-in & cluster-ready",
+      title: "Everything in 1.2.1, plus Pro cluster nodes",
+      text: "Includes all Epzero Open Source 1.2.1 capabilities (CUDA GPU, Sparse/ColBERT/Binary, Metadata v2, epzero-serve) plus epzero-node --quantization sah4 and --mmap-checkpoints—drop-in compatible with the epzero Python API.",
     },
   ];
 
@@ -65,12 +65,13 @@
 <section class="pro section" id="pro" aria-labelledby="pro-title">
   <div class="container">
     <header use:reveal>
-      <p class="eyebrow"><span class="status-dot" aria-hidden="true"></span> In progress · Epzero Pro</p>
-      <h2 id="pro-title" class="section-title">Next up: SAH-SQ4 for high-dimensional &amp; cross-modal search.</h2>
+      <p class="eyebrow"><span class="status-dot" aria-hidden="true"></span> Epzero Pro 1.3 · Commercial Early Access</p>
+      <h2 id="pro-title" class="section-title">SAH-SQ4, disk-tiered mmap &amp; GPU acceleration.</h2>
       <p class="section-lede">
-        Epzero Open Source (<code>pip install epzero</code>, MIT) remains free and self-contained. In parallel, we are building
-        <strong>Epzero Pro</strong>—a commercial edition powered by our proprietary <strong>SAH-SQ4</strong> (Signal-Aligned
-        Hadamard 4-bit) engine for high-dimensional embeddings, tight memory budgets, and out-of-distribution queries.
+        Epzero Open Source (<code>pip install epzero</code>, MIT) remains free and self-contained. Alongside it,
+        <strong>Epzero Pro 1.3</strong> adds our proprietary <strong>SAH-SQ4</strong> (Signal-Aligned Hadamard 4-bit) engine,
+        disk-tiered <code>v7 mmap</code> with async prefetch and writable <code>MmapOverlay</code>, GPU-accelerated SAH-SQ4 training
+        and bridging, and C++ automatic 4-bit/8-bit fallback for high-dimensional and cross-modal workloads.
       </p>
     </header>
 
@@ -146,13 +147,14 @@
 
     <div class="card roadmap" use:reveal={0.12} use:spotlight>
       <div class="roadmap-copy">
-        <span class="badge live">First server results in</span>
-        <h3>Faster on 6 of 11 real datasets so far</h3>
+        <span class="badge live">Pro 1.3.0 built · Server reruns next</span>
+        <h3>Faster on 6 of 11 real datasets on the first server pass</h3>
         <p>
-          On an <strong>Intel Xeon Gold 6226</strong> (0.3M–1.5M vectors, recall 0.95, 10 neighbours), an early SAH-SQ4 build beats
-          Epzero 1.0 by 1.06–1.20× on text embeddings and 1.61–1.89× on two text-to-image sets, and is slower on DBpedia, GIST,
-          ImageNet-CLIP, GloVe and ImageNet-ALIGN. The current build, and runs on <strong>AMD EPYC 7513</strong> and
-          <strong>Intel Xeon 6</strong>, are next.
+          On an <strong>Intel Xeon Gold 6226</strong> (0.3M–1.5M vectors, recall 0.95, 10 neighbours), the initial SAH-SQ4 build beat
+          Epzero 1.0 by 1.06–1.20× on text embeddings and 1.61–1.89× on two text-to-image sets, and was slower on DBpedia, GIST,
+          ImageNet-CLIP, GloVe and ImageNet-ALIGN. <strong>Epzero Pro 1.3.0</strong> now ships C++ automatic 8-bit fallback,
+          <code>v7 mmap</code> + <code>MmapOverlay</code>, and CUDA GPU offload; reruns on <strong>Xeon Gold</strong>,
+          <strong>AMD EPYC 7513</strong>, and <strong>Intel Xeon 6</strong> are next.
         </p>
       </div>
       <div class="roadmap-actions">

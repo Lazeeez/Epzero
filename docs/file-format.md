@@ -1,14 +1,18 @@
 # File formats and compatibility
 
-Epzero writes four kinds of file. Each starts with an 8-byte magic string and, except the text index, a
+Epzero writes eight kinds of native file. Each starts with an 8-byte magic string and, except the text index, a
 version number.
 
 | File | Written by | Magic | Versions |
 |---|---|---|---|
 | Index snapshot | `Index.save`, `HnswIndex::save` | `EPZRHNSW` (`ORYXHNSW` before the rename, still read) | 1-5 |
-| Metadata | `Metadata.save`, `MetadataIndex::save` | `EPZRMETA` | 1 |
+| Metadata | `Metadata.save`, `MetadataIndex::save` | `EPZRMETA` | 1-2 |
 | Text index | `TextIndex.save` | `EPZRTXT1`, `EPZRTXT2` (`ORYXTXT1` still read) | 1-2 |
+| Sparse index | `SparseIndex.save`, `SparseIndex::save` | `EPZRSPRS` | 1 |
+| Multi-vector index | `MultiVectorIndex.save`, `MultiVectorIndex::save` | `EPZRMVEC` | 1 |
+| Binary index | `BinaryIndex.save`, `BinaryIndex::save` | `EPZRBINX` | 1 |
 | Database | `Database` directory: `wal.log`, `CHECKPOINT` and `snapshot-<lsn>.epzero` (an index snapshot) | per record CRC32C | 1 |
+| Durable collection | `Collection.open` directory: `Database` WAL + `docs.wal` (CRC32-framed document/text/metadata journal) + atomic checkpoints | per record CRC32C / CRC32 | 1 |
 
 The Python `ir.Collection` also has a versioned JSON manifest that groups existing index and text
 files with document IDs into a single snapshot; it does not change their native formats.
@@ -34,7 +38,7 @@ files with document IDs into a single snapshot; it does not change their native 
 | 2 | 0.2 | Quantization (8-bit and RaBitQ) and tombstones |
 | 3 | 0.4 | Principal directions (`nav_dim`) and their basis |
 | 4 | 0.4 | The `IndexProfile`: the default search settings, how the index was built, the reason for each choice, and the prefetch setting with the machine it was timed on |
-| 5 | 0.5 | A storage-flags byte (bit 0: 16-bit full vectors), and in the profile the size the search was calibrated at and the variance the principal directions held |
+| 5 | 0.5 | A storage-flags byte (bit 0: 16-bit full vectors), and in the profile the size the search was calibrated at and the variance the principal directions held. Since 1.2.0, `Quantization::RaBitQ` also supports 4-bit Extended RaBitQ (`code_bits=4`, `keep_vectors=false`) within the existing versioned quantizer state and node record layout |
 
 The layout is little-endian and doesn't depend on in-memory padding: a header (dimension, metric,
 capacity, M, efConstruction, seed, quantization, whether full vectors are kept, then version 3's
@@ -51,6 +55,19 @@ The text index's version is the last character of its magic string.
 |---|---|---|
 | 1 | before 0.5 | k1 and b, then each live document's label, length and (term, count) pairs |
 | 2 | 0.5 | A stemmer byte after b (1: Porter). Written only by indexes that stem; version 1 files were written without stemming and load with `stemmer="none"`, so their terms still match their queries |
+
+## Metadata versions (`EPZRMETA`)
+
+| Version | Since | Adds |
+|---|---|---|
+| 1 | 0.5 | Scalar typed fields per label (`Integer`, `Decimal`, `Text`, `Boolean`) |
+| 2 | 1.2 | Array fields (`TextArray`, `IntArray`), `Geo` coordinates (`lat`, `lon`), and the list of fields with opt-in 3-gram substring indexing enabled. Written only when v2 field types or trigram indexes are present; older scalar-only stores remain v1 |
+
+## Multi-modal index formats (since 1.2)
+
+- **Sparse index (`EPZRSPRS`, v1):** Header with magic, version, live document count and total postings count, followed by each live document's label and canonicalized sorted `(uint32_t dim, float weight)` pairs. On load, inverted posting lists and Block-Max WAND block upper bounds are rebuilt in memory.
+- **Multi-vector index (`EPZRMVEC`, v1):** Header with magic, version, token dimension, metric (`Cosine` or `InnerProduct`), `quantize_sq8` flag and document count, followed by per-document label, token count, centroid vector, and either FP32 token vectors or per-token SQ8 quantized codes + scale/offset.
+- **Binary index (`EPZRBINX`, v1):** Header with magic, version, bit dimension (`dim_bits`), `M`, `efConstruction`, `seed`, element count, entry point and max level, followed by each node's label, tombstone flag, bit-packed 64-bit Hamming words, and HNSW adjacency lists per layer.
 
 ## Collection snapshots
 

@@ -8,10 +8,10 @@
     { title: "Results + trace", detail: "every hop, rendered in WebGL" },
   ];
   const server = [
-    { title: "Client", detail: "HTTP / gRPC" },
-    { title: "Go router", detail: "sharding · hedged fan-out · top-k merge" },
-    { title: "epzero-node × N", detail: "primary → backup, sync replication" },
-    { title: "WAL + snapshots", detail: "CRC32C · group commit · checkpoints" },
+    { title: "Client", detail: "Python · HTTP/REST · gRPC" },
+    { title: "Router / Server", detail: "epzero-serve or Go router (hedged fan-out)" },
+    { title: "epzero-node × N", detail: "SQ8 · RaBitQ · auth · TLS · sync replication" },
+    { title: "WAL + snapshots", detail: "CRC32C · Collection.open() · checkpoints" },
   ];
 </script>
 

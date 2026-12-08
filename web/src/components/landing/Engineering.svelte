@@ -87,28 +87,26 @@
         <span class="kicker">Durability</span>
         <h3>Crash-safe write-ahead log</h3>
         <p>
-          CRC32C-framed records, group commit, atomic checkpoints and collection generation snapshots, and torn-tail
+          CRC32C-framed WAL records, group commit, atomic checkpoints, WAL-backed <code>Collection.open()</code> and torn-tail
           recovery. Deleted nodes stay fast via a contiguous TombstoneBeam until compaction.
         </p>
       </article>
 
       <article class="card tile isa" use:reveal={0.16} use:spotlight>
-        <span class="kicker">SIMD</span>
-        <h3>One kernel, four ISAs</h3>
+        <span class="kicker">SIMD &amp; GPU</span>
+        <h3>One engine, CPU to CUDA</h3>
         <div class="chips">
-          <span>AVX-512</span><span>AVX2 + FMA/VNNI</span><span>NEON</span><span>WASM SIMD128</span>
+          <span>AVX-512</span><span>AVX2 + VNNI</span><span>NEON + SDOT</span><span>CUDA</span><span>WASM SIMD128</span>
         </div>
-        <p class="small">4-way unrolled kernels selected at runtime by CPU detection. The build you're running uses SIMD128.</p>
+        <p class="small">4-way unrolled CPU kernels chosen at runtime, plus optional native CUDA/cuBLAS GPU offload. This tab runs SIMD128.</p>
       </article>
 
       <article class="card tile wide cluster" use:reveal use:spotlight>
         <div class="copy">
-          <span class="kicker">Distributed</span>
-          <h3>Replicated, sharded, and it fails over</h3>
+          <span class="kicker">Distributed &amp; REST</span>
+          <h3>Replicated, sharded, and servable</h3>
           <p>
-            C++ gRPC nodes replicate synchronously from primary to backup, with epochs as fencing tokens. A Go router shards
-            writes, fans searches out with hedged requests, merges the top-k and promotes a backup when a primary dies. CI kills
-            a primary on every engine or cluster change and checks nothing is lost.
+            C++ gRPC nodes (<code>epzero-node</code> with SQ8/RaBitQ quantization, Bearer auth and TLS) replicate synchronously from primary to backup with epoch fencing behind a Go router, while <code>epzero-serve</code> exposes local collections over HTTP/REST with OpenAPI 3.0.
           </p>
         </div>
         <svg class="topology" viewBox="0 0 300 170" aria-hidden="true">

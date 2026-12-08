@@ -1,6 +1,6 @@
 # Known limitations and trade-offs
 
-What Epzero 1.2.0 does not do well, or does only with a trade-off, as of 7 December 2026. Each item says what was
+What Epzero 1.2.1 does not do well, or does only with a trade-off, as of 8 December 2026. Each item says what was
 measured, on what, and what to do about it. Losses against other libraries are also listed run by run in the
 [scoreboard](scoreboard.md); the [performance log](performance.md) has the measurements.
 
@@ -22,7 +22,7 @@ measured, on what, and what to do about it. Losses against other libraries are a
   supports zero-rerank compressed-only indexes (`keep_vectors=False`, ~7.5x RAM reduction).
 - **Most published server numbers predate 1.1.** Rounds 16 and 17 measured 1.0.1 on a Xeon Gold 6226 (the same
   default walk as 1.1.0; 1-17% faster than 0.6.0 in round 15). The other server results, on Gold 6226, EPYC 7513
-  and Threadripper, were taken on 0.3-0.6 and are being rerun on 1.1.0.
+  and Threadripper, were taken on 0.3-0.6 and are being rerun on 1.2.1.
 - **Per-dataset tuning in the classic comparisons.** The GIST1M, DBpedia, DEEP10M and GloVe-100 headline results use
   each dataset's best settings, chosen on the queries they are measured on; `epzero.build` with no settings is
   reported separately (it matched hand-tuned settings within 1-5% in round 7).
@@ -91,7 +91,7 @@ measured, on what, and what to do about it. Losses against other libraries are a
   at runtime; ARM64 runs baseline NEON and dispatches ARMv8.2 SDOT (`vdotq_s32`) integer SQ8/SQ4 kernels at
   runtime (`getauxval` / `sysctlbyname`) on CPUs that support them (Graviton 2/3/4, Ampere Altra, Apple Silicon).
   Other platforms need a source build and are untested.
-- **Multi-modal & GPU support:** Epzero 1.2.0 includes native `SparseIndex` (Block-Max WAND for SPLADE/BGE-M3/BM42),
+- **Multi-modal & GPU support:** Epzero 1.2.1 includes native `SparseIndex` (Block-Max WAND for SPLADE/BGE-M3/BM42),
   `MultiVectorIndex` (ColBERT/ColPali MaxSim in FP32 or 4x SQ8), `BinaryIndex` (32x bit-packed Hamming HNSW with
   hardware POPCNT), direct `Index.add_int8()`, a zero-dependency HTTP/REST server (`epzero-serve` / `EpzeroServer` with
   OpenAPI 3.0 and Bearer auth), and an optional native CUDA C++ GPU backend (`EPZERO_BUILD_CUDA=AUTO|ON|OFF`:

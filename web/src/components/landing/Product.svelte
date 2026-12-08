@@ -6,23 +6,23 @@
   const tiles = [
     {
       kicker: "Configures itself",
-      since: "0.4",
-      title: "No settings to tune",
-      text: "epzero.build chooses compression, the graph build and the search effort for your data and recall target, times memory prefetching on your CPU, and says why for each choice.",
+      since: "1.2",
+      title: "Auto-tuned 8-bit & 4-bit search",
+      text: "epzero.build chooses SQ8, rotated/auto 4-bit or compressed 4-bit RaBitQ (~7.5× smaller), graph build passes and search effort for your data, times prefetching on your CPU, and keeps recall on target in place.",
       figure: "Within 1–5% of hand-tuned settings, on three CPUs",
     },
     {
-      kicker: "Keeps itself accurate",
-      since: "1.0",
-      title: "Fixes in place, not rebuilds",
-      text: "health() says when an index has drifted, and recalibrate, requantize and live growth run in place—even with RecallGuard attached. Collection snapshots save atomically with the epzero-collection CLI.",
-      figure: "Text-to-image recall 0.74–0.80 → 0.945–0.960, recalibrated",
+      kicker: "Multi-modal & GPU",
+      since: "1.2",
+      title: "Dense, sparse, ColBERT, binary & CUDA",
+      text: "Native SparseIndex (Block-Max WAND), MultiVectorIndex (ColBERT MaxSim), 32× BinaryIndex (POPCNT), Metadata v2 (arrays, geo-radius, trigram $contains, payload links), plus optional native CUDA GPU acceleration.",
+      figure: "One C++20 engine for dense, hybrid, late-interaction & GPU",
     },
     {
-      kicker: "Plugs in",
-      since: "1.0",
-      title: "LangChain, LlamaIndex, Haystack",
-      text: "A vector store for each framework, passing its own test suite with zero duplicate vector copies, direct native persistence, and C++ filtered hybrid search. epzero.ir scores retrieval as trec_eval does.",
+      kicker: "Plugs in & serves",
+      since: "1.2",
+      title: "WAL collections, REST & frameworks",
+      text: "Crash-safe WAL-backed Collection.open(), zero-dependency epzero-serve HTTP/REST server (OpenAPI 3.0 + Bearer auth), epzero.ir TREC evaluation, and LangChain, LlamaIndex and Haystack stores.",
       figure: "Hybrid nDCG@10 0.713 on BEIR SciFact",
     },
   ];
@@ -42,7 +42,7 @@
     <div class="grid">
       {#each tiles as tile, i (tile.kicker)}
         <article class="card tile" use:reveal={i * 0.08} use:spotlight>
-          <span class="kicker">{tile.kicker} <em class:next={tile.since === "1.0"}>{tile.since}</em></span>
+          <span class="kicker">{tile.kicker} <em class:next={tile.since === "1.2"}>{tile.since}</em></span>
           <h3>{tile.title}</h3>
           <p>{tile.text}</p>
           <p class="figure num">{tile.figure}</p>
@@ -52,7 +52,7 @@
         <div>
           <span class="kicker">Open Source (MIT) · Linux · macOS · Windows · Python 3.10–3.13</span>
           <code><span aria-hidden="true">$ </span>pip install epzero</code>
-          <p class="pro-note">Need proprietary <strong>SAH-SQ4</strong> for high-dimensional or cross-modal OOD search? <a href="#pro">Preview Epzero Pro (in progress) →</a></p>
+          <p class="pro-note">Need <strong>SAH-SQ4</strong>, disk-tiered <code>v7 mmap</code> + writable <code>MmapOverlay</code>, or GPU SAH-SQ4? <a href="#pro">Preview Epzero Pro 1.3 →</a></p>
         </div>
         <a class="btn btn-primary" href={router.href("download")}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 19h14" /></svg>

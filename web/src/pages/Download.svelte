@@ -4,9 +4,45 @@
   import { router } from "../lib/router.svelte";
   import { spotlight } from "../lib/spotlight";
 
-  // What 1.0 adds, and what 0.4–0.6 already did. Each with the figure that backs it.
-  const NEW = "1.0";
+  // What 1.2 adds, and what 0.4–1.1 already did. Each with the figure that backs it.
+  const NEW = "1.2";
   const features = [
+    {
+      title: "Native CUDA GPU backend",
+      since: "1.2",
+      text: "Optional C++ CUDA backend (EPZERO_BUILD_CUDA=AUTO|ON): GpuIndex FP32/FP16 Tensor-Core GEMM exact search, GpuHnswIndex warp-cooperative graph traversal, zero-rebuild Index.to_gpu(), and cuBLAS PCA/exact-kNN offload.",
+      figure: "Builds cleanly CPU-only or with CUDA Toolkit + cuBLAS",
+    },
+    {
+      title: "Sparse, ColBERT, Binary & Int8",
+      since: "1.2",
+      text: "Native SparseIndex (Block-Max WAND for SPLADE/BGE-M3/BM42), MultiVectorIndex (ColBERT/ColPali MaxSim in FP32 or 4× SQ8), BinaryIndex (32× bit-packed Hamming HNSW with hardware POPCNT), and direct Index.add_int8().",
+      figure: "Dense + BM25 + Sparse + ColBERT + Binary in one engine",
+    },
+    {
+      title: "Metadata v2 & payload links",
+      since: "1.2",
+      text: "Array fields ($contains_any/$contains_all), GeoPoint ($geo_radius Haversine with latitude bands), opt-in 3-gram $contains index, compound $and/$or/$not, in-place patch(), facets()/stats(), and Qdrant-style build_payload_links().",
+      figure: "Sublinear prefix, geo, trigram & selective-filter search",
+    },
+    {
+      title: "4-bit RaBitQ & auto-4bit",
+      since: "1.2",
+      text: "Extended 4-bit RaBitQ (keep_vectors=False) with 4-way SIMD integer scoring, rotated 4-bit principal directions (1.1), and smart auto-4bit on flat high-dimensional spaces (nav_dim=0, dim>=256, recall<=0.96).",
+      figure: "~7.5× RAM reduction in 4-bit RaBitQ compressed-only mode",
+    },
+    {
+      title: "WAL collections & REST server",
+      since: "1.2",
+      text: "Crash-safe WAL-backed Collection.open() (Database CRC32C WAL + CRC32 docs.wal + atomic checkpoint) plus the zero-dependency epzero-serve / EpzeroServer HTTP/REST server with OpenAPI 3.0 and Bearer auth.",
+      figure: "epzero-serve --data-dir ./col --port 8080 --auth-token …",
+    },
+    {
+      title: "ARMv8.2 SDOT & upgraded cluster",
+      since: "1.2",
+      text: "Runtime-dispatched ARMv8.2 SDOT (vdotq_s32) integer SQ8/SQ4 kernels for Graviton/Ampere/Apple Silicon, and epzero-node flags for --quantization (sq8/rabitq), --auth-token, and --tls-cert/--tls-key.",
+      figure: "AVX-512 · AVX2/VNNI · NEON/SDOT · CUDA · WASM SIMD128",
+    },
     {
       title: "Atomic collections & CLI",
       since: "1.0",
@@ -157,14 +193,79 @@ index.add(batch, labels=batch_labels)
 index.refine_links(ef=100, first=first)             # at a checkpoint: reconnect the batch`,
     },
     {
+      id: "multimodal",
+      name: "Multi-modal",
+      since: "1.2",
+      note: "Native C++ indexes for SPLADE/BGE-M3 sparse vectors (exact Block-Max WAND), ColBERT/ColPali late-interaction MaxSim (FP32 or 4× SQ8), and 32× bit-packed binary Hamming HNSW.",
+      code: `import numpy as np, epzero
+
+# Sparse vectors (SPLADE / BGE-M3 / BM42) with Block-Max WAND
+sparse = epzero.SparseIndex()
+sparse.add(0, np.array([12, 88], dtype=np.uint32), np.array([1.4, 0.9], dtype=np.float32))
+s_labels, s_scores = sparse.search(np.array([12], dtype=np.uint32), np.array([1.0], dtype=np.float32), k=10)
+
+# ColBERT / ColPali MaxSim (FP32 or 4x compressed SQ8)
+colbert = epzero.MultiVectorIndex(dim=128, metric="cosine", quantize_sq8=True)
+colbert.add(0, doc_tokens)                  # shape (n_tokens, 128)
+c_labels, c_scores = colbert.search(query_tokens, k=10)
+
+# 32x bit-packed Binary Hamming HNSW (hardware POPCNT)
+binary = epzero.BinaryIndex(dim_bits=1024)
+binary.add_float(vectors)
+b_labels, b_dists = binary.search_float(queries, k=10)`,
+    },
+    {
+      id: "gpu",
+      name: "CUDA GPU",
+      since: "1.2",
+      note: "Optional native CUDA C++ backend (build with -DEPZERO_BUILD_CUDA=ON): FP32/FP16 Tensor-Core exact search, warp-cooperative GPU HNSW, zero-rebuild CPU-to-GPU transfer, and cuBLAS PCA/exact-kNN offload.",
+      code: `import epzero
+
+if epzero.cuda_available():
+    # Exact batched search on Tensor Cores (FP16 or FP32)
+    flat_gpu = epzero.GpuIndex(dim=768, metric="cosine", fp16=True)
+    flat_gpu.add(vectors)
+    labels, dists = flat_gpu.search(queries, k=10)
+
+    # Or move an existing CPU HNSW graph straight to the GPU (no rebuild)
+    gpu_hnsw = index.to_gpu()
+    labels, dists = gpu_hnsw.search(queries, k=10, ef=64)`,
+    },
+    {
       id: "filters",
-      name: "Metadata filters",
-      since: "0.5",
-      note: "Fields per label, filtered in the engine. The search then picks its own strategy for the allowed set: a scan, a filtered walk or a two-hop walk.",
+      name: "Metadata v2",
+      since: "1.2",
+      note: "Typed scalar, array and geo fields per label with inverted, latitude-band geo, and opt-in 3-gram substring indexes, plus Qdrant-style payload-aware HNSW shortcut edges.",
       code: `meta = epzero.Metadata()
-meta.set_many(labels, [{"lang": "en", "year": 2024, "source": "docs"}, ...])
-allowed = meta.select({"lang": ["en", "de"], "year": {"$gte": 2022}})
-labels, distances = index.search(queries, k=10, filter=index.filter(allowed))`,
+meta.enable_trigram_index("title")
+meta.set_many(labels, [
+    {"lang": "en", "year": 2024, "tags": ["rag", "cpp"], "loc": {"lat": 37.77, "lon": -122.42}, "title": "Epzero Guide"},
+    ...,
+])
+allowed = meta.select({"$and": [
+    {"lang": ["en", "de"], "year": {"$gte": 2022}},
+    {"tags": {"$contains_any": ["rag"]}},
+    {"loc": {"$geo_radius": {"lat": 37.78, "lon": -122.41, "radius_m": 5000}}},
+    {"title": {"$contains": "epzero", "$icase": True}},
+]})
+labels, distances = index.search(queries, k=10, filter=index.filter(allowed))
+index.build_payload_links({"en": en_labels, "de": de_labels})  # shortcut edges for selective filters`,
+    },
+    {
+      id: "durable-rest",
+      name: "WAL & REST",
+      since: "1.2",
+      note: "Crash-safe WAL-backed collections (Database CRC32C WAL + docs.wal) and a zero-dependency HTTP/REST server with OpenAPI 3.0 and Bearer token authentication.",
+      code: `import epzero
+
+# Crash-safe WAL-backed collection (dense + BM25 + metadata)
+col = epzero.Collection.open("./my_collection", dim=768, text=True)
+col.upsert(["doc-1"], vectors[:1], texts=["hello world"], metadata=[{"lang": "en"}])
+col.checkpoint()
+
+# Start the zero-dependency REST server from Python or CLI:
+# $ epzero-serve --data-dir ./my_collection --port 8080 --auth-token "$TOKEN"
+server = epzero.EpzeroServer("./my_collection", host="127.0.0.1", port=8080, auth_token="secret")`,
     },
     {
       id: "hybrid",
@@ -292,11 +393,11 @@ epzero-collection prune ./documents --keep 2 --apply`,
       </button>
     </div>
     <p class="release">
-      <span class="tag next">1.1.0</span> on
+      <span class="tag next">1.2.1</span> on
       <a href="https://pypi.org/project/epzero/" target="_blank" rel="noopener noreferrer">PyPI</a>
       and
       <a href="https://github.com/Lazeeez/Epzero" target="_blank" rel="noopener noreferrer">GitHub</a>
-      now, for Linux, macOS and Windows. The <span class="tag next">1.0</span> tags mark what it adds.
+      now, for Linux, macOS and Windows. The <span class="tag next">1.2</span> tags mark what it adds.
     </p>
   </header>
 
@@ -387,16 +488,19 @@ epzero-collection prune ./documents --keep 2 --apply`,
   <section id="editions" class="container block" aria-labelledby="editions-title">
     <h2 id="editions-title" class="block-title" use:reveal>Editions</h2>
     <p class="caption lead" use:reveal>
-      Epzero is open-core: the full 1.0 engine is MIT-licensed on PyPI, while <strong>Epzero Pro</strong> adds our proprietary
-      <code>SAH-SQ4</code> engine for demanding high-dimensional and cross-modal workloads.
+      Epzero is open-core: the full 1.2.1 engine is MIT-licensed on PyPI, while <strong>Epzero Pro 1.3</strong> adds our proprietary
+      <code>SAH-SQ4</code> engine, disk-tiered <code>v7 mmap</code> + writable <code>MmapOverlay</code>, and GPU SAH-SQ4 offload for
+      demanding high-dimensional, out-of-core, and cross-modal workloads.
     </p>
     <div class="editions">
       <article class="card edition" use:reveal use:spotlight>
-        <span class="tag now">Open Source · MIT</span>
+        <span class="tag now">Open Source · MIT · 1.2.1</span>
         <h3>Epzero</h3>
         <p>
-          Full C++20 HNSW engine with 8-bit and 4-bit quantization, principal-direction walk, <code>epzero.build</code> auto-configuration,
-          Recall Guard, filtered hybrid BM25 search, <code>epzero.ir</code>, and LangChain / LlamaIndex / Haystack stores.
+          Full C++20 HNSW engine with 8-bit &amp; 4-bit SQ8/RaBitQ quantization, principal-direction walk, <code>epzero.build</code>
+          auto-configuration, Recall Guard, multi-modal Sparse / ColBERT / Binary / Int8, Metadata v2 + payload links, optional CUDA
+          GPU backend, WAL-backed <code>Collection.open()</code>, <code>epzero-serve</code> REST API, <code>epzero.ir</code>, and
+          LangChain / LlamaIndex / Haystack stores.
         </p>
         <div class="edition-cta">
           <a class="btn btn-primary" href="https://github.com/Lazeeez/Epzero" target="_blank" rel="noopener noreferrer">View source on GitHub ↗</a>
@@ -405,16 +509,17 @@ epzero-collection prune ./documents --keep 2 --apply`,
         <p class="edition-meta"><code>pip install epzero</code> · MIT licensed</p>
       </article>
       <article class="card edition pro" use:reveal={0.08} use:spotlight>
-        <span class="tag next">In Progress · Commercial Early Access</span>
+        <span class="tag next">1.3.0 · Commercial Early Access</span>
         <h3>Epzero Pro</h3>
         <p>
-          Everything in Epzero Open Source plus our proprietary <strong>SAH-SQ4</strong> coupled subspace-rotated 4-bit traversal engine,
-          zero-trial analytical dimension selection, optional FP16 reranking (~2× lower vector RAM), and unified high-recall cross-modal
-          OOD search—drop-in compatible with the <code>epzero</code> Python API.
+          Everything in Epzero 1.2.1 plus our proprietary <strong>SAH-SQ4</strong> coupled subspace-rotated 4-bit traversal engine,
+          single-file disk-tiered <code>v7 mmap</code> with batched async OS prefetch, writable RAM delta <code>MmapOverlay</code>
+          with atomic flush, CUDA GPU SAH-SQ4 training/bridging, C++ automatic 4-bit/8-bit fallback (<code>measure_quantization</code>),
+          and <code>epzero-node --quantization sah4</code>—drop-in compatible with the <code>epzero</code> Python API.
         </p>
         <p class="edition-stats num">
-          Preliminary micro-eval (i5-13420H): 99.45–99.95% OOD R@10 (m = 50–5,000) · 100% under 50× outliers · 29.5 µs p50 (FP16, ef = 80).
-          Full 14-dataset Xeon/EPYC/Granite Rapids server benchmarks running now.
+          First Xeon Gold 6226 pass (early SAH-SQ4 vs 1.0): 1.06–1.20× on text, 1.61–1.89× on COCO/LAION text→image (6/11 wins;
+          Pro 1.3.0 adds auto 8-bit fallback). Full Xeon/EPYC/Xeon 6 reruns next.
         </p>
         <div class="edition-cta">
           <a class="btn btn-primary" href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20Early%20Access">Request early access</a>

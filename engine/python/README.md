@@ -9,27 +9,41 @@ The [Python 1.0 contract](https://github.com/Lazeeez/Epzero/blob/main/docs/pytho
 - **Configures itself:** `epzero.build(vectors)` picks compression, the graph build and the search
   effort for your data and recall target, times memory prefetching on your CPU, saves the choices
   inside the index and tells you why it made each one. Any setting can be overridden.
-- **Fast search:** hand-written SIMD kernels (AVX2, AVX-512, VNNI, NEON) chosen at runtime, 8-bit
-  codes, an optional walk on principal directions, and lock-free reads. On dedicated Intel Xeon Gold
-  6226 and AMD EPYC 7513 servers, one thread, at equal recall: 1.4-4.2× the queries per second of
-  Glass, the fastest library we compared, on GIST1M, OpenAI DBpedia and DEEP10M, and 1.0-1.3× on
-  GloVe-100 (with each dataset's best settings; see the project's scoreboard for every loss).
+- **Fast search:** hand-written SIMD kernels (AVX2, AVX-VNNI, AVX-512, NEON, ARMv8.2 SDOT) chosen
+  at runtime, 8-bit and 4-bit SQ8/RaBitQ quantization, an optional walk on principal directions, and
+  lock-free reads. On dedicated Intel Xeon Gold 6226 and AMD EPYC 7513 servers, one thread, at equal
+  recall: 1.4-4.2× the queries per second of Glass, the fastest library we compared, on GIST1M,
+  OpenAI DBpedia and DEEP10M, and 1.0-1.3× on GloVe-100 (with each dataset's best settings; see the
+  project's scoreboard for every loss).
+- **Optional native CUDA GPU backend:** build with `-DEPZERO_BUILD_CUDA=AUTO|ON` for `GpuIndex`
+  (FP32/FP16 Tensor-Core GEMM exact search), `GpuHnswIndex` (warp-cooperative GPU HNSW traversal),
+  zero-rebuild `Index.to_gpu()`, and cuBLAS PCA/exact-kNN offload. CPU-only builds have zero CUDA
+  dependencies.
+- **Native multi-modal retrieval:** dense vectors + `TextIndex` (BM25 with English stemming) +
+  `SparseIndex` (Block-Max WAND for SPLADE/BGE-M3/BM42) + `MultiVectorIndex` (ColBERT/ColPali
+  MaxSim in FP32 or 4× SQ8) + `BinaryIndex` (32× bit-packed Hamming HNSW with hardware POPCNT) +
+  direct `Index.add_int8()`.
+- **Metadata v2 & payload-aware links:** typed fields (`str`, `int`, `float`, `bool`, `list[str]`,
+  `list[int]`, `{"lat", "lon"}` geo coordinates), exact/range/`$in`/`$nin`/`$exists`/`$prefix`/
+  `$contains` (with opt-in 3-gram indexing), array `$contains_any`/`$contains_all`, Haversine
+  `$geo_radius`, compound `$and`/`$or`/`$not`, in-place `patch()`, `facets()`/`stats()`, and
+  `Index.build_payload_links()` shortcut edges for selective categorical filters.
 - **Filtered search that picks its own strategy:** an exact scan, a filtered graph walk, or a
   two-hop walk (the idea behind ACORN), chosen per query by a cost model.
 - **Recall you can see:** `RecallGuard` measures recall on a sample of live queries with a
   confidence interval and moves the search effort to hold a target; `explain()` says why any given
   item was not returned. With `per_query=True` each query also stops as soon as its answer settles,
   so easy queries cost less and hard ones search further.
-- **Hybrid search:** `TextIndex` (BM25 keyword search, with English stemming and native `filter=`
-  support) and `hybrid_search(..., filter=...)`, which merges it with vector search by reciprocal
-  rank fusion.
 - **Retrieval evaluation:** `epzero.ir` keeps documents under string ids, runs dense, keyword and
   hybrid retrieval, writes TREC run files and scores them against relevance judgements exactly as
   trec_eval does. On BEIR with all-MiniLM-L6-v2, hybrid reaches nDCG@10 0.713 on SciFact and 0.354 on
   NFCorpus, above either half alone.
-- **Durable:** `Database` adds a write-ahead log with crash recovery and checkpoints.
-- **8-bit quantization** with exact re-ranking, stopped early per query once the rest can't reach
-  the top k.
+- **Durable & servable:** `Database` (CRC32C WAL + checkpoints), `Collection.open()` (crash-safe
+  WAL-backed dense + text + metadata collections), and the zero-dependency `epzero-serve` /
+  `EpzeroServer` HTTP/REST server (OpenAPI 3.0, Bearer auth, multi-modal endpoints).
+- **8-bit & 4-bit quantization:** SQ8 with exact re-ranking (stopped early per query), automatic
+  4-bit SQ8 on flat high-dimensional spaces (`nav_dim == 0`, `dim >= 256`, `recall <= 0.96`), and
+  4-bit Extended RaBitQ (`keep_vectors=False`, ~7.5× RAM compression).
 - **Stays accurate as data changes:** `health()` says when an index needs recalibrating,
   requantizing, compacting or rebuilding, and each fix runs in place.
 - **LangChain, LlamaIndex and Haystack** stores, each passing its framework's own test suite,
@@ -78,13 +92,54 @@ users get the same `build_auto()`.
 If your queries differ from your data (text queries against image vectors, say), pass a few
 hundred of them as `queries=`: recall calibrated on data rows is optimistic for those.
 
-**Metadata.** Fields per label, filtered in the engine:
+**Metadata v2 & payload-aware links.** Scalar, array, and geo fields per label, filtered in the engine:
 
 ```python
 meta = epzero.Metadata()
-meta.set_many(labels, [{"source": "faq", "year": 2024}, ...])
-allowed = meta.select({"source": ["faq", "docs"], "year": {"$gte": 2022}})
+meta.enable_trigram_index("title")
+meta.set_many(labels, [
+    {"source": "faq", "year": 2024, "tags": ["billing", "eu"], "loc": {"lat": 37.77, "lon": -122.42}, "title": "Invoice FAQ"},
+    ...,
+])
+allowed = meta.select({"$and": [
+    {"source": ["faq", "docs"], "year": {"$gte": 2022}},
+    {"tags": {"$contains_any": ["billing"]}},
+    {"loc": {"$geo_radius": {"lat": 37.78, "lon": -122.41, "radius_m": 5000}}},
+    {"title": {"$contains": "invoice", "$icase": True}},
+]})
 labels, distances = index.search(queries, k=10, filter=index.filter(allowed))
+index.build_payload_links({"faq": faq_labels, "docs": doc_labels})  # intra-group shortcut edges
+```
+
+**Multi-modal retrieval, CUDA GPU, durable WAL collections & HTTP/REST server:**
+
+```python
+# Sparse vectors (SPLADE / BGE-M3 / BM42) with exact Block-Max WAND
+sparse = epzero.SparseIndex()
+sparse.add(0, np.array([12, 88], dtype=np.uint32), np.array([1.4, 0.9], dtype=np.float32))
+s_labels, s_scores = sparse.search(np.array([12], dtype=np.uint32), np.array([1.0], dtype=np.float32), k=10)
+
+# ColBERT / ColPali late-interaction MaxSim (FP32 or 4x compressed SQ8)
+mv = epzero.MultiVectorIndex(dim=128, metric="cosine", quantize_sq8=True)
+mv.add(0, doc_tokens)                                # shape (n_tokens, 128)
+m_labels, m_scores = mv.search(query_tokens, k=10)
+
+# 32x bit-packed Binary Hamming HNSW (hardware POPCNT) & direct int8 ingestion
+binary = epzero.BinaryIndex(dim_bits=1024)
+binary.add_float(vectors)
+b_labels, b_dists = binary.search_float(queries, k=10)
+
+# Optional native CUDA GPU backend (when built with -DEPZERO_BUILD_CUDA=ON)
+if epzero.cuda_available():
+    gpu = index.to_gpu()                             # or epzero.GpuIndex(dim=768, metric="cosine", fp16=True)
+    g_labels, g_dists = gpu.search(queries, k=10, ef=64)
+
+# Crash-safe WAL-backed collection (Database WAL + docs.wal) & zero-dependency REST server
+col = epzero.Collection.open("./my_collection", dim=768, text=True)
+col.upsert(["doc-1"], vectors[:1], texts=["hello world"], metadata=[{"lang": "en"}])
+col.checkpoint()
+# CLI server with OpenAPI 3.0 (/openapi.json) and Bearer auth:
+# epzero-serve --data-dir ./my_collection --port 8080 --auth-token "$TOKEN"
 ```
 
 **After the build.** An index keeps changing; its calibration doesn't, by itself:
@@ -332,6 +387,6 @@ replacement/deletion history accumulates; a newly built collection may use more 
 Wheels for Linux (x86-64 and ARM64, glibc 2.28+), macOS (Apple silicon and Intel) and Windows (x64), Python 3.10 to 3.13. Elsewhere, `pip install epzero` builds from source (CMake 3.20+, a C++20 compiler).
 
 - **Epzero Open Source (`epzero`, MIT):** This package on PyPI.
-- **Epzero Pro (Proprietary):** Commercial edition adding the `SAH-SQ4` coupled subspace-rotated 4-bit engine for high-dimensional in-distribution and cross-modal out-of-distribution search, drop-in compatible with the `epzero` Python API. Inquiries: `licensing@epzero.dev`.
+- **Epzero Pro (`1.3.0`, Proprietary):** Commercial edition adding the `SAH-SQ4` coupled subspace-rotated 4-bit engine, single-file disk-tiered `v7 mmap` with async prefetch and writable `MmapOverlay`, GPU-accelerated `SAH-SQ4` training/bridging, C++ automatic 4-bit/8-bit fallback (`measure_quantization`), and `epzero-node --quantization sah4`, drop-in compatible with the `epzero` Python API. Inquiries: `licensing@epzero.dev`.
 
 Live demo, benchmarks and design notes: https://epzero.dev/ · MIT license.
