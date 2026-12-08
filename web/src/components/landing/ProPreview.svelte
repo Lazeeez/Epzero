@@ -11,8 +11,8 @@
     },
     {
       tag: "Disk-tiered mmap + overlay",
-      title: "Out-of-core v7 mmap & writable MmapOverlay",
-      text: "Keep compact 4-bit codes and the HNSW graph in RAM while streaming page-aligned rerank vectors from NVMe via batched async OS prefetch (MADV_WILLNEED / PrefetchVirtualMemory). MmapOverlay layers live RAM inserts, updates and deletes over immutable v7 files with atomic flush.",
+      title: "Out-of-core v7 mmap & crash-safe MmapOverlay",
+      text: "Keep compact 4-bit codes and the HNSW graph in RAM while streaming page-aligned rerank vectors from NVMe via batched async OS prefetch (MADV_WILLNEED / PrefetchVirtualMemory). MmapOverlay layers live RAM inserts, updates and deletes over immutable v7 files with crash-safe overlay.wal recovery, atomic flush_to_v7, and direct epzero-node --mmap-overlay serving.",
     },
     {
       tag: "Zero-trial C++ planner",
@@ -22,7 +22,7 @@
     {
       tag: "Drop-in & cluster-ready",
       title: "Everything in 1.2.1, plus Pro cluster nodes",
-      text: "Includes all Epzero Open Source 1.2.1 capabilities (CUDA GPU, Sparse/ColBERT/Binary, Metadata v2, epzero-serve) plus epzero-node --quantization sah4 and --mmap-checkpoints—drop-in compatible with the epzero Python API.",
+      text: "Includes all Epzero Open Source 1.2.1 capabilities (auto_maintain, GPU SQ8 + on-GPU rerank, MultiGpuHnswIndex, Sparse/ColBERT/Binary, TLS/quorum cluster) plus epzero-node --quantization sah4, --mmap-overlay, and online RetrainSah / BridgeQueries RPCs—drop-in compatible with the epzero Python API.",
     },
   ];
 
@@ -153,8 +153,8 @@
           On an <strong>Intel Xeon Gold 6226</strong> (0.3M–1.5M vectors, recall 0.95, 10 neighbours), the initial SAH-SQ4 build beat
           Epzero 1.0 by 1.06–1.20× on text embeddings and 1.61–1.89× on two text-to-image sets, and was slower on DBpedia, GIST,
           ImageNet-CLIP, GloVe and ImageNet-ALIGN. <strong>Epzero Pro 1.3.0</strong> now ships C++ automatic 8-bit fallback,
-          <code>v7 mmap</code> + <code>MmapOverlay</code>, and CUDA GPU offload; reruns on <strong>Xeon Gold</strong>,
-          <strong>AMD EPYC 7513</strong>, and <strong>Intel Xeon 6</strong> are next.
+          crash-safe <code>v7 mmap</code> + <code>MmapOverlay</code> (embedded and <code>epzero-node --mmap-overlay</code>), and CUDA GPU offload;
+          frozen PACE reruns on <strong>Xeon Gold</strong>, <strong>AMD EPYC 7513</strong>, <strong>Intel Xeon 6</strong>, and CUDA GPUs are next.
         </p>
       </div>
       <div class="roadmap-actions">

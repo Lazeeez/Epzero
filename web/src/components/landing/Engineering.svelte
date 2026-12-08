@@ -78,8 +78,8 @@
         <span class="kicker">Concurrency</span>
         <h3>Lock-free reads</h3>
         <p>
-          Neighbour slots and node publication use release/acquire atomics, so searches never wait behind inserts.
-          Concurrent writers use 8,192 padded striped locks; verified with ThreadSanitizer.
+          Neighbour slots use bottom-up layer-0-first connection and release/acquire publication, so lock-free searches never wait behind
+          inserts or observe unlinked nodes. Concurrent writers use 8,192 padded striped locks; verified with ThreadSanitizer.
         </p>
       </article>
 
@@ -87,8 +87,8 @@
         <span class="kicker">Durability</span>
         <h3>Crash-safe write-ahead log</h3>
         <p>
-          CRC32C-framed WAL records, group commit, atomic checkpoints, WAL-backed <code>Collection.open()</code> and torn-tail
-          recovery. Deleted nodes stay fast via a contiguous TombstoneBeam until compaction.
+          CRC32C-framed WAL records with batched group commit, atomic checkpoints, multi-modal WAL-backed <code>Collection.open()</code>,
+          and torn-tail recovery. Deleted nodes stay fast via a contiguous TombstoneBeam until compaction.
         </p>
       </article>
 
@@ -98,7 +98,7 @@
         <div class="chips">
           <span>AVX-512</span><span>AVX2 + VNNI</span><span>NEON + SDOT</span><span>CUDA</span><span>WASM SIMD128</span>
         </div>
-        <p class="small">4-way unrolled CPU kernels chosen at runtime, plus optional native CUDA/cuBLAS GPU offload. This tab runs SIMD128.</p>
+        <p class="small">4-way unrolled CPU kernels chosen at runtime, plus optional native CUDA/cuBLAS GPU offload (Tensor-Core FP16, SQ8 + on-GPU rerank HNSW &amp; multi-GPU). This tab runs SIMD128.</p>
       </article>
 
       <article class="card tile wide cluster" use:reveal use:spotlight>
@@ -106,7 +106,7 @@
           <span class="kicker">Distributed &amp; REST</span>
           <h3>Replicated, sharded, and servable</h3>
           <p>
-            C++ gRPC nodes (<code>epzero-node</code> with SQ8/RaBitQ quantization, Bearer auth and TLS) replicate synchronously from primary to backup with epoch fencing behind a Go router, while <code>epzero-serve</code> exposes local collections over HTTP/REST with OpenAPI 3.0.
+            C++ gRPC nodes (<code>epzero-node</code> with SQ8/RaBitQ, TLS and Bearer auth) replicate Dense, Sparse, MultiVector and Binary shards under quorum/ISR and epoch fencing behind a Go router, while <code>epzero-serve</code> exposes local collections over HTTP/REST with OpenAPI 3.0.
           </p>
         </div>
         <svg class="topology" viewBox="0 0 300 170" aria-hidden="true">

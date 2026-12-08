@@ -514,11 +514,11 @@
     <h2 id="pro-bench-title" class="block-title" use:reveal>Epzero Pro: first SAH-SQ4 server results</h2>
     <p class="caption lead" use:reveal>
       <strong>Epzero Pro 1.3</strong> adds our proprietary <strong>SAH-SQ4</strong> (Signal-Aligned Hadamard 4-bit) traversal,
-      disk-tiered <code>v7 mmap</code> with async prefetch and writable <code>MmapOverlay</code>, GPU SAH-SQ4 offload, and C++
-      automatic 4-bit/8-bit fallback on top of the same C++20 SIMD core. First server results below compare an early SAH-SQ4 build
-      (before C++ automatic 8-bit fallback) against Epzero 1.0's automatic configuration on one Intel Xeon Gold 6226 core (10
-      neighbours, recall 0.95). It was faster on 6 of 11 datasets and slower on 5. Reruns of Pro 1.3.0 on Xeon Gold, AMD EPYC and
-      Intel Xeon 6 are next.
+      disk-tiered <code>v7 mmap</code> with async prefetch and crash-safe <code>MmapOverlay</code> (embedded &amp; <code>epzero-node --mmap-overlay</code>),
+      GPU SAH-SQ4 offload, and C++ automatic 4-bit/8-bit fallback on top of the same C++20 SIMD core. First server results below compare an early
+      SAH-SQ4 build (before C++ automatic 8-bit fallback) against Epzero 1.0's automatic configuration on one Intel Xeon Gold 6226 core (10
+      neighbours, recall 0.95). It was faster on 6 of 11 datasets and slower on 5. Frozen PACE reruns of Epzero 1.2.1 and Pro 1.3.0 via the unified
+      <code>bench/sigmod_harness.py</code> (Xeon Gold, AMD EPYC, Intel Xeon 6, and CUDA GPUs) are next.
     </p>
     <div class="card panel" use:reveal use:spotlight>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->

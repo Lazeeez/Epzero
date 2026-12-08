@@ -9,9 +9,9 @@
   ];
   const server = [
     { title: "Client", detail: "Python · HTTP/REST · gRPC" },
-    { title: "Router / Server", detail: "epzero-serve or Go router (hedged fan-out)" },
-    { title: "epzero-node × N", detail: "SQ8 · RaBitQ · auth · TLS · sync replication" },
-    { title: "WAL + snapshots", detail: "CRC32C · Collection.open() · checkpoints" },
+    { title: "Router / Server", detail: "epzero-serve or Go router (TLS · auth · quorum/ISR · hedged)" },
+    { title: "epzero-node × N", detail: "SQ8 · RaBitQ · Dense/Sparse/ColBERT/Binary · sync replication" },
+    { title: "WAL + snapshots", detail: "CRC32C group commit · multi-modal Collection.open() · checkpoints" },
   ];
 </script>
 

@@ -5,24 +5,24 @@
 
   const tiles = [
     {
-      kicker: "Configures itself",
-      since: "1.2",
-      title: "Auto-tuned 8-bit & 4-bit search",
-      text: "epzero.build chooses SQ8, rotated/auto 4-bit or compressed 4-bit RaBitQ (~7.5× smaller), graph build passes and search effort for your data, times prefetching on your CPU, and keeps recall on target in place.",
+      kicker: "Configures & heals itself",
+      since: "1.2.1",
+      title: "Presets, auto-tuning & auto_maintain()",
+      text: "epzero.build picks SQ8, rotated/auto 4-bit or compressed 4-bit RaBitQ (~7.5× smaller) with fast / streaming / high_recall presets, rescues shifted queries online (auto_shift_fallback), and repairs drift or churn via epzero.auto_maintain().",
       figure: "Within 1–5% of hand-tuned settings, on three CPUs",
     },
     {
       kicker: "Multi-modal & GPU",
-      since: "1.2",
+      since: "1.2.1",
       title: "Dense, sparse, ColBERT, binary & CUDA",
-      text: "Native SparseIndex (Block-Max WAND), MultiVectorIndex (ColBERT MaxSim), 32× BinaryIndex (POPCNT), Metadata v2 (arrays, geo-radius, trigram $contains, payload links), plus optional native CUDA GPU acceleration.",
+      text: "Native SparseIndex (Block-Max WAND), MultiVectorIndex (ColBERT MaxSim), 32× BinaryIndex, TextIndex v2 (Unicode/CJK/phrases/fuzzy), Metadata v2 + payload links, plus CUDA GpuIndex, SQ8 + on-GPU rerank GpuHnswIndex & MultiGpuHnswIndex.",
       figure: "One C++20 engine for dense, hybrid, late-interaction & GPU",
     },
     {
       kicker: "Plugs in & serves",
-      since: "1.2",
-      title: "WAL collections, REST & frameworks",
-      text: "Crash-safe WAL-backed Collection.open(), zero-dependency epzero-serve HTTP/REST server (OpenAPI 3.0 + Bearer auth), epzero.ir TREC evaluation, and LangChain, LlamaIndex and Haystack stores.",
+      since: "1.2.1",
+      title: "WAL collections, cluster & frameworks",
+      text: "Crash-safe multi-modal Collection.open() with WAL group commit, epzero-serve HTTP/REST (OpenAPI 3.0), TLS/quorum-replicated cluster (dense + sidecars), epzero.ir TREC evaluation, and LangChain, LlamaIndex and Haystack stores.",
       figure: "Hybrid nDCG@10 0.713 on BEIR SciFact",
     },
   ];
@@ -42,7 +42,7 @@
     <div class="grid">
       {#each tiles as tile, i (tile.kicker)}
         <article class="card tile" use:reveal={i * 0.08} use:spotlight>
-          <span class="kicker">{tile.kicker} <em class:next={tile.since === "1.2"}>{tile.since}</em></span>
+          <span class="kicker">{tile.kicker} <em class:next={tile.since.startsWith("1.2")}>{tile.since}</em></span>
           <h3>{tile.title}</h3>
           <p>{tile.text}</p>
           <p class="figure num">{tile.figure}</p>
@@ -52,7 +52,7 @@
         <div>
           <span class="kicker">Open Source (MIT) · Linux · macOS · Windows · Python 3.10–3.13</span>
           <code><span aria-hidden="true">$ </span>pip install epzero</code>
-          <p class="pro-note">Need <strong>SAH-SQ4</strong>, disk-tiered <code>v7 mmap</code> + writable <code>MmapOverlay</code>, or GPU SAH-SQ4? <a href="#pro">Preview Epzero Pro 1.3 →</a></p>
+          <p class="pro-note">Need <strong>SAH-SQ4</strong>, disk-tiered <code>v7 mmap</code> + crash-safe <code>MmapOverlay</code> (embedded &amp; cluster), or GPU SAH-SQ4? <a href="#pro">Preview Epzero Pro 1.3 →</a></p>
         </div>
         <a class="btn btn-primary" href={router.href("download")}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 19h14" /></svg>

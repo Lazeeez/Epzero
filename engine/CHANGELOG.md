@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.2.1 (2026-12-08)
+
+Hardening, self-healing upkeep, GPU exact rerank, cluster TLS/quorum/sidecar replication, and benchmark-freeze release:
+
+- **CUDA GPU SQ8 + on-GPU FP16/FP32 exact rerank & Multi-GPU HNSW:** `GpuHnswIndex(use_sq8=True, rerank_on_gpu=True)`
+  performs in-kernel 4-warp exact FP16/FP32 rerank directly on the GPU over top candidates (`rerank=0` auto-sizes
+  `min(max(4*k, 32), ef)`), recovering full recall at 4× smaller GPU traversal footprint; `MultiGpuHnswIndex` shards large
+  HNSW graphs across multiple CUDA devices with parallel per-GPU search and merge.
+- **Self-healing maintenance, presets & online shift telemetry:** Added `BuildPreset` (`preset="fast" | "streaming" |
+  "high_recall"`), online `auto_shift_fallback` (enabled by default in `Index.search()`) with `Index.search_stats()` and
+  `trace()["shift_fallback"]` telemetry, and zero-knob `epzero.auto_maintain()` / `Collection.maintain()` closing the
+  `health()` → compact / retrain_nav / requantize / refine_links / recalibrate loop in place.
+- **`TextIndex` v2 & multi-modal durable `Collection.open()`:** Upgraded `TextIndex` with Unicode diacritic folding, CJK
+  bigrams, phrase search (`"exact phrase"`), prefix (`tok*`), and fuzzy Levenshtein matching (`~1`/`~2`); extended
+  `Collection.open()` to persist and recover Sparse, MultiVector, and Binary sidecars alongside Dense + BM25 + Metadata.
+- **WAL group commit & lock-free concurrency hardening:** Added real concurrent-writer WAL `GroupCommit` (`SyncMode::Batch`)
+  amortizing `fdatasync`/`FlushFileBuffers` across threads, and switched `HnswIndex::add()` neighbor wiring to bottom-up
+  (`layer = 0` first) so lock-free readers descending upper layers never observe a freshly inserted node before its layer-0
+  links are published.
+- **Cluster TLS, Bearer auth, quorum/ISR & replicated sidecars:** Wired `-node-tls-ca`, `-node-tls-server-name`, and
+  `-node-auth-token-file` into `epzero-router` (plus `--tls-ca`, `--tls-server-name`, and peer auth forwarding on
+  `epzero-node`), added configurable quorum/ISR fencing (`-min-isr`, `-strict-failover`, `--min-in-sync-replicas`), and
+  replicated `SparseIndex`, `MultiVectorIndex`, and `BinaryIndex` across shard replicas (`ReplicateSidecar`, `UpsertBinary`,
+  `SearchBinary`, and snapshot transfer in `Fetch`).
+- **Unified SIGMOD benchmark harness & zero-warning verification:** Added `bench/sigmod_harness.py` (`arrival_bias`,
+  `presets`, `shift_fallback`, `group_commit`, `gpu_hnsw` suites) and verified 0 failures, 0 skips, and 0 Epzero warnings
+  across C++20 (MSVC + CUDA), Go cluster tests, live 2-node TLS+Auth+Sidecar E2E, and Python + adapter suites.
+
 ## 1.2.0 (2026-12-07)
 
 Major engineering and feature release (backward-compatible snapshot & metadata binary formats):

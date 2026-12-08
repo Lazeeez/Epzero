@@ -12,7 +12,7 @@ version number.
 | Multi-vector index | `MultiVectorIndex.save`, `MultiVectorIndex::save` | `EPZRMVEC` | 1 |
 | Binary index | `BinaryIndex.save`, `BinaryIndex::save` | `EPZRBINX` | 1 |
 | Database | `Database` directory: `wal.log`, `CHECKPOINT` and `snapshot-<lsn>.epzero` (an index snapshot) | per record CRC32C | 1 |
-| Durable collection | `Collection.open` directory: `Database` WAL + `docs.wal` (CRC32-framed document/text/metadata journal) + atomic checkpoints | per record CRC32C / CRC32 | 1 |
+| Durable collection | `Collection.open` directory: `Database` WAL + `docs.wal` (CRC32-framed document/text/metadata/sidecar journal) + atomic checkpoints | per record CRC32C / CRC32 | 1 |
 
 The Python `ir.Collection` also has a versioned JSON manifest that groups existing index and text
 files with document IDs into a single snapshot; it does not change their native formats.
@@ -54,7 +54,7 @@ The text index's version is the last character of its magic string.
 | Version | Since | Adds |
 |---|---|---|
 | 1 | before 0.5 | k1 and b, then each live document's label, length and (term, count) pairs |
-| 2 | 0.5 | A stemmer byte after b (1: Porter). Written only by indexes that stem; version 1 files were written without stemming and load with `stemmer="none"`, so their terms still match their queries |
+| 2 | 0.5 / 1.2.1 | A stemmer byte after b (1: Porter). Written only by indexes that stem; version 1 files were written without stemming and load with `stemmer="none"`, so their terms still match their queries. Since 1.2.1, `TextIndex` also supports UTF-8 Latin/Cyrillic case-folding, overlapping CJK bigrams, positional `"phrase"` matching, `prefix*` wildcards, and bounded Damerau-Levenshtein fuzzy `term~` queries while remaining wire-compatible with v1/v2 snapshots |
 
 ## Metadata versions (`EPZRMETA`)
 

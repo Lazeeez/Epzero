@@ -214,7 +214,9 @@
         </li>
         <li>
           <b>The nodes mirror <code>epzero-node</code>.</b> Primaries forward each write to an in-sync replica before acknowledging it; a
-          lagging replica fetches what it missed; a returning ex-primary starts over from a snapshot.
+          lagging replica fetches what it missed; a returning ex-primary starts over from a snapshot. In real deployments,
+          <code>epzero-router</code> and <code>epzero-node</code> also enforce quorum writes (<code>-min-isr</code> / <code>-strict-failover</code>),
+          end-to-end TLS &amp; Bearer auth, and synchronous replication for Sparse, MultiVector, and Binary sidecars.
         </li>
         <li>
           <b>The same simulation tests the router.</b> On a virtual clock, Porcupine checks every history under crashes, partitions and

@@ -80,12 +80,27 @@ Both are fixed. Before the first fix, even primary-only reads failed the check u
    The router now (a) reads a replica only when the primary also reports it in sync, and
    (b) re-assigns such a replica, which makes it fetch what it missed.
 
+## Quorum writes, ISR fencing, TLS & multi-modal replication
+
+- **Quorum / ISR fencing:** By default (`-min-isr 0`), writes stay available with one copy down and report
+  `replicated: false`. For strict 2/2 durability (analogous to Kafka's `min.insync.replicas = 2`), pass
+  `-min-isr 1` (and optionally `-strict-failover` to refuse promoting a lagging replica) on `epzero-router`
+  and `--min-in-sync-replicas 1` on `epzero-node`, or set `"write_concern": "quorum"` per request. The
+  primary rejects writes with `FAILED_PRECONDITION` before appending to its local WAL if no in-sync replica
+  is attached, and the router surfaces `ErrInsufficientISR` (HTTP 503).
+- **Replicated multi-modal sidecars:** Sparse (`SparseIndex`), ColBERT (`MultiVectorIndex`), and 32×
+  bit-packed (`BinaryIndex`) upserts replicate synchronously from primary to replica via `ReplicateSidecar`
+  (epoch-fenced, obeying `-min-isr`) and are shipped alongside dense snapshots during replica `Fetch` catch-up.
+- **End-to-end TLS & Bearer auth:** `epzero-node` supports `--tls-cert`/`--tls-key`/`--tls-ca` and
+  `--auth-token`/`--auth-token-file` (checked on every RPC and forwarded on peer `Replicate`/`Fetch`/
+  `ReplicateSidecar` calls), paired with `-node-tls-ca`, `-node-tls-server-name`, and `-node-auth-token-file`
+  on `epzero-router`.
+
 ## Not covered
 
-- **Durability of `replicated: false` writes.** These are lost if the primary dies before its
-  replica catches up. That is by design (available, and reported to the client), not a bug.
-  Refusing writes without a live replica, like Kafka's `min.insync.replicas = 2`, would be the
-  alternative.
+- **Full N-way Raft consensus & dynamic resharding.** Each shard uses a 2-copy primary/replica topology
+  with epoch fencing, quorum/ISR enforcement, and optional `etcd` multi-router leader election; general
+  3/5-way Raft shard groups and online shard splitting/rebalancing are not implemented.
 - **Many routers.** Several routers can share one etcd cluster (`-etcd`). They all serve searches
   and writes from the shard map, which etcd pushes to them; an election picks one leader to
   health-check the nodes and fail shards over. Its changes are compare-and-swap writes fenced by

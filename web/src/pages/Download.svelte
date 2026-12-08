@@ -4,20 +4,26 @@
   import { router } from "../lib/router.svelte";
   import { spotlight } from "../lib/spotlight";
 
-  // What 1.2 adds, and what 0.4–1.1 already did. Each with the figure that backs it.
+  // What 1.2 / 1.2.1 add, and what 0.4–1.1 already did. Each with the figure that backs it.
   const NEW = "1.2";
   const features = [
     {
-      title: "Native CUDA GPU backend",
+      title: "Native CUDA GPU & Multi-GPU",
       since: "1.2",
-      text: "Optional C++ CUDA backend (EPZERO_BUILD_CUDA=AUTO|ON): GpuIndex FP32/FP16 Tensor-Core GEMM exact search, GpuHnswIndex warp-cooperative graph traversal, zero-rebuild Index.to_gpu(), and cuBLAS PCA/exact-kNN offload.",
-      figure: "Builds cleanly CPU-only or with CUDA Toolkit + cuBLAS",
+      text: "Optional C++ CUDA backend (EPZERO_BUILD_CUDA=AUTO|ON): GpuIndex FP32/FP16 Tensor-Core GEMM exact search, GpuHnswIndex with 4× SQ8 + on-GPU FP16/FP32 exact rerank, MultiGpuHnswIndex sharding, zero-rebuild Index.to_gpu(), and cuBLAS PCA/exact-kNN offload.",
+      figure: "Single-GPU & Multi-GPU HNSW with on-GPU exact top-K rerank",
     },
     {
-      title: "Sparse, ColBERT, Binary & Int8",
+      title: "Self-healing upkeep & presets",
       since: "1.2",
-      text: "Native SparseIndex (Block-Max WAND for SPLADE/BGE-M3/BM42), MultiVectorIndex (ColBERT/ColPali MaxSim in FP32 or 4× SQ8), BinaryIndex (32× bit-packed Hamming HNSW with hardware POPCNT), and direct Index.add_int8().",
-      figure: "Dense + BM25 + Sparse + ColBERT + Binary in one engine",
+      text: "BuildPreset (fast, streaming, high_recall), online auto_shift_fallback with search_stats() telemetry for out-of-distribution queries, and zero-knob epzero.auto_maintain() / Collection.maintain() closing the health() → repair loop in place.",
+      figure: "Presets + online shift rescue + one-call self-healing",
+    },
+    {
+      title: "Sparse, ColBERT, Binary & Text v2",
+      since: "1.2",
+      text: "Native SparseIndex (Block-Max WAND for SPLADE/BGE-M3/BM42), MultiVectorIndex (ColBERT/ColPali MaxSim in FP32 or 4× SQ8), BinaryIndex (32× POPCNT HNSW), TextIndex v2 (Unicode folding, CJK bigrams, phrases, prefix, fuzzy), and Index.add_int8().",
+      figure: "Dense + BM25 v2 + Sparse + ColBERT + Binary in one engine",
     },
     {
       title: "Metadata v2 & payload links",
@@ -32,15 +38,15 @@
       figure: "~7.5× RAM reduction in 4-bit RaBitQ compressed-only mode",
     },
     {
-      title: "WAL collections & REST server",
+      title: "Multi-modal WAL & REST server",
       since: "1.2",
-      text: "Crash-safe WAL-backed Collection.open() (Database CRC32C WAL + CRC32 docs.wal + atomic checkpoint) plus the zero-dependency epzero-serve / EpzeroServer HTTP/REST server with OpenAPI 3.0 and Bearer auth.",
+      text: "Crash-safe multi-modal Collection.open() (Database CRC32C WAL with batched group commit + docs.wal + Sparse/ColBERT/Binary persistence) plus the zero-dependency epzero-serve / EpzeroServer HTTP/REST server with OpenAPI 3.0 and Bearer auth.",
       figure: "epzero-serve --data-dir ./col --port 8080 --auth-token …",
     },
     {
-      title: "ARMv8.2 SDOT & upgraded cluster",
+      title: "ARMv8.2 SDOT & hardened cluster",
       since: "1.2",
-      text: "Runtime-dispatched ARMv8.2 SDOT (vdotq_s32) integer SQ8/SQ4 kernels for Graviton/Ampere/Apple Silicon, and epzero-node flags for --quantization (sq8/rabitq), --auth-token, and --tls-cert/--tls-key.",
+      text: "Runtime-dispatched ARMv8.2 SDOT (vdotq_s32) SQ8/SQ4 kernels plus end-to-end TLS & Bearer auth between epzero-router and epzero-node, quorum writes (-min-isr, -strict-failover), and replicated Dense, Sparse, MultiVector & Binary sidecars.",
       figure: "AVX-512 · AVX2/VNNI · NEON/SDOT · CUDA · WASM SIMD128",
     },
     {
@@ -167,6 +173,7 @@ labels, distances = index.search(queries, k=10)      # at the effort calibrated 
 print(index.plan)                                    # every choice, and why
 
 index = epzero.build(vectors, metric="cosine", recall=0.99)          # another target
+index = epzero.build(vectors, metric="cosine", preset="streaming")   # fast | streaming | high_recall
 index = epzero.build(vectors, metric="cosine", queries=my_queries)   # calibrate on real queries
 index.save("my.epz")                                 # the settings travel with the index
 index = epzero.Index.load("my.epz")`,
@@ -174,13 +181,14 @@ index = epzero.Index.load("my.epz")`,
     {
       id: "upkeep",
       name: "Keep it accurate",
-      since: "0.5",
-      note: "An index keeps changing after the build. health() says what it needs, in plain words; each fix runs in place.",
-      code: `print(index.health())                 # growth, deletes, code drift, fit of the directions, advice
-print(index.check_queries(queries))   # do these queries look like the data?
-index.recalibrate(queries)            # re-measure the beam width on real queries
-index.requantize()                    # refit the 8-bit codes after drift, reconnect the graph
-index.add(new_vectors)                # grows in place past its capacity`,
+      since: "1.2",
+      note: "An index keeps changing after the build. health() reports drift or churn, search_stats() tracks online shift fallbacks, and auto_maintain() runs only the repairs needed in place.",
+      code: `print(index.health())                                # growth, deletes, code drift, fit of the directions, advice
+labels, dists, stats = index.search_stats(queries, k=10)
+print(stats["shift_fallback_rate"])                  # online OOD shift rescue rate (auto_shift_fallback=True)
+report = epzero.auto_maintain(index, queries=queries)  # zero-knob closed-loop upkeep (compact / retrain / recalibrate)
+print(report.actions_taken)
+index.add(new_vectors)                               # grows in place past its capacity`,
     },
     {
       id: "growing",
@@ -218,17 +226,17 @@ b_labels, b_dists = binary.search_float(queries, k=10)`,
       id: "gpu",
       name: "CUDA GPU",
       since: "1.2",
-      note: "Optional native CUDA C++ backend (build with -DEPZERO_BUILD_CUDA=ON): FP32/FP16 Tensor-Core exact search, warp-cooperative GPU HNSW, zero-rebuild CPU-to-GPU transfer, and cuBLAS PCA/exact-kNN offload.",
+      note: "Optional native CUDA C++ backend (build with -DEPZERO_BUILD_CUDA=ON): FP32/FP16 Tensor-Core exact search, SQ8 + on-GPU FP16/FP32 exact-rerank GPU HNSW, MultiGpuHnswIndex, zero-rebuild CPU-to-GPU transfer, and cuBLAS PCA/exact-kNN offload.",
       code: `import epzero
 
-if epzero.cuda_available():
+if epzero.gpu_available():
     # Exact batched search on Tensor Cores (FP16 or FP32)
-    flat_gpu = epzero.GpuIndex(dim=768, metric="cosine", fp16=True)
+    flat_gpu = epzero.GpuIndex(dim=768, metric="cosine", use_fp16=True)
     flat_gpu.add(vectors)
     labels, dists = flat_gpu.search(queries, k=10)
 
-    # Or move an existing CPU HNSW graph straight to the GPU (no rebuild)
-    gpu_hnsw = index.to_gpu()
+    # Or move an existing CPU HNSW graph straight to the GPU (4x SQ8 + on-GPU FP16 exact rerank)
+    gpu_hnsw = index.to_gpu(use_sq8=True, rerank_on_gpu=True)
     labels, dists = gpu_hnsw.search(queries, k=10, ef=64)`,
     },
     {
@@ -249,18 +257,19 @@ allowed = meta.select({"$and": [
     {"title": {"$contains": "epzero", "$icase": True}},
 ]})
 labels, distances = index.search(queries, k=10, filter=index.filter(allowed))
-index.build_payload_links({"en": en_labels, "de": de_labels})  # shortcut edges for selective filters`,
+index.build_payload_links([en_labels, de_labels])              # shortcut edges for selective filters`,
     },
     {
       id: "durable-rest",
       name: "WAL & REST",
       since: "1.2",
-      note: "Crash-safe WAL-backed collections (Database CRC32C WAL + docs.wal) and a zero-dependency HTTP/REST server with OpenAPI 3.0 and Bearer token authentication.",
+      note: "Crash-safe multi-modal WAL-backed collections (Database CRC32C WAL with group commit + docs.wal + Sparse/ColBERT/Binary persistence) and a zero-dependency HTTP/REST server with OpenAPI 3.0 and Bearer token authentication.",
       code: `import epzero
 
-# Crash-safe WAL-backed collection (dense + BM25 + metadata)
-col = epzero.Collection.open("./my_collection", dim=768, text=True)
-col.upsert(["doc-1"], vectors[:1], texts=["hello world"], metadata=[{"lang": "en"}])
+# Crash-safe multi-modal WAL-backed collection (dense + BM25 + sparse + multivector + binary)
+col = epzero.Collection.open("./my_collection", dim=768, text=True, sparse=True)
+col.add(["doc-1"], vectors[:1], texts=["hello world"], metadatas=[{"lang": "en"}])
+col.maintain()                                 # zero-knob health check + in-place upkeep
 col.checkpoint()
 
 # Start the zero-dependency REST server from Python or CLI:
@@ -498,8 +507,9 @@ epzero-collection prune ./documents --keep 2 --apply`,
         <h3>Epzero</h3>
         <p>
           Full C++20 HNSW engine with 8-bit &amp; 4-bit SQ8/RaBitQ quantization, principal-direction walk, <code>epzero.build</code>
-          auto-configuration, Recall Guard, multi-modal Sparse / ColBERT / Binary / Int8, Metadata v2 + payload links, optional CUDA
-          GPU backend, WAL-backed <code>Collection.open()</code>, <code>epzero-serve</code> REST API, <code>epzero.ir</code>, and
+          presets &amp; <code>auto_maintain()</code>, online <code>auto_shift_fallback</code>, Recall Guard, multi-modal Sparse / ColBERT /
+          Binary / Text v2 / Int8, Metadata v2 + payload links, CUDA GPU (SQ8 + on-GPU rerank &amp; Multi-GPU), WAL group-commit
+          <code>Collection.open()</code>, TLS/quorum cluster, <code>epzero-serve</code> REST API, <code>epzero.ir</code>, and
           LangChain / LlamaIndex / Haystack stores.
         </p>
         <div class="edition-cta">
@@ -513,9 +523,10 @@ epzero-collection prune ./documents --keep 2 --apply`,
         <h3>Epzero Pro</h3>
         <p>
           Everything in Epzero 1.2.1 plus our proprietary <strong>SAH-SQ4</strong> coupled subspace-rotated 4-bit traversal engine,
-          single-file disk-tiered <code>v7 mmap</code> with batched async OS prefetch, writable RAM delta <code>MmapOverlay</code>
-          with atomic flush, CUDA GPU SAH-SQ4 training/bridging, C++ automatic 4-bit/8-bit fallback (<code>measure_quantization</code>),
-          and <code>epzero-node --quantization sah4</code>—drop-in compatible with the <code>epzero</code> Python API.
+          single-file disk-tiered <code>v7 mmap</code> with batched async OS prefetch, crash-safe writable RAM delta <code>MmapOverlay</code>
+          (<code>overlay.wal</code> + atomic <code>flush_to_v7</code> + <code>epzero-node --mmap-overlay</code>), CUDA GPU SAH-SQ4
+          training/bridging, C++ automatic 4-bit/8-bit fallback (<code>measure_quantization</code>), and
+          <code>epzero-node --quantization sah4</code>—drop-in compatible with the <code>epzero</code> Python API.
         </p>
         <p class="edition-stats num">
           First Xeon Gold 6226 pass (early SAH-SQ4 vs 1.0): 1.06–1.20× on text, 1.61–1.89× on COCO/LAION text→image (6/11 wins;
