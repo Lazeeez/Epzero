@@ -26,15 +26,17 @@ mkdir -p "$OUT"
 
 [ -x "$VENV/bin/python" ] || { echo "Run first on login node: bash scripts/pace/bench-env.sh"; exit 1; }
 
-exec 9>"$VENV/.install.lock"
-flock 9
-"$VENV/bin/pip" install --quiet --no-deps --force-reinstall "$EPZERO_ROOT/engine"
-flock -u 9
-
 LOCAL_ROOT="${SLURM_TMPDIR:-${TMPDIR:-/tmp}}"
 WORKDIR="${LOCAL_ROOT:?}/epzero-sigmod-${SLURM_JOB_ID:?}"
-mkdir -p "$WORKDIR"
+mkdir -p "$WORKDIR/pkgs" "$WORKDIR/engine-src"
 trap 'rm -rf "${WORKDIR:?}"' EXIT
+
+cp -a "$EPZERO_ROOT/engine/CMakeLists.txt" "$EPZERO_ROOT/engine/pyproject.toml" \
+      "$EPZERO_ROOT/engine/LICENSE" "$EPZERO_ROOT/engine/src" \
+      "$EPZERO_ROOT/engine/include" "$EPZERO_ROOT/engine/python" \
+      "$EPZERO_ROOT/engine/tools" "$WORKDIR/engine-src/"
+"$VENV/bin/pip" install --quiet --no-deps --upgrade --target "$WORKDIR/pkgs" "$WORKDIR/engine-src"
+rm -rf "$WORKDIR/engine-src"
 
 DATASET_ARG="synthetic"
 if [ -n "${DATASET:-}" ]; then
@@ -57,7 +59,7 @@ echo "== Epzero OSS 1.2.1 SIGMOD CPU suites ($SUITES) on $HW ($(nproc) cores)"
 lscpu > "$OUT/lscpu.txt" 2>/dev/null || true
 for suite in ${SUITES//,/ }; do
   echo "-- running suite: $suite"
-  numactl --cpunodebind=0 --membind=0 \
+  PYTHONPATH="$WORKDIR/pkgs" numactl --cpunodebind=0 --membind=0 \
     "$VENV/bin/python" bench/sigmod_harness.py run \
       --suite "$suite" \
       --dataset "$DATASET_ARG" \
@@ -69,5 +71,5 @@ for suite in ${SUITES//,/ }; do
       --out "$OUT"
 done
 
-"$VENV/bin/python" bench/sigmod_harness.py report --in "$OUT" --out "$OUT/tables"
+PYTHONPATH="$WORKDIR/pkgs" "$VENV/bin/python" bench/sigmod_harness.py report --in "$OUT" --out "$OUT/tables"
 echo "== Done: $OUT"
