@@ -55,16 +55,19 @@ fi
 
 echo "== Epzero OSS 1.2.1 SIGMOD CPU suites ($SUITES) on $HW ($(nproc) cores)"
 lscpu > "$OUT/lscpu.txt" 2>/dev/null || true
-numactl --cpunodebind=0 --membind=0 \
-  "$VENV/bin/python" bench/sigmod_harness.py run \
-    --suite "$SUITES" \
-    --dataset "$DATASET_ARG" \
-    --n "${N:-50000}" \
-    --dim "${DIM:-256}" \
-    --queries "${QUERIES:-200}" \
-    --k "${K:-10}" \
-    --threads "$(nproc)" \
-    --out "$OUT"
+for suite in ${SUITES//,/ }; do
+  echo "-- running suite: $suite"
+  numactl --cpunodebind=0 --membind=0 \
+    "$VENV/bin/python" bench/sigmod_harness.py run \
+      --suite "$suite" \
+      --dataset "$DATASET_ARG" \
+      --n "${N:-50000}" \
+      --dim "${DIM:-256}" \
+      --queries "${QUERIES:-200}" \
+      --k "${K:-10}" \
+      --threads "$(nproc)" \
+      --out "$OUT"
+done
 
 "$VENV/bin/python" bench/sigmod_harness.py report --in "$OUT" --out "$OUT/tables"
 echo "== Done: $OUT"
