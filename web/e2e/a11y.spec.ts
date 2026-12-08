@@ -79,7 +79,7 @@ for (const theme of ["dark", "light"]) {
     await scan(page, "cluster");
 
     await page.goto("download");
-    await expect(page.getByRole("tab")).toHaveCount(10);
+    await expect(page.getByRole("tab")).toHaveCount(13);
     await page.evaluate(() => document.querySelectorAll("[data-reveal]").forEach((el) => el.classList.add("revealed")));
     await page.waitForTimeout(1200);
     await scan(page, "download");

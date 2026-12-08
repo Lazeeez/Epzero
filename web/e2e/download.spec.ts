@@ -17,15 +17,17 @@ test("download page: reached from the header, code for every workflow, copyable"
 
   // The code tabs: by click and by arrow keys.
   const tabs = page.getByRole("tab");
-  await expect(tabs).toHaveCount(10);
+  await expect(tabs).toHaveCount(13);
   await expect(page.getByRole("tabpanel")).toContainText("epzero.build(vectors");
   await page.getByRole("tab", { name: /Keep it accurate/ }).click();
-  await expect(page.getByRole("tabpanel")).toContainText("index.requantize()");
+  await expect(page.getByRole("tabpanel")).toContainText("epzero.auto_maintain(index");
   await page.keyboard.press("ArrowRight");
   await expect(page.getByRole("tab", { name: /Keep growing/ })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByRole("tabpanel")).toContainText("refine_links(ef=100, first=first)");
   await page.keyboard.press("ArrowRight");
-  await expect(page.getByRole("tab", { name: /Metadata filters/ })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: /Multi-modal/ })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tabpanel")).toContainText("epzero.SparseIndex()");
+  await page.getByRole("tab", { name: /Metadata v2/ }).click();
   await expect(page.getByRole("tabpanel")).toContainText("meta.select(");
   await page.getByRole("tab", { name: /Evaluate retrieval/ }).click();
   await expect(page.getByRole("tabpanel")).toContainText("ir.evaluate(run, qrels)");

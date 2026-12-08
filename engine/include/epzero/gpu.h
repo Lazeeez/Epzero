@@ -76,7 +76,6 @@ class GpuIndex {
   std::size_t dim() const noexcept;
   Metric metric() const noexcept;
   bool use_fp16() const noexcept;
-  bool use_sq8() const noexcept;
   int device_id() const noexcept;
   std::size_t vram_bytes() const noexcept;
 

@@ -374,7 +374,7 @@ void Database::apply_record(const LogRecord& record) {
 void Database::submit_group_write(PendingWrite& req) {
   std::unique_lock qlock(gc_mutex_);
   gc_queue_.push_back(&req);
-  gc_cv_.wait(qlock, [&] { return req.done || gc_queue_.front() == &req; });
+  gc_cv_.wait(qlock, [&] { return req.done || (!gc_queue_.empty() && gc_queue_.front() == &req); });
   if (req.done) {
     qlock.unlock();
     if (req.error) std::rethrow_exception(req.error);
@@ -471,9 +471,13 @@ void Database::submit_group_write(PendingWrite& req) {
         }
         ensure_capacity(logged.size());
         std::shared_lock shared(index_lock_);
+#ifdef __EMSCRIPTEN__
+        for (PendingWrite* p : logged) index_->add(p->label, p->result.vector.data());
+#else
         parallel_for(0, logged.size(), 0, [&](std::size_t i) {
           index_->add(logged[i]->label, logged[i]->result.vector.data());
         });
+#endif
       } else {
         for (PendingWrite* p : logged) apply_record(p->result);
       }

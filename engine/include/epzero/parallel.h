@@ -176,7 +176,52 @@ void parallel_for(std::size_t begin, std::size_t end, std::size_t threads, Fn fn
     for (std::size_t i = begin; i < end; ++i) fn(i);
     return;
   }
+#ifdef __EMSCRIPTEN__
+  // Emscripten uses a fixed-size Web Worker pthread pool (-sPTHREAD_POOL_SIZE) and already pools
+  // underlying workers internally. Pinning persistent std::threads in a static singleton starves
+  // other callers (compute_ground_truth, RecallGuard, concurrent tests) and deadlocks. Spawn and
+  // join per call instead, with a thread-local guard so nested calls run inline.
+  thread_local bool in_wasm_worker = false;
+  if (in_wasm_worker) {
+    for (std::size_t i = begin; i < end; ++i) fn(i);
+    return;
+  }
+  std::atomic<std::size_t> next{begin};
+  std::exception_ptr error;
+  std::mutex error_lock;
+  auto worker = [&] {
+    in_wasm_worker = true;
+    while (true) {
+      const std::size_t cur = next.load(std::memory_order_relaxed);
+      if (cur >= end) break;
+      const std::size_t rem = end - cur;
+      const std::size_t chunk = std::max<std::size_t>(1, rem / (threads * 4));
+      const std::size_t start = next.fetch_add(chunk, std::memory_order_relaxed);
+      if (start >= end) break;
+      const std::size_t stop = std::min(end, start + chunk);
+      for (std::size_t i = start; i < stop; ++i) {
+        try {
+          fn(i);
+        } catch (...) {
+          std::lock_guard lock(error_lock);
+          if (!error) error = std::current_exception();
+          next.store(end, std::memory_order_relaxed);
+          in_wasm_worker = false;
+          return;
+        }
+      }
+    }
+    in_wasm_worker = false;
+  };
+  std::vector<std::thread> pool;
+  pool.reserve(threads - 1);
+  for (std::size_t t = 1; t < threads; ++t) pool.emplace_back(worker);
+  worker();
+  for (auto& t : pool) t.join();
+  if (error) std::rethrow_exception(error);
+#else
   detail::ParallelPool::instance().run(begin, end, threads, fn);
+#endif
 }
 
 }  // namespace epzero
