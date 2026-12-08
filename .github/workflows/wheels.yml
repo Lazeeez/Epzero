@@ -6,7 +6,9 @@ name: wheels
 # trusted publishing: no token is stored anywhere.
 on:
   push:
-    tags: ["v*"]
+    tags:
+      - "v*"
+      - "!*-bench-freeze"
   workflow_dispatch:
 
 jobs:
