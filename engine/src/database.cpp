@@ -384,7 +384,7 @@ void Database::submit_group_write(PendingWrite& req) {
   // Leader: release gc_mutex_ before taking write_lock_ (we remain at gc_queue_.front(),
   // so no other thread can elect itself leader while concurrently arriving writers enqueue behind us).
   qlock.unlock();
-  std::lock_guard wlock(write_lock_);
+  std::unique_lock wlock(write_lock_);
   qlock.lock();
   const std::size_t limit = std::max<std::size_t>(1, options_.group_commit_max_batch);
   std::vector<PendingWrite*> batch;
@@ -494,6 +494,7 @@ void Database::submit_group_write(PendingWrite& req) {
   qlock.lock();
   for (PendingWrite* p : batch) p->done = true;
   qlock.unlock();
+  wlock.unlock();
   gc_cv_.notify_all();
   if (req.error) std::rethrow_exception(req.error);
 }

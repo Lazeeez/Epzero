@@ -488,6 +488,29 @@ TEST_F(DatabaseTest, ConcurrentGroupCommitCoalescesFsyncsAndIsolatesErrors) {
   opts.auto_grow = true;
   opts.group_commit = true;
   opts.group_commit_max_batch = 32;
+#ifdef __EMSCRIPTEN__
+  // Emscripten NODERAWFS proxies write()/fsync() from worker pthreads synchronously to the main
+  // thread, which deadlocks while main() is blocked in std::thread::join() without PROXY_TO_PTHREAD.
+  // Exercise the group-commit path and NaN error isolation on the main thread in WASM.
+  constexpr std::size_t kTotalValid = 40;
+  {
+    auto db = Database::open(dir_.string(), params(/*max_elements=*/16), opts);
+    for (std::size_t i = 0; i < kTotalValid; ++i) {
+      const LogRecord rec = db->upsert(i, row(i));
+      EXPECT_EQ(rec.label, i);
+      EXPECT_GT(rec.lsn, 0u);
+    }
+    std::vector<float> bad(kDim, std::numeric_limits<float>::quiet_NaN());
+    EXPECT_THROW((void)db->upsert(999'000, bad.data()), std::invalid_argument);
+    EXPECT_EQ(db->size(), kTotalValid);
+    EXPECT_EQ(db->last_lsn(), kTotalValid);
+    EXPECT_EQ(db->fsync_count(), kTotalValid);
+  }
+  auto reopened = Database::open(dir_.string(), params(/*max_elements=*/16), opts);
+  EXPECT_EQ(reopened->size(), kTotalValid);
+  EXPECT_EQ(reopened->recovery().replayed, kTotalValid);
+  EXPECT_EQ(reopened->recovery().truncated_bytes, 0u);
+#else
   constexpr std::size_t kThreads = 8;
   constexpr std::size_t kPerThread = 20;
   constexpr std::size_t kTotalValid = kThreads * kPerThread;
@@ -526,6 +549,7 @@ TEST_F(DatabaseTest, ConcurrentGroupCommitCoalescesFsyncsAndIsolatesErrors) {
   EXPECT_EQ(reopened->size(), kTotalValid);
   EXPECT_EQ(reopened->recovery().replayed, kTotalValid);
   EXPECT_EQ(reopened->recovery().truncated_bytes, 0u);
+#endif
 }
 
 }  // namespace
