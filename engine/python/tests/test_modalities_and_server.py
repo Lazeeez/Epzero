@@ -215,7 +215,7 @@ def test_http_rest_server_end_to_end(tmp_path):
         st, _ = _http_json(f"{srv.url}/collections/docs/compact", method="POST", api_key=api_key)
         assert st == 200
 
-    # Reopen server from same data dir to verify persistence across restarts, /metrics, body limit, and sidecar WAL crash recovery.
+    # Reopen the server and exercise metrics, the body limit and multimodal recovery.
     with EpzeroServer(str(tmp_path / "srv"), host="127.0.0.1", port=0, auth_token=api_key, max_body_bytes=4096) as srv2:
         st, info = _http_json(f"{srv2.url}/collections/docs", api_key=api_key)
         assert st == 200 and info["count"] == 2 and info["has_sparse"] and info["has_multivector"]
@@ -236,7 +236,7 @@ def test_http_rest_server_end_to_end(tmp_path):
             )
         assert exc.value.code == 413
 
-        # Upsert a 3rd doc with sparse + multivector and simulate crash BEFORE save_sidecars()
+        # The third document has no checkpoint. All three modalities must replay together.
         st, up3 = _http_json(
             f"{srv2.url}/collections/docs/upsert",
             method="POST",
@@ -250,19 +250,13 @@ def test_http_rest_server_end_to_end(tmp_path):
             },
         )
         assert st == 200 and up3["count"] == 3
-        # Simulate sudden process crash: close underlying handles WITHOUT calling save_sidecars(),
-        # then append a torn tail record to sidecars.wal.
-        bundle = srv2.registry.get("docs")
-        wal_path = tmp_path / "srv" / "docs" / "sidecars.wal"
-        assert wal_path.exists() and wal_path.stat().st_size > 0
-        bundle.sidecar_wal.close()
-        bundle.collection.close()
-        srv2.registry._bundles.clear()
-        with open(wal_path, "ab") as f:
-            f.write(b"\xff\x00\x00\x00\xde\xad")  # torn tail bytes
+    wal_path = tmp_path / "srv" / "docs" / "docs.wal"
+    assert wal_path.stat().st_size > 0
+    with wal_path.open("ab") as f:
+        f.write(b"\xff\x00\x00\x00\xde\xad")
 
-    # Reopen after simulated crash: sidecars.wal must replay d3 sparse + multivector cleanly!
     with EpzeroServer(str(tmp_path / "srv"), host="127.0.0.1", port=0, api_key=api_key) as srv3:
+        assert srv3.registry.get("docs").collection.recovery["docs_truncated_bytes"] == 6
         st, sres = _http_json(
             f"{srv3.url}/collections/docs/search",
             method="POST",

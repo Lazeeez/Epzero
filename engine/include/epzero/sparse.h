@@ -48,6 +48,7 @@ class SparseIndex {
 
   std::size_t size() const;
   bool contains(std::uint64_t label) const;
+  std::vector<std::uint64_t> live_labels() const;
 
   struct StorageStats {
     std::size_t documents = 0;

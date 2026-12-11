@@ -464,6 +464,14 @@ std::size_t MultiVectorIndex::total_tokens() const {
   return total_tokens_;
 }
 
+std::vector<std::uint64_t> MultiVectorIndex::live_labels() const {
+  std::shared_lock lock(lock_);
+  std::vector<std::uint64_t> labels;
+  labels.reserve(docs_.size());
+  for (const auto& [label, doc] : docs_) labels.push_back(label);
+  return labels;
+}
+
 bool MultiVectorIndex::contains(std::uint64_t label) const {
   std::shared_lock lock(lock_);
   return docs_.contains(label);

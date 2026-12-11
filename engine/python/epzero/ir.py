@@ -43,6 +43,8 @@ def _parse_sparse_item(item) -> tuple[np.ndarray, np.ndarray]:
         val = np.ascontiguousarray(raw_val, dtype=np.float32)
     if idx.ndim != 1 or val.ndim != 1 or len(idx) != len(val):
         raise ValueError("each sparse vector must have 1-D indices and values of equal length")
+    if not np.isfinite(val).all():
+        raise ValueError("sparse vector weights must be finite")
     return idx, val
 
 
@@ -68,6 +70,7 @@ def _serialized(method):
     @wraps(method)
     def call(self, *args, **kwargs):
         with self._lock:
+            self._check_open()
             return method(self, *args, **kwargs)
     return call
 
@@ -99,6 +102,17 @@ def _write_json_atomically(path: str, payload: dict) -> None:
     _sync_directory(os.path.dirname(path) or ".")
 
 
+def _save_native_snapshot(index, path: str) -> None:
+    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
+    try:
+        index.save(tmp)
+        _sync_file(tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def _frame_wal_record(payload: dict) -> bytes:
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     crc = zlib.crc32(raw) & 0xFFFFFFFF
@@ -123,13 +137,33 @@ def _read_wal_records(path: str) -> tuple[list[dict], int, int]:
             break
         try:
             obj = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            break
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"invalid JSON in checksummed journal record at byte {pos}") from exc
         if not isinstance(obj, dict):
-            break
+            raise ValueError(f"invalid checksummed journal record at byte {pos}")
         records.append(obj)
         pos += 8 + length
     return records, pos, n - pos
+
+
+def _check_add_record(rec: dict) -> None:
+    seq = rec["seq"]
+    if rec.get("version", 1) not in (1, 2):
+        raise ValueError(f"unknown document add version at sequence {seq}")
+    ids = rec["ids"]
+    if not isinstance(ids, list) or any(not isinstance(doc, str) for doc in ids) or len(set(ids)) != len(ids):
+        raise ValueError(f"invalid document ids at sequence {seq}")
+    for labels in (rec["labels"], rec.get("replaced", [])):
+        if (not isinstance(labels, list)
+                or any(type(label) is not int or not 0 <= label < collection_ids.LABEL_LIMIT for label in labels)
+                or len(set(labels)) != len(labels)):
+            raise ValueError(f"invalid document labels at sequence {seq}")
+    for key in ("labels", "texts", "metadatas", "sparse_vectors", "multivectors"):
+        values = rec.get(key)
+        if values is not None and (not isinstance(values, list) or len(values) != len(ids)):
+            raise ValueError(f"inconsistent {key} batch at sequence {seq}")
+    if any(not isinstance(row, dict) for row in (rec.get("metadatas") or [])):
+        raise ValueError(f"invalid metadata rows at sequence {seq}")
 
 
 class Collection:
@@ -158,6 +192,7 @@ class Collection:
         self._wal_fd: int | None = None
         self._wal_seq: int = 0
         self._wal_bytes: int = 0
+        self._needs_reopen = False
         self._checkpoint_bytes: int = 0
         self._wal_sync: str = "always"
         self._lock_stream = None
@@ -169,6 +204,12 @@ class Collection:
     def is_durable(self) -> bool:
         return self._durable_dir is not None
 
+    def _check_open(self) -> None:
+        if self.is_durable and self._wal_fd is None:
+            raise RuntimeError("durable Collection is closed")
+        if self._needs_reopen:
+            raise OSError("close and reopen the collection to recover its document journal")
+
     @property
     def recovery(self) -> dict | None:
         return None if self._recovery is None else dict(self._recovery)
@@ -179,18 +220,25 @@ class Collection:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
-    @_serialized
     def close(self) -> None:
-        if self._wal_fd is not None:
+        with self._lock:
             try:
-                os.fsync(self._wal_fd)
-            except OSError:
-                pass
-            os.close(self._wal_fd)
-            self._wal_fd = None
-        if self._lock_stream is not None:
-            snapshots.release_exclusive_lock(self._lock_stream)
-            self._lock_stream = None
+                if self._wal_fd is not None:
+                    try:
+                        if self._wal_sync != "always":
+                            self.index.flush()
+                        os.fsync(self._wal_fd)
+                    finally:
+                        os.close(self._wal_fd)
+                        self._wal_fd = None
+            finally:
+                # Drop our native handle before releasing the writer lock. On Windows its
+                # open vector journal otherwise prevents moving or deleting a closed folder.
+                if self.is_durable:
+                    self.index = None
+                if self._lock_stream is not None:
+                    snapshots.release_exclusive_lock(self._lock_stream)
+                    self._lock_stream = None
 
     def __del__(self) -> None:
         fd = getattr(self, "_wal_fd", None)
@@ -208,6 +256,7 @@ class Collection:
     @classmethod
     def open(cls, folder: str, *, dim: int | None = None, metric: str = "cosine", text: bool = False,
              sparse: bool = False, multivector_dim: int = 0, multivector_sq8: bool = False, binary: bool = False,
+             multivector_metric: str | None = None,
              sync: str = "always", checkpoint_mb: float = 256.0, quantization: str = "none",
              max_elements: int = 65_536, M: int = 16, ef_construction: int = 200,
              lock: bool = True, **db_kwargs) -> Collection:
@@ -222,6 +271,7 @@ class Collection:
         root = os.fspath(folder)
         os.makedirs(root, exist_ok=True)
         lock_stream = snapshots.acquire_exclusive_lock(root, create=True) if lock else None
+        col = None
         try:
             meta_path = os.path.join(root, "durable.json")
             vec_dir = os.path.join(root, "vectors")
@@ -243,21 +293,47 @@ class Collection:
                 sparse = bool(cfg.get("sparse", False))
                 multivector_dim = int(cfg.get("multivector_dim", 0))
                 multivector_sq8 = bool(cfg.get("multivector_sq8", False))
+                multivector_metric = cfg.get("multivector_metric", metric)
                 binary = bool(cfg.get("binary", False))
                 checkpoint_seq = int(cfg.get("checkpoint_seq", 0))
+                has_checkpoint = checkpoint_seq > 0 or cfg.get("has_checkpoint", False)
+                required = []
+                if has_checkpoint:
+                    required.extend((docs_snap, meta_snap, wal_path, os.path.join(vec_dir, "CHECKPOINT")))
+                    if text:
+                        required.append(text_snap)
+                    if binary:
+                        required.append(bin_snap)
+                if has_checkpoint or cfg.get("imported_server_sidecars"):
+                    if sparse:
+                        required.append(sparse_snap)
+                    if multivector_dim:
+                        required.append(mv_snap)
+                if os.path.isfile(wal_path):
+                    required.append(os.path.join(vec_dir, "wal.log"))
+                for path in required:
+                    if not os.path.isfile(path):
+                        raise ValueError(f"incomplete durable collection, missing {os.path.relpath(path, root)}")
             else:
                 if dim is None or dim < 1:
                     raise ValueError("dim must be a positive integer when creating a new durable Collection")
-                _write_json_atomically(meta_path, {
-                    "version": 1, "dim": int(dim), "metric": metric, "text": bool(text),
+                cfg = {
+                    "version": 1, "dim": int(dim), "metric": metric, "text": bool(text), "has_checkpoint": False,
                     "sparse": bool(sparse), "multivector_dim": int(multivector_dim),
                     "multivector_sq8": bool(multivector_sq8), "binary": bool(binary), "checkpoint_seq": 0,
-                })
+                    "multivector_metric": multivector_metric or metric,
+                }
+                _write_json_atomically(meta_path, cfg)
 
             db_kwargs.setdefault("auto_grow", True)
             db = Database.open(vec_dir, dim=dim, metric=metric, max_elements=max_elements, M=M,
                                ef_construction=ef_construction, quantization=quantization, sync=sync,
                                checkpoint_mb=checkpoint_mb, **db_kwargs)
+            # A completed snapshot-to-durable conversion can have an empty initial journal.
+            # Losing the journal of an incremental collection is a different recovery case.
+            if (not os.path.isfile(wal_path) and len(db)
+                    and (not os.path.isfile(docs_snap) or db.recovery()["replayed"])):
+                raise ValueError("incomplete durable collection, missing docs.wal for stored vectors")
 
             txt = TextIndex.load(text_snap) if (text and os.path.exists(text_snap)) else (TextIndex() if text else None)
             md = Metadata.load(meta_snap) if os.path.exists(meta_snap) else Metadata()
@@ -265,7 +341,7 @@ class Collection:
             mv = None
             if multivector_dim > 0:
                 mv = MultiVectorIndex.load(mv_snap) if os.path.exists(mv_snap) else MultiVectorIndex(
-                    dim=multivector_dim, metric=metric, quantize_sq8=multivector_sq8
+                    dim=multivector_dim, metric=multivector_metric or metric, quantize_sq8=multivector_sq8
                 )
             bn = BinaryIndex.load(bin_snap) if (binary and os.path.exists(bin_snap)) else (BinaryIndex(dim_bits=int(dim)) if binary else None)
             if os.path.exists(docs_snap):
@@ -282,46 +358,56 @@ class Collection:
             col._wal_sync = sync
             col._wal_seq = checkpoint_seq
             col._checkpoint_bytes = int(checkpoint_mb * (1 << 20)) if checkpoint_mb > 0 else 0
-            col._lock_stream = lock_stream
-
             records, valid_bytes, truncated = _read_wal_records(wal_path)
             replayed = 0
+            rejected_legacy_adds = 0
+            retired = set()
+            preserved = set()
             for rec in records:
-                seq = int(rec.get("seq", 0))
+                seq = rec.get("seq")
+                if type(seq) is not int or seq < 1:
+                    raise ValueError("missing or invalid document journal sequence")
                 if seq <= checkpoint_seq:
                     continue
                 op = rec.get("op")
                 if op == "add":
-                    new_labels = [int(x) for x in rec["labels"]]
-                    new_ids = [str(x) for x in rec["ids"]]
-                    replaced = [int(x) for x in rec.get("replaced", [])]
+                    _check_add_record(rec)
+                    new_labels = rec["labels"]
+                    new_ids = rec["ids"]
+                    replaced = rec.get("replaced", [])
                     rec_texts = rec.get("texts")
                     rec_metas = rec.get("metadatas")
                     rec_sparse = rec.get("sparse_vectors")
                     rec_mv = rec.get("multivectors")
+                    if rec_metas is not None:
+                        try:
+                            col.metadata.set_many(new_labels, rec_metas)
+                        except (ValueError, TypeError, OverflowError, RuntimeError) as exc:
+                            # 1.2.1 logged the add before native metadata validation, then rolled
+                            # back its new vectors. Only that identifiable outcome can be skipped.
+                            cast_failure = not isinstance(exc, RuntimeError) or str(exc).startswith("Unable to cast")
+                            old_labels = {col._labels[doc] for doc in new_ids if doc in col._labels}
+                            if ("version" in rec or not cast_failure or not new_labels
+                                    or old_labels != set(replaced)
+                                    or any(label in db or label in col._ids for label in new_labels)):
+                                raise ValueError(f"cannot recover metadata for document journal sequence {seq}") from exc
+                            for label in new_labels:
+                                col.metadata.remove(label)
+                            preserved.update(replaced)
+                            col._next_label = max(col._next_label, max(new_labels) + 1)
+                            col._wal_seq = max(col._wal_seq, seq)
+                            rejected_legacy_adds += 1
+                            continue
                     for old_l in replaced:
-                        old_doc = col._ids.pop(old_l, None)
-                        if old_doc is not None and col._labels.get(old_doc) == old_l:
-                            col._labels.pop(old_doc, None)
-                        if col.text is not None:
-                            col.text.remove(old_l)
-                        if col.sparse is not None:
-                            col.sparse.remove(old_l)
-                        if col.multivector is not None:
-                            col.multivector.remove(old_l)
-                        if col.binary is not None:
-                            col.binary.remove(old_l)
-                        col.metadata.remove(old_l)
+                        col._forget_document(old_l)
                         if old_l in db:
-                            db.remove(old_l)
+                            retired.add(old_l)
                     for i, (lbl, doc_id) in enumerate(zip(new_labels, new_ids)):
                         col._ids[lbl] = doc_id
                         col._labels[doc_id] = lbl
                         col._next_label = max(col._next_label, lbl + 1)
                         if col.text is not None and rec_texts is not None:
                             col.text.add(np.array([lbl], dtype=np.int64), [rec_texts[i]])
-                        if rec_metas is not None and rec_metas[i]:
-                            col.metadata.set(lbl, rec_metas[i])
                         if col.sparse is not None and rec_sparse is not None and rec_sparse[i] is not None:
                             s_idx, s_val = _parse_sparse_item(rec_sparse[i])
                             col.sparse.add(lbl, s_idx, s_val)
@@ -334,20 +420,9 @@ class Collection:
                     replayed += 1
                 elif op == "remove":
                     for lbl in [int(x) for x in rec["labels"]]:
-                        old_doc = col._ids.pop(lbl, None)
-                        if old_doc is not None and col._labels.get(old_doc) == lbl:
-                            col._labels.pop(old_doc, None)
-                        if col.text is not None:
-                            col.text.remove(lbl)
-                        if col.sparse is not None:
-                            col.sparse.remove(lbl)
-                        if col.multivector is not None:
-                            col.multivector.remove(lbl)
-                        if col.binary is not None:
-                            col.binary.remove(lbl)
-                        col.metadata.remove(lbl)
+                        col._forget_document(lbl)
                         if lbl in db:
-                            db.remove(lbl)
+                            retired.add(lbl)
                     replayed += 1
                 elif op == "patch_meta":
                     lbl = int(rec["label"])
@@ -360,123 +435,192 @@ class Collection:
                         if lbl in col._ids:
                             col.metadata.patch(lbl, entry.get("updates", {}), entry.get("unset", []))
                     replayed += 1
+                else:
+                    raise ValueError(f"unknown document journal operation at sequence {seq}: {op!r}")
                 col._wal_seq = max(col._wal_seq, seq)
 
             # Reconcile crash windows between docs.wal and vectors Database WAL:
             # 1) Labels committed in docs.wal whose vector is absent from db (e.g., torn vectors WAL).
-            orphan_labels = [lbl for lbl in list(col._ids) if lbl not in db]
+            orphan_labels = [lbl for lbl in col._ids if lbl not in db]
+            if preserved.intersection(orphan_labels):
+                raise ValueError("a rejected legacy replacement is missing its previously committed vector")
             for lbl in orphan_labels:
-                doc_id = col._ids.pop(lbl)
-                if col._labels.get(doc_id) == lbl:
-                    col._labels.pop(doc_id, None)
-                if col.text is not None:
-                    col.text.remove(lbl)
-                if col.sparse is not None:
-                    col.sparse.remove(lbl)
-                if col.multivector is not None:
-                    col.multivector.remove(lbl)
-                if col.binary is not None:
-                    col.binary.remove(lbl)
-                col.metadata.remove(lbl)
-            # 2) Uncommitted vector labels written before a crash prior to docs.wal commit.
+                col._forget_document(lbl)
+            # 2) Finish committed removals and discard uncommitted vectors, including labels
+            # beyond a gap left by an earlier rejected batch.
             uncommitted_vectors = 0
-            while col._next_label in db:
-                db.remove(col._next_label)
-                col._next_label += 1
-                uncommitted_vectors += 1
+            if len(col._ids) != len(db):
+                extra = [lbl for lbl in db.live_labels() if lbl not in col._ids]
+                if any(lbl < col._next_label and lbl not in retired for lbl in extra):
+                    raise ValueError("stored vectors have no corresponding document history, check the collection backup")
+                if ("has_checkpoint" not in cfg and not records and not os.path.isfile(docs_snap)
+                        and db.recovery()["loaded_snapshot"]):
+                    raise ValueError("legacy vector snapshot has no document history, check the collection backup")
+                for lbl in extra:
+                    db.remove(lbl)
+                    col._next_label = max(col._next_label, lbl + 1)
+                    uncommitted_vectors += int(lbl not in retired)
 
             flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0)
             wal_fd = os.open(wal_path, flags, 0o644)
+            col._wal_fd = wal_fd
             if truncated > 0:
                 os.ftruncate(wal_fd, valid_bytes)
                 os.fsync(wal_fd)
             os.lseek(wal_fd, valid_bytes, os.SEEK_SET)
-            col._wal_fd = wal_fd
             col._wal_bytes = valid_bytes
             col._recovery = {
                 "vectors": db.recovery(),
                 "docs_replayed": replayed,
                 "docs_truncated_bytes": truncated,
+                "rejected_legacy_metadata_adds": rejected_legacy_adds,
                 "reconciled_orphans": len(orphan_labels),
                 "reconciled_uncommitted_vectors": uncommitted_vectors,
             }
+            col._upgrade_server_sidecars(cfg)
+            col._lock_stream = lock_stream
             return col
         except BaseException:
+            if col is not None and col._wal_fd is not None:
+                os.close(col._wal_fd)
+                col._wal_fd = None
             snapshots.release_exclusive_lock(lock_stream)
             raise
+
+    def _forget_document(self, label: int) -> None:
+        doc = self._ids.pop(label, None)
+        if doc is not None and self._labels.get(doc) == label:
+            del self._labels[doc]
+        self.metadata.remove(label)
+        for index in (self.text, self.sparse, self.multivector, self.binary):
+            if index is not None:
+                index.remove(label)
+
+    def _upgrade_server_sidecars(self, cfg: dict) -> None:
+        """Import the 1.2.1 REST journals under the Collection writer lock."""
+        root = self._durable_dir
+        server_meta = os.path.join(root, "server_meta.json")
+        if self.sparse is not None or self.multivector is not None or not os.path.exists(server_meta):
+            return
+        with open(server_meta, encoding="utf-8") as f:
+            legacy = json.load(f)
+        mv_dim = int(legacy.get("multivector_dim", 0))
+        if not legacy.get("sparse") and not mv_dim:
+            return
+        sparse_path = os.path.join(root, "sparse.epzero")
+        mv_path = os.path.join(root, "multivector.epzero")
+        if legacy.get("sparse"):
+            self.sparse = SparseIndex.load(sparse_path) if os.path.exists(sparse_path) else SparseIndex()
+        if mv_dim:
+            self.multivector = MultiVectorIndex.load(mv_path) if os.path.exists(mv_path) else MultiVectorIndex(
+                mv_dim, metric="cosine", quantize_sq8=bool(legacy.get("multivector_sq8")))
+        records, _, torn = _read_wal_records(os.path.join(root, "sidecars.wal"))
+        for rec in records:
+            op, label = rec["op"], int(rec["label"])
+            if op == "sparse_add" and self.sparse is not None:
+                self.sparse.add(label, *_parse_sparse_item(rec))
+            elif op == "sparse_remove" and self.sparse is not None:
+                self.sparse.remove(label)
+            elif op == "mv_add" and self.multivector is not None:
+                self.multivector.add(label, _parse_multivector_item(rec["tokens"], self.multivector.dim))
+            elif op == "mv_remove" and self.multivector is not None:
+                self.multivector.remove(label)
+            else:
+                raise ValueError(f"unexpected legacy sidecar operation {op!r}")
+
+        # Legacy add/remove is idempotent by label. Until the manifest is published,
+        # an interrupted upgrade can replay the original journal over either snapshot.
+        stale = 0
+        for index, path in ((self.sparse, sparse_path), (self.multivector, mv_path)):
+            if index is not None:
+                for label in index.live_labels():
+                    if label not in self._ids:
+                        index.remove(label)
+                        stale += 1
+                _save_native_snapshot(index, path)
+        _sync_directory(root)
+        _write_json_atomically(os.path.join(root, "durable.json"), {
+            **cfg, "imported_server_sidecars": True, "sparse": self.sparse is not None, "multivector_dim": mv_dim,
+            "multivector_metric": "cosine", "multivector_sq8": bool(legacy.get("multivector_sq8")),
+        })
+        self._recovery["legacy_server_sidecars"] = {
+            "records": len(records), "ignored_tail_bytes": torn, "stale_entries_removed": stale,
+        }
 
     def _append_wal(self, payload: dict) -> None:
         if self._wal_fd is None:
             return
-        self._wal_seq += 1
-        payload["seq"] = self._wal_seq
+        payload["seq"] = self._wal_seq + 1
         framed = _frame_wal_record(payload)
         view = memoryview(framed)
-        written = 0
-        while written < len(framed):
-            written += os.write(self._wal_fd, view[written:])
+        try:
+            while view:
+                written = os.write(self._wal_fd, view)
+                if written == 0:
+                    raise OSError("document journal write made no progress")
+                view = view[written:]
+            if self._wal_sync == "always":
+                os.fsync(self._wal_fd)
+        except BaseException:
+            try:
+                os.ftruncate(self._wal_fd, self._wal_bytes)
+                os.lseek(self._wal_fd, self._wal_bytes, os.SEEK_SET)
+                os.fsync(self._wal_fd)
+            except OSError as rollback_error:
+                self._needs_reopen = True
+                raise OSError("document journal outcome is uncertain; close and reopen the collection") from rollback_error
+            raise
+        self._wal_seq += 1
         self._wal_bytes += len(framed)
-        if self._wal_sync == "always":
-            os.fsync(self._wal_fd)
 
     def _maybe_checkpoint(self) -> None:
         if self._durable_dir is not None and self._checkpoint_bytes > 0 and self._wal_bytes >= self._checkpoint_bytes:
-            self.checkpoint()
+            try:
+                self.checkpoint()
+            except Exception as exc:
+                self._needs_reopen = True
+                raise OSError("document change committed, automatic checkpoint failed; close and reopen the collection") from exc
 
     @_serialized
     def flush(self) -> None:
         """Flushes pending WAL writes to disk (for durable collections opened with Collection.open)."""
         if self._durable_dir is None:
             return
-        if self._wal_fd is not None:
-            os.fsync(self._wal_fd)
         self.index.flush()
+        os.fsync(self._wal_fd)
 
-    @_serialized
     def maintain(self, *, queries=None, threads: int = 0, **kwargs) -> dict:
         """Zero-knob closed-loop maintenance: inspects health() and runs only needed recovery passes."""
         return auto.auto_maintain(self, queries=queries, threads=threads, **kwargs)
 
     @_serialized
     def checkpoint(self) -> None:
-        """Checkpoints vectors, text, metadata, multi-modal sidecars, and document IDs atomically."""
+        """Checkpoint vectors and document indexes before advancing the journal sequence."""
         if self._durable_dir is None:
             raise RuntimeError("checkpoint() applies only to durable collections opened with Collection.open()")
+        try:
+            self._checkpoint()
+        except BaseException:
+            self._needs_reopen = True
+            raise
+
+    def _checkpoint(self) -> None:
         root = self._durable_dir
         self.index.checkpoint()
-        if self.text is not None:
-            tmp_t = os.path.join(root, f".text.{uuid.uuid4().hex}.tmp")
-            self.text.save(tmp_t)
-            _sync_file(tmp_t)
-            os.replace(tmp_t, os.path.join(root, "text.epzero"))
-        if self.sparse is not None:
-            tmp_s = os.path.join(root, f".sparse.{uuid.uuid4().hex}.tmp")
-            self.sparse.save(tmp_s)
-            _sync_file(tmp_s)
-            os.replace(tmp_s, os.path.join(root, "sparse.epzero"))
-        if self.multivector is not None:
-            tmp_mv = os.path.join(root, f".multivector.{uuid.uuid4().hex}.tmp")
-            self.multivector.save(tmp_mv)
-            _sync_file(tmp_mv)
-            os.replace(tmp_mv, os.path.join(root, "multivector.epzero"))
-        if self.binary is not None:
-            tmp_b = os.path.join(root, f".binary.{uuid.uuid4().hex}.tmp")
-            self.binary.save(tmp_b)
-            _sync_file(tmp_b)
-            os.replace(tmp_b, os.path.join(root, "binary.epzero"))
-        tmp_m = os.path.join(root, f".meta.{uuid.uuid4().hex}.tmp")
-        self.metadata.save(tmp_m)
-        _sync_file(tmp_m)
-        os.replace(tmp_m, os.path.join(root, "metadata.epzero"))
+        for name, index in (("text", self.text), ("sparse", self.sparse), ("multivector", self.multivector),
+                            ("binary", self.binary), ("metadata", self.metadata)):
+            if index is not None:
+                _save_native_snapshot(index, os.path.join(root, f"{name}.epzero"))
         _write_json_atomically(os.path.join(root, "docs.snapshot.json"),
                                collection_ids.encode(self._ids, self._next_label))
         _write_json_atomically(os.path.join(root, "durable.json"), {
-            "version": 1,
+            "version": 1, "has_checkpoint": True,
             "dim": int(self.index.dim),
             "metric": str(self.index.params["metric"]),
             "text": self.text is not None,
             "sparse": self.sparse is not None,
             "multivector_dim": 0 if self.multivector is None else int(self.multivector.dim),
+            "multivector_metric": None if self.multivector is None else self.multivector.metric,
             "multivector_sq8": False if self.multivector is None else bool(self.multivector.quantize_sq8),
             "binary": self.binary is not None,
             "checkpoint_seq": self._wal_seq,
@@ -568,16 +712,10 @@ class Collection:
     @_serialized
     def update_metadata(self, doc_id: str, updates: dict | None = None, unset: Sequence[str] = ()) -> bool:
         """Partially updates a document's metadata without re-embedding its vector."""
-        label = self._labels.get(str(doc_id))
-        if label is None:
+        doc_id = str(doc_id)
+        if doc_id not in self._labels:
             return False
-        upd = dict(updates or {})
-        drop = [str(k) for k in unset]
-        self.metadata.patch(label, upd, drop)
-        if self._durable_dir is not None:
-            self._append_wal({"op": "patch_meta", "label": label, "updates": upd, "unset": drop})
-            self._maybe_checkpoint()
-        return True
+        return bool(self.update_metadata_many({doc_id: updates}, {doc_id: unset}))
 
     @_serialized
     def update_metadata_many(self, updates: dict[str, dict] | None = None,
@@ -591,13 +729,23 @@ class Collection:
             label = self._labels.get(doc_id)
             if label is None:
                 continue
-            u = upd_map.get(doc_id, {})
-            d = unset_map.get(doc_id, [])
-            self.metadata.patch(label, u, d)
-            entries.append({"label": label, "updates": u, "unset": d})
-        if entries and self._durable_dir is not None:
+            entries.append({"label": label, "updates": upd_map.get(doc_id, {}), "unset": unset_map.get(doc_id, [])})
+        if not entries:
+            return 0
+        # Collection readers hold the same lock. Keep the typed rows until the complete
+        # batch passes native validation and its single journal record is accepted.
+        before = {}
+        try:
+            for entry in entries:
+                label = entry["label"]
+                before[label] = self.metadata.get(label)
+                self.metadata.patch(label, entry["updates"], entry["unset"])
             self._append_wal({"op": "patch_meta_many", "entries": entries})
-            self._maybe_checkpoint()
+        except BaseException:
+            for label, fields in before.items():
+                self.metadata.set(label, fields)
+            raise
+        self._maybe_checkpoint()
         return len(entries)
 
     @_serialized
@@ -620,7 +768,7 @@ class Collection:
                    **db_kwargs) -> Collection:
         """Migrates this Collection losslessly into a new crash-safe WAL-backed Collection at `folder`."""
         root = os.fspath(folder)
-        if os.path.exists(os.path.join(root, "durable.json")) or os.path.exists(os.path.join(root, "collection.json")):
+        if any(os.path.exists(os.path.join(root, name)) for name in ("durable.json", "collection.json", "docs.wal", "vectors")):
             raise FileExistsError(f"target folder already holds a collection: {root}")
         os.makedirs(root, exist_ok=True)
         params = self.index.params
@@ -661,16 +809,18 @@ class Collection:
             b_path = os.path.join(root, "binary.epzero")
             self.binary.save(b_path)
             _sync_file(b_path)
-        if len(self.metadata) > 0:
-            m_path = os.path.join(root, "metadata.epzero")
-            self.metadata.save(m_path)
-            _sync_file(m_path)
+        m_path = os.path.join(root, "metadata.epzero")
+        self.metadata.save(m_path)
+        _sync_file(m_path)
         _write_json_atomically(os.path.join(root, "docs.snapshot.json"),
                                collection_ids.encode(self._ids, self._next_label))
+        with open(os.path.join(root, "docs.wal"), "xb") as f:
+            os.fsync(f.fileno())
         _write_json_atomically(os.path.join(root, "durable.json"), {
-            "version": 1, "dim": dim, "metric": metric, "text": self.text is not None,
+            "version": 1, "has_checkpoint": True, "dim": dim, "metric": metric, "text": self.text is not None,
             "sparse": self.sparse is not None,
             "multivector_dim": 0 if self.multivector is None else int(self.multivector.dim),
+            "multivector_metric": None if self.multivector is None else self.multivector.metric,
             "multivector_sq8": False if self.multivector is None else bool(self.multivector.quantize_sq8),
             "binary": self.binary is not None,
             "checkpoint_seq": 0,
@@ -745,7 +895,8 @@ class Collection:
             if len(sparse_vectors) != len(doc_ids):
                 raise ValueError("one sparse vector per document id")
             parsed_sparse = [None if s is None else _parse_sparse_item(s) for s in sparse_vectors]
-            wal_sparse = [None if p is None else {"indices": p[0].tolist(), "values": p[1].tolist()} for p in parsed_sparse]
+            if self.is_durable:
+                wal_sparse = [None if p is None else {"indices": p[0].tolist(), "values": p[1].tolist()} for p in parsed_sparse]
         parsed_mv = None
         wal_mv = None
         if multivectors is not None:
@@ -754,43 +905,23 @@ class Collection:
             if len(multivectors) != len(doc_ids):
                 raise ValueError("one multivector per document id")
             parsed_mv = [None if m is None else _parse_multivector_item(m, self.multivector.dim) for m in multivectors]
-            wal_mv = [None if m is None else m.tolist() for m in parsed_mv]
+            if self.is_durable:
+                wal_mv = [None if m is None else m.tolist() for m in parsed_mv]
         if not doc_ids:
             return
         first = self._next_label
         if len(doc_ids) > collection_ids.LABEL_LIMIT - first:
             raise OverflowError("collection label space exhausted")
         labels = np.arange(len(doc_ids), dtype=np.int64) + first
-        replaced_docs = [d for d in doc_ids if d in self._labels]
-        replaced_labels = [self._labels[d] for d in replaced_docs]
+        replaced_labels = [self._labels[d] for d in doc_ids if d in self._labels]
         # Reserve labels even if native insertion fails partway through: tombstoned labels must
         # never be reused. Keeping the old labels live also protects failed replacements.
         self._next_label += len(doc_ids)
         try:
-            if self._durable_dir is not None:
-                # Commit vectors first (old replaced labels stay untouched), then commit docs.wal as the
-                # atomic publication point; a crash before docs.wal leaves old labels intact and uncommitted
-                # vector slots are cleaned on reopen.
-                self.index.upsert(vectors, labels=labels)
-                wal_rec = {
-                    "op": "add",
-                    "labels": labels.tolist(),
-                    "ids": doc_ids,
-                    "replaced": replaced_labels,
-                    "texts": texts,
-                    "metadatas": parsed_metas,
-                }
-                if wal_sparse is not None:
-                    wal_rec["sparse_vectors"] = wal_sparse
-                if wal_mv is not None:
-                    wal_rec["multivectors"] = wal_mv
-                self._append_wal(wal_rec)
-            else:
-                self.index.add(vectors, labels=labels)
-            if self.text is not None:
-                self.text.add(labels, texts)
             if parsed_metas is not None:
                 self.metadata.set_many(labels, parsed_metas)
+            if self.text is not None:
+                self.text.add(labels, texts)
             if parsed_sparse is not None:
                 for lbl, sp_item in zip(labels.tolist(), parsed_sparse):
                     if sp_item is not None:
@@ -801,63 +932,47 @@ class Collection:
                         self.multivector.add(int(lbl), mv_item)
             if self.binary is not None:
                 self.binary.add_float(vectors, labels)
-        except Exception:
-            for label in labels:
-                lbl_i = int(label)
-                self.index.remove(lbl_i)
-                if self.text is not None:
-                    self.text.remove(lbl_i)
-                if self.sparse is not None:
-                    self.sparse.remove(lbl_i)
-                if self.multivector is not None:
-                    self.multivector.remove(lbl_i)
-                if self.binary is not None:
-                    self.binary.remove(lbl_i)
-                self.metadata.remove(lbl_i)
+            if self.is_durable:
+                self.index.upsert(vectors, labels=labels)
+                self._append_wal({
+                    "version": 2, "op": "add", "labels": labels.tolist(), "ids": doc_ids,
+                    "replaced": replaced_labels, "texts": texts, "metadatas": parsed_metas,
+                    "sparse_vectors": wal_sparse, "multivectors": wal_mv,
+                })
+            else:
+                self.index.add(vectors, labels=labels)
+        except BaseException:
+            if not self._needs_reopen:
+                self._retire_labels(labels)
             raise
-        if replaced_labels:
-            for d, old_l in zip(replaced_docs, replaced_labels):
-                self._labels.pop(d, None)
-                self._ids.pop(old_l, None)
-                self.index.remove(old_l)
-                if self.text is not None:
-                    self.text.remove(old_l)
-                if self.sparse is not None:
-                    self.sparse.remove(old_l)
-                if self.multivector is not None:
-                    self.multivector.remove(old_l)
-                if self.binary is not None:
-                    self.binary.remove(old_l)
-                self.metadata.remove(old_l)
+        self._retire_labels(replaced_labels, committed=self.is_durable)
         self._ids.update({int(label): doc for label, doc in zip(labels, doc_ids)})
         self._labels.update({d: int(l) for d, l in zip(doc_ids, labels)})
         self._maybe_checkpoint()
 
+    def _retire_labels(self, labels, *, committed: bool = False) -> None:
+        try:
+            for label in labels:
+                label = int(label)
+                self.index.remove(label)
+                self._forget_document(label)
+        except Exception as exc:
+            if self.is_durable:
+                self._needs_reopen = True
+                status = "document change committed" if committed else "document change rejected"
+                raise OSError(f"{status}, vector cleanup incomplete; close and reopen the collection") from exc
+            raise
+
     @_serialized
     def remove(self, doc_ids: Iterable[str]) -> int:
         """Removes documents; returns how many were present."""
-        removed_labels = []
-        for doc_id in doc_ids:
-            label = self._labels.pop(str(doc_id), None)
-            if label is None:
-                continue
-            removed_labels.append(label)
-            self._ids.pop(label)
+        docs = dict.fromkeys(str(doc_id) for doc_id in doc_ids)
+        removed_labels = [self._labels[doc] for doc in docs if doc in self._labels]
         if not removed_labels:
             return 0
         if self._durable_dir is not None:
             self._append_wal({"op": "remove", "labels": removed_labels})
-        for label in removed_labels:
-            self.index.remove(label)
-            if self.text is not None:
-                self.text.remove(label)
-            if self.sparse is not None:
-                self.sparse.remove(label)
-            if self.multivector is not None:
-                self.multivector.remove(label)
-            if self.binary is not None:
-                self.binary.remove(label)
-            self.metadata.remove(label)
+        self._retire_labels(removed_labels, committed=self.is_durable)
         self._maybe_checkpoint()
         return len(removed_labels)
 

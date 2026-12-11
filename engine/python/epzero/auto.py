@@ -23,6 +23,7 @@ measurements in docs/performance.md.
 """
 
 import dataclasses
+from contextlib import nullcontext
 
 import numpy as np
 
@@ -198,21 +199,37 @@ def auto_maintain(
     Inspects `health()` and runs only the needed recovery passes in order:
     1) tombstone compaction (`compact`),
     2) principal-direction refit (`retrain_nav`) or code refit (`requantize`),
-    3) arrival-bias link refinement (`refine_links`) on newly grown tails, and
+    3) arrival-bias link refinement after enough slots accumulate beyond the last pass, and
     4) optional query-distribution recalibration (`recalibrate`) when `queries` are given.
 
     Returns `{"actions": [...], "health_before": ..., "health_after": ..., "index": ...}`.
-    For standalone `Index`, `compact()` returns a fresh copy stored under `"index"`.
+    `refined_nodes` counts nodes visited by link refinement, including older neighbors.
+    The growth cursor belongs to the open graph and resets on load. For standalone `Index`,
+    `compact()` returns a fresh copy stored under `"index"`.
     """
     is_collection = hasattr(target, "index") and hasattr(target, "_labels")
-    idx = target.index if is_collection else target
+    with target._lock if is_collection else nullcontext():
+        if is_collection:
+            target._check_open()
+        return _maintain(target.index if is_collection else target, target if is_collection else None,
+                         queries, threads, tombstone_ratio, growth_threshold, nav_drop_threshold,
+                         code_error_threshold, shrink_capacity)
+
+
+def _maintain(idx, collection, queries, threads, tombstone_ratio, growth_threshold, nav_drop_threshold,
+              code_error_threshold, shrink_capacity):
     actions: list[str] = []
+    if not np.isfinite(growth_threshold) or growth_threshold < 0:
+        raise ValueError("growth_threshold must be finite and non-negative")
 
     q_arr = None
+    shifted = False
     if queries is not None:
         q_arr = np.ascontiguousarray(queries, dtype=np.float32)
-        if q_arr.ndim != 2 or len(q_arr) == 0:
-            raise ValueError("queries must be a non-empty 2-D float32 array")
+        if q_arr.ndim != 2 or q_arr.shape[1] != idx.dim or len(q_arr) == 0 or not np.isfinite(q_arr).all():
+            raise ValueError(f"queries must be finite with non-empty shape (n, {idx.dim})")
+        if hasattr(idx, "check_queries"):
+            shifted = bool(idx.check_queries(q_arr, threads=threads).get("shifted", False))
 
     health_before = idx.health(threads=threads) if hasattr(idx, "health") else {}
     live = int(health_before.get("live", len(idx)))
@@ -221,11 +238,13 @@ def auto_maintain(
 
     # 1) Tombstone compaction
     if deleted > 0 and (deleted / total_slots) >= tombstone_ratio and hasattr(idx, "compact"):
-        compacted = idx.compact(threads=threads, shrink_capacity=shrink_capacity)
-        if isinstance(compacted, Index):
-            idx = compacted
-            if is_collection:
-                target.index = idx
+        if collection is not None:
+            collection.compact(threads=threads or 1, shrink_capacity=shrink_capacity)
+            idx = collection.index
+        else:
+            compacted = idx.compact(threads=threads, shrink_capacity=shrink_capacity)
+            if isinstance(compacted, Index):
+                idx = compacted
         actions.append("compacted")
 
     # 2) Subspace / code drift refit
@@ -234,9 +253,10 @@ def auto_maintain(
     nav_dim = int(params.get("nav_dim", 0)) if isinstance(params, dict) else 0
     keep_vecs = bool(params.get("keep_vectors", True)) if isinstance(params, dict) else True
 
-    nav_built = float(health_before.get("nav_variance_built", 0.0))
-    nav_now = float(health_before.get("nav_variance_now", 0.0))
-    code_err = float(health_before.get("code_error", 0.0))
+    health = idx.health(threads=threads) if "compacted" in actions else health_before
+    nav_built = float(health.get("nav_variance_built", 0.0))
+    nav_now = float(health.get("nav_variance_now", 0.0))
+    code_err = float(health.get("code_error", 0.0))
     retrained = False
 
     if keep_vecs and quant == "sq8" and nav_dim > 0 and nav_built > 0.0 and (nav_built - nav_now) >= nav_drop_threshold:
@@ -250,29 +270,19 @@ def auto_maintain(
         actions.append("requantized")
 
     # 3) Arrival-bias / growth tail refinement
-    growth = float(health_before.get("growth", 0.0))
-    if growth >= growth_threshold and hasattr(idx, "refine_links"):
-        profile = getattr(idx, "profile", {}) if isinstance(getattr(idx, "profile", None), dict) else {}
-        cal_size = int(profile.get("calibrated_size", 0))
-        first = cal_size if 0 < cal_size < live else 0
-        idx.refine_links(threads=threads, first=first, around=(first > 0))
+    refined_nodes = idx._refine_growth(growth_threshold, threads)
+    if refined_nodes:
         actions.append("refined_links")
 
     # 4) Query shift / recalibration
-    if q_arr is not None and hasattr(idx, "recalibrate"):
-        shifted = False
-        if hasattr(idx, "check_queries"):
-            try:
-                shifted = bool(idx.check_queries(q_arr, threads=threads).get("shifted", False))
-            except Exception:
-                shifted = False
-        if shifted or actions:
-            idx.recalibrate(q_arr, threads=threads)
-            actions.append("recalibrated")
+    if q_arr is not None and hasattr(idx, "recalibrate") and (shifted or actions):
+        idx.recalibrate(q_arr, threads=threads)
+        actions.append("recalibrated")
 
     health_after = idx.health(threads=threads) if hasattr(idx, "health") else {}
     return {
         "actions": actions,
+        "refined_nodes": refined_nodes,
         "health_before": health_before,
         "health_after": health_after,
         "index": idx,

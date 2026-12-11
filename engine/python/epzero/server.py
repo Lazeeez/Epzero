@@ -24,10 +24,8 @@ import os
 import re
 import shutil
 import ssl
-import struct
 import threading
 import time
-import zlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -37,8 +35,6 @@ import numpy as np
 
 from . import (
     Collection,
-    MultiVectorIndex,
-    SparseIndex,
     __version__,
     fuse_rankings,
     gpu_available,
@@ -47,102 +43,15 @@ from . import (
     machine,
     simd_level,
 )
+from .ir import _write_json_atomically
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_WAL_HEADER = struct.Struct("<II")  # (payload_len, crc32)
 _DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB
 _DEFAULT_REQUEST_TIMEOUT = 30.0
 
 
-def _atomic_save_sidecar(save_fn, path: str) -> None:
-    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    try:
-        save_fn(tmp)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-class _SidecarWal:
-    """CRC32-framed crash-safe write-ahead log for SparseIndex and MultiVectorIndex sidecars."""
-
-    def __init__(self, path: str, sync: bool = True):
-        self.path = path
-        self.sync = sync
-        self._fp = open(path, "ab")
-
-    def append(self, record: dict[str, Any]) -> None:
-        payload = json.dumps(record, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        crc = zlib.crc32(payload) & 0xFFFFFFFF
-        self._fp.write(_WAL_HEADER.pack(len(payload), crc))
-        self._fp.write(payload)
-        self._fp.flush()
-        if self.sync:
-            os.fsync(self._fp.fileno())
-
-    def truncate(self) -> None:
-        self._fp.close()
-        with open(self.path, "wb") as f:
-            f.flush()
-            if self.sync:
-                os.fsync(f.fileno())
-        self._fp = open(self.path, "ab")
-
-    def close(self) -> None:
-        if not self._fp.closed:
-            self._fp.flush()
-            self._fp.close()
-
-    @staticmethod
-    def replay(path: str, sparse: SparseIndex | None, multivector: MultiVectorIndex | None) -> int:
-        """Replays valid CRC32 records and truncates any torn tail record."""
-        if not os.path.exists(path):
-            return 0
-        applied = 0
-        valid_end = 0
-        with open(path, "rb") as f:
-            data = f.read()
-        pos = 0
-        total = len(data)
-        while pos + _WAL_HEADER.size <= total:
-            length, expected_crc = _WAL_HEADER.unpack_from(data, pos)
-            end = pos + _WAL_HEADER.size + length
-            if end > total:
-                break
-            payload = data[pos + _WAL_HEADER.size : end]
-            if (zlib.crc32(payload) & 0xFFFFFFFF) != expected_crc:
-                break
-            rec = json.loads(payload.decode("utf-8"))
-            op = rec.get("op")
-            if op == "sparse_add" and sparse is not None:
-                sparse.add(
-                    int(rec["label"]),
-                    np.asarray(rec["indices"], dtype=np.uint32),
-                    np.asarray(rec["values"], dtype=np.float32),
-                )
-                applied += 1
-            elif op == "sparse_remove" and sparse is not None:
-                sparse.remove(int(rec["label"]))
-                applied += 1
-            elif op == "mv_add" and multivector is not None:
-                multivector.add(int(rec["label"]), np.asarray(rec["tokens"], dtype=np.float32))
-                applied += 1
-            elif op == "mv_remove" and multivector is not None:
-                multivector.remove(int(rec["label"]))
-                applied += 1
-            pos = end
-            valid_end = pos
-        if valid_end < total:
-            with open(path, "r+b") as f:
-                f.truncate(valid_end)
-                f.flush()
-                os.fsync(f.fileno())
-        return applied
+class _CollectionNotFound(KeyError):
+    pass
 
 
 class _ServerMetrics:
@@ -195,37 +104,22 @@ class _ServerMetrics:
 
 
 class _CollectionBundle:
-    def __init__(self, name: str, folder: str, collection: Collection,
-                 sparse: SparseIndex | None = None, multivector: MultiVectorIndex | None = None,
-                 mv_dim: int = 0, mv_sq8: bool = False, sync_wal: bool = True):
+    def __init__(self, name: str, folder: str, collection: Collection):
         self.name = name
         self.folder = folder
         self.collection = collection
-        self.sparse = sparse
-        self.multivector = multivector
-        self.mv_dim = mv_dim
-        self.mv_sq8 = mv_sq8
-        self.lock = threading.RLock()
-        self.sidecar_wal: _SidecarWal | None = (
-            _SidecarWal(os.path.join(folder, "sidecars.wal"), sync=sync_wal)
-            if (sparse is not None or multivector is not None)
-            else None
-        )
+        self.lock = collection._lock
 
-    def save_sidecars(self) -> None:
-        if self.sparse is not None:
-            _atomic_save_sidecar(self.sparse.save, os.path.join(self.folder, "sparse.epzero"))
-        if self.multivector is not None:
-            _atomic_save_sidecar(self.multivector.save, os.path.join(self.folder, "multivector.epzero"))
-        if self.sidecar_wal is not None:
-            self.sidecar_wal.truncate()
+    @property
+    def sparse(self):
+        return self.collection.sparse
+
+    @property
+    def multivector(self):
+        return self.collection.multivector
 
     def close(self) -> None:
-        with self.lock:
-            self.save_sidecars()
-            if self.sidecar_wal is not None:
-                self.sidecar_wal.close()
-            self.collection.close()
+        self.collection.close()
 
 
 class CollectionRegistry:
@@ -247,21 +141,8 @@ class CollectionRegistry:
             if os.path.isdir(folder) and os.path.exists(meta_path):
                 with open(meta_path, encoding="utf-8") as f:
                     cfg = json.load(f)
-                col = Collection.open(folder)
-                sparse_path = os.path.join(folder, "sparse.epzero")
-                sparse = SparseIndex.load(sparse_path) if os.path.exists(sparse_path) else (
-                    SparseIndex() if cfg.get("sparse") else None
-                )
-                mv_path = os.path.join(folder, "multivector.epzero")
-                mv_dim = int(cfg.get("multivector_dim", 0))
-                mv_sq8 = bool(cfg.get("multivector_sq8", False))
-                mv = MultiVectorIndex.load(mv_path) if os.path.exists(mv_path) else (
-                    MultiVectorIndex(mv_dim, quantize_sq8=mv_sq8) if mv_dim > 0 else None
-                )
-                wal_path = os.path.join(folder, "sidecars.wal")
-                _SidecarWal.replay(wal_path, sparse, mv)
-                sync_wal = str(cfg.get("sync", "always")) != "never"
-                self._bundles[entry] = _CollectionBundle(entry, folder, col, sparse, mv, mv_dim, mv_sq8, sync_wal=sync_wal)
+                col = Collection.open(folder, sync=cfg.get("sync", "always"))
+                self._bundles[entry] = _CollectionBundle(entry, folder, col)
 
     def create(self, name: str, *, dim: int, metric: str = "cosine", text: bool = False,
                sparse: bool = False, multivector_dim: int = 0, multivector_sq8: bool = False,
@@ -273,19 +154,19 @@ class CollectionRegistry:
                 raise FileExistsError(f"collection '{name}' already exists")
             folder = os.path.join(self.data_dir, name)
             col = Collection.open(folder, dim=int(dim), metric=metric, text=bool(text),
+                                  sparse=bool(sparse), multivector_dim=int(multivector_dim),
+                                  multivector_sq8=bool(multivector_sq8), multivector_metric="cosine",
                                   quantization=quantization, sync=sync)
-            sp = SparseIndex() if sparse else None
-            mv = MultiVectorIndex(int(multivector_dim), metric="cosine", quantize_sq8=bool(multivector_sq8)) if multivector_dim > 0 else None
-            with open(os.path.join(folder, "server_meta.json"), "w", encoding="utf-8") as f:
-                json.dump({
+            try:
+                _write_json_atomically(os.path.join(folder, "server_meta.json"), {
                     "name": name, "dim": int(dim), "metric": metric, "text": bool(text),
                     "sparse": bool(sparse), "multivector_dim": int(multivector_dim),
                     "multivector_sq8": bool(multivector_sq8), "sync": str(sync),
-                }, f)
-            bundle = _CollectionBundle(
-                name, folder, col, sp, mv, int(multivector_dim), bool(multivector_sq8), sync_wal=(str(sync) != "never")
-            )
-            bundle.save_sidecars()
+                })
+            except BaseException:
+                col.close()
+                raise
+            bundle = _CollectionBundle(name, folder, col)
             self._bundles[name] = bundle
             return self._info(bundle)
 
@@ -296,14 +177,14 @@ class CollectionRegistry:
     def get(self, name: str) -> _CollectionBundle:
         with self._lock:
             if name not in self._bundles:
-                raise KeyError(f"collection '{name}' not found")
+                raise _CollectionNotFound(f"collection '{name}' not found")
             return self._bundles[name]
 
     def delete(self, name: str) -> None:
         with self._lock:
             bundle = self._bundles.pop(name, None)
             if bundle is None:
-                raise KeyError(f"collection '{name}' not found")
+                raise _CollectionNotFound(f"collection '{name}' not found")
             bundle.close()
             shutil.rmtree(bundle.folder, ignore_errors=True)
 
@@ -504,49 +385,15 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
                             vecs = np.asarray(body["vectors"], dtype=np.float32)
                             texts = body.get("texts")
                             metas = body.get("metadatas")
-                            bundle.collection.add(ids, vecs, texts=texts, metadatas=metas)
-                            sparse_vecs = body.get("sparse_vectors")
-                            if sparse_vecs is not None:
-                                if bundle.sparse is None:
-                                    raise ValueError("collection was not created with sparse=True")
-                                for doc_id, sv in zip(ids, sparse_vecs):
-                                    lbl = int(bundle.collection._labels[doc_id])
-                                    idx = np.asarray(sv["indices"], dtype=np.uint32)
-                                    val = np.asarray(sv["values"], dtype=np.float32)
-                                    bundle.sparse.add(lbl, idx, val)
-                                    if bundle.sidecar_wal is not None:
-                                        bundle.sidecar_wal.append({
-                                            "op": "sparse_add", "label": lbl,
-                                            "indices": idx.tolist(), "values": val.tolist(),
-                                        })
-                            mv_vecs = body.get("multivectors")
-                            if mv_vecs is not None:
-                                if bundle.multivector is None:
-                                    raise ValueError("collection was not created with multivector_dim > 0")
-                                for doc_id, toks in zip(ids, mv_vecs):
-                                    lbl = int(bundle.collection._labels[doc_id])
-                                    arr = np.asarray(toks, dtype=np.float32)
-                                    bundle.multivector.add(lbl, arr)
-                                    if bundle.sidecar_wal is not None:
-                                        bundle.sidecar_wal.append({
-                                            "op": "mv_add", "label": lbl, "tokens": arr.tolist(),
-                                        })
+                            bundle.collection.add(ids, vecs, texts=texts, metadatas=metas,
+                                                  sparse_vectors=body.get("sparse_vectors"),
+                                                  multivectors=body.get("multivectors"))
                             self._send_json(HTTPStatus.OK, {"upserted": len(ids), "count": len(bundle.collection)}, _t0=t0)
                             return
 
                         if action == "delete":
                             ids = [str(x) for x in body["ids"]]
-                            old_labels = [int(bundle.collection._labels[d]) for d in ids if d in bundle.collection._labels]
                             removed = bundle.collection.remove(ids)
-                            for lbl in old_labels:
-                                if bundle.sparse is not None:
-                                    bundle.sparse.remove(lbl)
-                                    if bundle.sidecar_wal is not None:
-                                        bundle.sidecar_wal.append({"op": "sparse_remove", "label": lbl})
-                                if bundle.multivector is not None:
-                                    bundle.multivector.remove(lbl)
-                                    if bundle.sidecar_wal is not None:
-                                        bundle.sidecar_wal.append({"op": "mv_remove", "label": lbl})
                             self._send_json(HTTPStatus.OK, {"removed": removed, "count": len(bundle.collection)}, _t0=t0)
                             return
 
@@ -642,27 +489,23 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
 
                         if action == "checkpoint":
                             bundle.collection.checkpoint()
-                            bundle.save_sidecars()
                             self._send_json(HTTPStatus.OK, {"status": "checkpointed"})
                             return
 
                         if action == "compact":
                             report = bundle.collection.compact(threads=int(body.get("threads", 1)))
-                            if bundle.sparse is not None:
-                                bundle.sparse = bundle.sparse.compact()
-                            if bundle.multivector is not None:
-                                bundle.multivector = bundle.multivector.compact()
-                            bundle.save_sidecars()
                             self._send_json(HTTPStatus.OK, report, _t0=t0)
                             return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"}, _t0=t0)
             except _PayloadTooLargeError as exc:
                 self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)}, _t0=t0)
-            except KeyError as exc:
+            except _CollectionNotFound as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)}, _t0=t0)
             except FileExistsError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)}, _t0=t0)
+            except OSError as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}, _t0=t0)
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, _t0=t0)
 

@@ -603,6 +603,12 @@ class Index {
     return index_->refine_links(threads, ef, false, first, around);
   }
 
+  std::size_t refine_growth(double threshold, std::size_t threads) {
+    py::gil_scoped_release release;
+    std::unique_lock exclusive(sync_->lock);
+    return index_->refine_growth(threshold, threads);
+  }
+
   void set_extra_backlinks(std::size_t count) {
     py::gil_scoped_release release;
     std::unique_lock exclusive(sync_->lock);
@@ -1281,6 +1287,11 @@ class Database {
     return db_->refine_links(threads, ef, first, around);
   }
 
+  std::size_t refine_growth(double threshold, std::size_t threads) {
+    py::gil_scoped_release release;
+    return db_->refine_growth(threshold, threads);
+  }
+
   void set_extra_backlinks(std::size_t count) {
     py::gil_scoped_release release;
     db_->set_extra_backlinks(count);
@@ -1399,6 +1410,7 @@ class PySparseIndex {
   }
   std::size_t size() const { return index_.size(); }
   bool contains(std::uint64_t label) const { return index_.contains(label); }
+  std::vector<std::uint64_t> live_labels() const { return index_.live_labels(); }
 
  private:
   epzero::SparseIndex index_;
@@ -2071,6 +2083,7 @@ PYBIND11_MODULE(_core, m) {
            "The stored vector of `label` (normalized for cosine). KeyError if it isn't in the index.")
       .def("set_prefetch", &Index::set_prefetch, py::arg("depth") = py::none(), py::arg("lines") = 1,
            "Prefetch `lines` cache lines of `depth` neighbors ahead (None: every neighbor up front).")
+      .def("_refine_growth", &Index::refine_growth, py::arg("threshold"), py::arg("threads") = 0)
       .def("refine_links", &Index::refine_links, py::arg("threads") = 0, py::arg("ef") = 0, py::arg("first") = 0,
            py::arg("around") = false,
            "Once built: every node searches the finished graph and reconnects (ef 0: ef_construction).\n"
@@ -2302,6 +2315,7 @@ PYBIND11_MODULE(_core, m) {
            "Online compaction: rebuilds without tombstones off the read lock, swaps atomically, and checkpoints.")
       .def("health", &Database::health, py::arg("threads") = 0,
            "Index health diagnostics: live/deleted counts, growth, nav variance, code error, and advice.")
+      .def("_refine_growth", &Database::refine_growth, py::arg("threshold"), py::arg("threads") = 0)
       .def("refine_links", &Database::refine_links, py::arg("threads") = 0, py::arg("ef") = 0,
            py::arg("first") = 0, py::arg("around") = false,
            "Reconnect graph links (optionally from `first` onward / `around` them) to repair arrival bias, then checkpoint.")
@@ -2318,6 +2332,7 @@ PYBIND11_MODULE(_core, m) {
       .def_property_readonly("capacity", [](const Database& self) { return self.raw().index().params().max_elements; })
       .def_property_readonly("params", [](const Database& self) { return params_dict(self.raw().index().params()); })
       .def("__contains__", [](const Database& self, std::uint64_t label) { return self.raw().contains(label); })
+      .def("live_labels", [](const Database& self) { return self.raw().live_labels(); }, py::call_guard<py::gil_scoped_release>())
       .def("__len__", [](const Database& self) { return self.raw().size(); })
       .def("__repr__", [](const Database& self) {
         return "<epzero.Database: " + grouped(self.raw().size()) + " vectors, last log record " + std::to_string(self.raw().last_lsn()) + ">";
@@ -2338,6 +2353,7 @@ PYBIND11_MODULE(_core, m) {
       .def_static("load", &PySparseIndex::load, py::arg("path"))
       .def("__len__", &PySparseIndex::size)
       .def("__contains__", &PySparseIndex::contains)
+      .def("live_labels", &PySparseIndex::live_labels, py::call_guard<py::gil_scoped_release>())
       .def("__repr__", [](const PySparseIndex& self) {
         return "<epzero.SparseIndex: " + grouped(self.size()) + " documents>";
       });
@@ -2363,6 +2379,7 @@ PYBIND11_MODULE(_core, m) {
       .def_property_readonly("has_centroid_index", [](const PyMultiVectorIndex& self) { return self.raw().has_centroid_index(); })
       .def("__len__", [](const PyMultiVectorIndex& self) { return self.raw().size(); })
       .def("__contains__", [](const PyMultiVectorIndex& self, std::uint64_t label) { return self.raw().contains(label); })
+      .def("live_labels", [](const PyMultiVectorIndex& self) { return self.raw().live_labels(); }, py::call_guard<py::gil_scoped_release>())
       .def("__repr__", [](const PyMultiVectorIndex& self) {
         return "<epzero.MultiVectorIndex: " + grouped(self.raw().size()) + " docs, " +
                grouped(self.raw().total_tokens()) + " tokens>";

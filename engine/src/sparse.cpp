@@ -57,6 +57,9 @@ std::vector<std::pair<std::uint32_t, float>> canonicalize(const std::uint32_t* i
   for (std::size_t i = 0; i < pairs.size(); ++i) {
     if (write > 0 && pairs[write - 1].first == pairs[i].first) {
       pairs[write - 1].second += pairs[i].second;
+      if (!std::isfinite(pairs[write - 1].second)) {
+        throw std::invalid_argument("sum of weights for a sparse dimension exceeds float32 range");
+      }
     } else {
       pairs[write++] = pairs[i];
     }
@@ -407,6 +410,14 @@ std::vector<SearchResult> SparseIndex::search_filtered(const std::uint32_t* indi
 std::size_t SparseIndex::size() const {
   std::shared_lock lock(lock_);
   return live_;
+}
+
+std::vector<std::uint64_t> SparseIndex::live_labels() const {
+  std::shared_lock lock(lock_);
+  std::vector<std::uint64_t> labels;
+  labels.reserve(slot_of_.size());
+  for (const auto& [label, slot] : slot_of_) labels.push_back(label);
+  return labels;
 }
 
 bool SparseIndex::contains(std::uint64_t label) const {

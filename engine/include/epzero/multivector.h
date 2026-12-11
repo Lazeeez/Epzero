@@ -61,6 +61,7 @@ class MultiVectorIndex {
   std::size_t size() const;
   std::size_t total_tokens() const;
   bool contains(std::uint64_t label) const;
+  std::vector<std::uint64_t> live_labels() const;
   bool has_centroid_index() const;
 
   // Returns a fresh compacted copy (reclaiming hash table slack and centroid HNSW tombstones).

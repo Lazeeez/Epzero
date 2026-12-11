@@ -1,26 +1,52 @@
-# Collection deployment decision — 2 December 2026
+# Deploying and upgrading a local Collection
 
-The supported product target for this iteration is a local embedded retrieval library and CLI.
-Keep HNSW as the graph engine while the research comparison remains unresolved. No measured result
-justifies replacing the graph with a new architecture or adopting the Python exact-buffer pilot
-as a production implementation.
+Epzero supports an embedded document collection, a snapshot CLI and a local REST server. The
+document write and upgrade behavior described here applies to OSS 1.2.2.
 
 ## Concurrency and persistence
 
-Use one owned Collection object per in-process application, or the cooperating CLI commands for
-folder-based updates. Wrapper operations serialize access to one object. CLI writers lock the
-entire load/update/publish operation. A saved generation is the durable unit; unfinished updates
-are discarded on restart before publication. Separately loaded Python objects are last-writer-wins.
+Use `Collection.build()` and `save()` when a whole saved generation is the unit you want to publish.
+CLI writers lock the load/update/publish operation. In Python, `save(folder, if_unmodified=True)`
+detects another writer publishing a newer generation.
 
-The native `Database` class has vector WAL functionality, but it does not make Collection's
-document IDs and keyword index transactional. Do not combine these APIs and describe the result
-as a transactional document database. A shared service would need one authoritative writer,
-idempotent update IDs, atomic vector/text/document journal records, recovery replay, and a defined
-read-consistency contract. That is a separate design with different operational requirements.
+Use `Collection.open(folder, dim=..., sync="always")` for incremental document writes. Hold one
+Collection handle per folder. The native Database journals vectors, and the document journal records
+which labels and modalities belong to each document. REST uses the same write path. Validation errors
+leave the preceding document visible. A storage error can explicitly report a committed change or an
+uncertain outcome. Close and reopen the folder, then read the affected IDs before retrying. REST uses
+HTTP 500 for journal I/O errors. Clients needing exactly-once retries still need request identifiers.
+Close the Collection before moving its folder. A separately retained `collection.index` also owns
+the native vector journal and should be released before moving or deleting the folder on Windows.
 
-Decision: do not add a hosted service or document WAL in this iteration. Neither is necessary for
-the local product or arrival-cohort experiments. Revisit when an application needs concurrent
-clients, per-document durable acknowledgments, or throughput beyond serialized snapshot writes.
+## Upgrading a 1.2.1 REST folder
+
+1. Stop the old writer and copy the entire collection folder to a backup, including `vectors/`,
+   both journals and the snapshots. Use a separate working copy for a trial upgrade.
+2. In the upgraded library, open that copy by its collection folder name. The first open imports the
+   valid prefix of `sidecars.wal`, drops sidecar entries for retired document labels and publishes the
+   modality settings in `durable.json`. Both the Python and REST entry points do this. The importer
+   scans stored sidecar labels and writes new snapshots, so allow time and free disk space on first open.
+3. Inspect the recovery report, compare the count with the application and run a known query for each
+   modality. With the default sync mode, a single replacement records all supplied modalities together.
+
+   ```python
+   from epzero import Collection
+
+   with Collection.open("trial-copy/docs") as docs:
+       print(len(docs), docs.recovery)
+       docs.checkpoint()
+   ```
+
+The report's `legacy_server_sidecars` entry counts imported records, ignored tail bytes and stale
+entries removed. The legacy journal is retained. Subsequent opens use the document journal.
+Opening an incomplete checkpoint reports the missing file. Restore the matching folder before retrying.
+To roll back to the older server, restore the complete pre-upgrade backup. Running an older writer
+against the upgraded folder can separate dense and sparse state again.
+
+`rejected_legacy_metadata_adds` counts an older failure where metadata validation rejected an add
+and its proposed vectors are absent. Recovery preserves the prior live version and reports the count
+until checkpoint. Conflicting vector evidence raises a recovery error. A 1.2.1 request that actually
+wrote a dense row while omitting a sidecar needs application data to reconstruct the missing embedding.
 
 ## Operating a local collection
 
@@ -38,7 +64,7 @@ Local process-exit tests do not certify power-loss durability or a network files
 delete `.collection.lock` while any process uses the folder. Older readers must upgrade for v2
 metadata and do not participate in the new locking protocol.
 
-## Release validation boundaries
+## Historical validation of the December 2 snapshot release candidate
 
 Linux source-built wheels, native tests, mixed workload observations, compatibility fixtures and
 recovery tests are recorded with hashes in the independent-work checkpoint. A local Linux wheel

@@ -108,11 +108,21 @@ def test_patience_prefetch_and_per_query_guard(data):
     assert (index.search(queries, k=10, ef=200)[0] == plain).all()
 
     guard = epzero.RecallGuard(index, target=0.9, per_query=True, sample_rate=1.0, min_samples=20, window=100)
+    guard.search(queries[:1], k=10)
+    guard.drain()
+    (first,) = guard.report()
+    assert first["segment"] == "unfiltered" and first["samples"] == 1
     for _ in range(5):
         guard.search(queries, k=10)
         guard.drain()
     (row,) = guard.report()
-    assert row["segment"] == "unfiltered" and row["samples"] > 0
+    assert row["segment"] == "unfiltered" and 0 <= row["samples"] <= 100
+    if row["samples"] == 0:
+        # An adjustment on the last sample starts a fresh window for the new beam.
+        assert row["changes"] > 0
+        guard.search(queries[:1], k=10)
+        guard.drain()
+        assert guard.report()[0]["samples"] == 1
 
 
 def test_text_index_and_hybrid_search(tmp_path, data):

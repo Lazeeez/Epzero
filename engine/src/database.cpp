@@ -760,6 +760,17 @@ std::size_t Database::refine_links(std::size_t threads, std::size_t ef, std::siz
   return refined;
 }
 
+std::size_t Database::refine_growth(double threshold, std::size_t threads) {
+  std::lock_guard lock(write_lock_);
+  std::size_t refined;
+  {
+    std::unique_lock exclusive(index_lock_);
+    refined = index_->refine_growth(threshold, threads);
+  }
+  if (refined > 0) checkpoint_locked();
+  return refined;
+}
+
 void Database::set_extra_backlinks(std::size_t count) {
   std::lock_guard lock(write_lock_);
   std::unique_lock exclusive(index_lock_);
@@ -839,6 +850,11 @@ std::size_t Database::memory_bytes() const {
 bool Database::contains(std::uint64_t label) const {
   std::shared_lock lock(index_lock_);
   return index_->contains(label);
+}
+
+std::vector<std::uint64_t> Database::live_labels() const {
+  std::shared_lock lock(index_lock_);
+  return index_->live_labels();
 }
 
 bool Database::get_vector(std::uint64_t label, float* out) const {

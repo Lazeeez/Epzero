@@ -132,6 +132,7 @@ class Database {
   // Reconnects links (optionally from `first` onward / `around` them) to repair incremental arrival bias,
   // then checkpoints durably. Returns how many nodes were refined.
   std::size_t refine_links(std::size_t threads = 0, std::size_t ef = 0, std::size_t first = 0, bool around = false);
+  std::size_t refine_growth(double threshold, std::size_t threads = 0);
   // Links each future insertion from this many nearby nodes it did not choose (arrival-bias mitigation).
   void set_extra_backlinks(std::size_t count);
 
@@ -141,6 +142,7 @@ class Database {
   std::size_t deleted_count() const;  // tombstone slots awaiting compaction
   std::size_t memory_bytes() const;
   bool contains(std::uint64_t label) const;
+  std::vector<std::uint64_t> live_labels() const;
   bool get_vector(std::uint64_t label, float* out) const;
   const HnswIndex& index() const { return *index_; }
   std::uint64_t fsync_count() const noexcept { return fsync_count_.load(std::memory_order_relaxed); }

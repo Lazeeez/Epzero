@@ -4,6 +4,39 @@ import pytest
 import epzero
 
 
+def test_growth_refinement_tracks_each_new_tail_once():
+    data = np.random.default_rng(31).normal(size=(500, 16)).astype(np.float32)
+    idx = epzero.build(data[:200], M=8, ef_construction=40, threads=1, quantization="none")
+    idx.add(data[200:400])
+    first = epzero.auto_maintain(idx, threads=1)
+    assert "refined_links" in first["actions"] and 200 <= first["refined_nodes"] <= 400
+    assert epzero.auto_maintain(idx, threads=1)["refined_nodes"] == 0
+    idx.add(data[400:450])
+    assert epzero.auto_maintain(idx, threads=1)["refined_nodes"] == 0
+    idx.add(data[450:])
+    next_pass = epzero.auto_maintain(idx, threads=1)
+    assert "refined_links" in next_pass["actions"] and 100 <= next_pass["refined_nodes"] <= 500
+    assert epzero.auto_maintain(idx, threads=1)["actions"] == []
+
+
+def test_maintenance_compacts_collection_sidecars_and_checks_queries_first(tmp_path):
+    ids = [str(i) for i in range(20)]
+    vectors = np.random.default_rng(18).normal(size=(20, 4)).astype(np.float32)
+    with epzero.Collection.open(tmp_path, dim=4, text=True, sparse=True, multivector_dim=4) as col:
+        col.add(ids, vectors, texts=ids, sparse_vectors=[([1], [1])] * 20, multivectors=vectors[:, None, :])
+        col.remove(ids[:10])
+        with pytest.raises(ValueError, match="queries"):
+            epzero.auto_maintain(col, queries=[[1, 0]])
+        assert col.index.deleted_count == 10
+        report = epzero.auto_maintain(col)
+        assert "compacted" in report["actions"] and report["index"] is col.index
+        assert col.sparse.storage_stats["document_slots"] == 10
+        assert (tmp_path / "docs.wal").stat().st_size == 0
+    with epzero.Collection.open(tmp_path) as col:
+        assert len(col.sparse) == len(col.multivector) == len(col) == 10
+        assert col.maintain()["actions"] == []
+
+
 def clustered(n, dim, latent, seed=0):
     """Rows near a `latent`-dimensional subspace: most of the variance in few directions."""
     rng = np.random.default_rng(seed)

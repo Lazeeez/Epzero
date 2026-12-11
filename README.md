@@ -127,7 +127,7 @@ the 3D view; browsers too old for WebAssembly SIMD get a clear explanation.
 > (`balanced`/`fast`/`streaming`/`high_recall`), zero-sample online shift fallback
 > (`auto_shift_fallback`) + `search_stats()`, zero-knob `auto_maintain()`, non-blocking concurrent
 > `Index.add()`, leader/follower `Database` WAL group commit, hardened `epzero-serve` (OpenAPI 3.0,
-> Bearer auth, native TLS, Prometheus `/metrics`, `sidecars.wal`), ARMv8.2 SDOT kernels, a
+> Bearer auth, native TLS, Prometheus `/metrics`, durable multimodal search), ARMv8.2 SDOT kernels, a
 > reproducible SIGMOD ablation/LaTeX harness (`bench/sigmod_harness.py`), and an upgraded
 > `epzero-node`/`epzero-router` cluster with end-to-end TLS + Bearer auth, `-min-isr` /
 > `-strict-failover` quorum fencing, online maintenance RPCs, and replicated Sparse/MultiVector/Binary

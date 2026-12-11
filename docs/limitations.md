@@ -1,8 +1,29 @@
 # Known limitations and trade-offs
 
-What Epzero 1.2.1 does not do well, or does only with a trade-off, as of 8 December 2026. Each item says what was
-measured, on what, and what to do about it. Losses against other libraries are also listed run by run in the
-[scoreboard](scoreboard.md); the [performance log](performance.md) has the measurements.
+The document and maintenance fixes below are included in OSS 1.2.2. The performance
+figures are historical. The [scoreboard](scoreboard.md) and [performance log](performance.md)
+identify the workload and settings for each comparison.
+
+## Document writes and upgrades
+
+| Consumer operation | 1.2.1 caveat | 1.2.2 behavior |
+| --- | --- | --- |
+| Replace a document with invalid metadata | A rejected add can leave a document journal record that prevents reopening. | The document journal commits after all supplied indexes accept the batch. A rejected replacement preserves the previous document. |
+| Patch several documents | A later invalid field can leave earlier rows changed in memory. | Collection rolls back staged rows on rejection. A successful durable batch uses one document record. |
+| Upsert through REST | A rejected modality can leave a dense document, and an old sparse or MaxSim label can consume a top result after replacement. | REST sends the whole request through Collection. Replacement retires all old modalities. An omitted optional sparse or token vector leaves the new document without that modality. |
+| Run growth maintenance repeatedly | A calibrated graph can refine the same tail on every call. | The open graph tracks processed slots and waits for the next growth threshold. The report includes the number of refined nodes. Reloading a graph resets this cursor. |
+
+For a 1.2.1 REST folder, keep a closed backup before the first upgrade. Opening the folder imports the
+legacy sidecar journal and publishes updated snapshots. A dense document already acknowledged or
+partially written by the old server stays present. An embedding missing from that folder needs its source
+data to rebuild. Recovery details and the rollback procedure are in the [deployment guide](collection-deployment.md).
+
+Maintenance still takes an exclusive graph lock for structural work. It has no elapsed-time or peak-memory
+budget. In a seeded 200-to-400-vector check, the first growth pass visited 394 nodes, including older
+neighbors, and an immediate second pass visited zero. This count measures work on that graph.
+Recall still needs an independent sample of representative queries.
+When RecallGuard changes its search beam, it starts a fresh sampling window. A report with
+`samples == 0` means that the current window has no measurement yet, even after `drain()` completes.
 
 ## Speed
 
@@ -68,13 +89,16 @@ measured, on what, and what to do about it. Losses against other libraries are a
   `epzero.Collection.open(folder, dim=..., text=...)` (or migrate any snapshot with `Collection.to_durable(folder)`),
   which pairs `epzero.Database` (CRC32C WAL + auto-grow + online compaction + filtered search + `health()` /
   `refine_links()` / `set_extra_backlinks()`) with an exclusively locked, auto-checkpointing CRC32-framed
-  `docs.wal` and atomic `checkpoint()`.
+  `docs.wal`. A durable checkpoint writes several index files and advances the document sequence after those writes.
 - **RAM-resident working set.** Epzero OSS loads the entire index into RAM (`Database` and `Collection` do not
   page vectors off disk with mmap). Compaction and snapshot migration temporarily need memory for both the old
   and new graphs.
 - **Durability boundaries.** Atomic generation saves and WAL fsyncs survive process crashes and torn WAL tails;
   unbuffered power loss on consumer drives and network filesystems (NFS/SMB) are not certified.
-- **Concurrency model.** Concurrent searches run lock-free across threads via a shared reader lock with a persistent
+- **Python and REST concurrency.** Operations on one Collection serialize under its lock. A batch query can use
+  native threads. Service latency under concurrent search, updates and maintenance needs a service-level measurement.
+  Consumers that access raw index objects directly take responsibility for coordinating those operations.
+- **Native index concurrency.** Concurrent searches share a reader lock and a persistent
   thread pool. `Index.add()` takes only the shared lock on the fast path (allowing concurrent readers and concurrent
   writers to scale in parallel on HNSW's per-node locks), acquiring the exclusive lock only when capacity must grow
   (`reserve()`). Under `SyncMode::Always`, concurrent `Database::upsert()`/`remove()` callers automatically coalesce
@@ -111,7 +135,7 @@ measured, on what, and what to do about it. Losses against other libraries are a
   Damerau-Levenshtein fuzzy `term~` / `max_edits`) directly into standalone `Collection` (both snapshot and durable
   `docs.wal` modes, including hybrid RRF and ColBERT stage-2 reranking). Also includes direct `Index.add_int8()`, a
   hardened zero-dependency HTTP/REST server (`epzero-serve` / `EpzeroServer` with OpenAPI 3.0, Bearer auth, native TLS,
-  Prometheus `/metrics`, request body/timeout limits, and crash-safe CRC32 `sidecars.wal`), and an optional native
+  Prometheus `/metrics` and request body/timeout limits), and an optional native
   CUDA C++ GPU backend (`EPZERO_BUILD_CUDA=AUTO|ON|OFF`: `GpuIndex` FP32/FP16 Tensor-Core GEMM with
   `remove`/`upsert`/`compact`/`filter`, `MultiGpuIndex` multi-device sharded exact search with parallel fan-out,
   `GpuHnswIndex` warp-cooperative graph traversal with optional 4x VRAM-compressed GPU-resident SQ8 (`use_sq8=True`)

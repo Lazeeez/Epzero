@@ -43,7 +43,7 @@ The [Python 1.0 contract](https://github.com/Lazeeez/Epzero/blob/main/docs/pytho
 - **Durable & servable:** `Database` (CRC32C leader/follower group-commit WAL + checkpoints),
   `Collection.open()` (crash-safe WAL-backed dense + text + metadata + sparse + multivector +
   binary collections), and the zero-dependency `epzero-serve` / `EpzeroServer` HTTP/REST server
-  (OpenAPI 3.0, Bearer auth, native TLS, Prometheus `/metrics`, `sidecars.wal`, multi-modal endpoints).
+  (OpenAPI 3.0, Bearer auth, native TLS, Prometheus `/metrics` and multimodal endpoints).
 - **8-bit & 4-bit quantization:** SQ8 with exact re-ranking (stopped early per query), automatic
   4-bit SQ8 on flat high-dimensional spaces (`nav_dim == 0`, `dim >= 256`, `recall <= 0.96`),
   `BuildPreset` (`balanced`/`fast`/`streaming`/`high_recall`), and 4-bit Extended RaBitQ

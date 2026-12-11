@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.2 (2026-12-11)
+
+- Python and REST now commit a document batch through the same Collection journal. Rejected replacement
+  and metadata batches preserve earlier rows. Sparse and MaxSim replacements retire the previous label.
+- Opening a 1.2.1 REST folder imports its legacy modality snapshots and journal. Recovery reports retired
+  entries and recognized rolled-back metadata writes. Back up the closed folder before upgrading.
+- Document journal appends handle short writes and sync errors. An uncertain rollback requires a reopen.
+  Reopening reconciles uncommitted vector labels across gaps left by failed reservations.
+- Opening a checkpoint reports missing component files before reconciling vectors. Closing a durable
+  Collection releases its native vector journal so the closed folder can be moved or removed on Windows.
+- Growth maintenance remembers the processed tail for the lifetime of the open graph and reports
+  `refined_nodes`. Collection maintenance compacts its modality indexes and checkpoints durable collections.
+
 ## 1.2.1 (2026-12-08)
 
 Hardening, self-healing upkeep, GPU exact rerank, cluster TLS/quorum/sidecar replication, and benchmark-freeze release:

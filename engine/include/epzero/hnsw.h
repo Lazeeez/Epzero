@@ -291,6 +291,8 @@ class HnswIndex {
   // link to on layer 0, so that they can choose the new nodes beside them. Returns the nodes refined.
   std::size_t refine_links(std::size_t threads = 0, std::size_t ef = 0, bool exact = false,
                            std::size_t first = 0, bool around = false);  // ef 0: ef_construction
+  // Refine a sufficiently grown tail once per open graph. Same exclusive access as refine_links().
+  std::size_t refine_growth(double threshold, std::size_t threads = 0);
 
   // HnswParams::extra_backlinks for the insertions from now on. It is not saved with the index, so an
   // index that keeps growing sets it again after load(). Must not run concurrently with add().
@@ -591,6 +593,7 @@ class HnswIndex {
   std::size_t prefetch_depth_ = std::numeric_limits<std::size_t>::max();  // everything up front
   std::size_t prefetch_lines_ = 1;
   IndexProfile profile_;
+  std::size_t refined_slots_ = 0;
 
   // Optional payload-aware shortcut edges (CSR format, indexed by internal slot id). Empty when unused.
   std::vector<std::uint32_t> payload_offsets_;
