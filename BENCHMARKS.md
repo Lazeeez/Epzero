@@ -1,5 +1,12 @@
 # Reproducing the benchmarks
 
+## Release coverage
+
+The [paired CPU results](docs/paired-cpu-20261212.md) cover OSS 1.2.2 and Pro 1.3.1. The
+[release protocol](scripts/pace/paired/README.md) targets OSS 1.3.0 and Pro 1.4.0. Its results
+are pending validation. Use the [VIBE adapter](vibe/README.md) to exercise the public OSS
+release through the upstream runner. Adapter tests check interoperability and supply no ranking.
+
 **Evidence status:** these are maintainer-run measurements. Public code and datasets support reproduction; they do not establish independent execution or a public leaderboard position. Each result applies to its recorded versions, hardware, parameters and query selection. Public benchmark integration is tracked in [the launch plan](docs/stable-launch-20261202.md).
 
 This guide lets anyone check Epzero's published numbers on their own machine. The steps are

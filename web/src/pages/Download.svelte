@@ -4,9 +4,26 @@
   import { router } from "../lib/router.svelte";
   import { spotlight } from "../lib/spotlight";
 
-  // What 1.2 / 1.2.1 add, and what 0.4–1.1 already did. Each with the figure that backs it.
-  const NEW = "1.2";
+  const NEW = "1.3";
   const features = [
+    {
+      title: "Retry interrupted imports",
+      since: "1.3",
+      text: "Use a batch ID in Python, REST or the snapshot CLI. Repeat the same request after a lost response. A different payload with the same ID is rejected.",
+      figure: "Up to 65,536 recent batch IDs per collection",
+    },
+    {
+      title: "Schedule graph maintenance",
+      since: "1.3",
+      text: "Preview pending work with maintain(dry_run=True). Limit the number of new slots refined per call or defer compaction when a second graph would exceed your allowance.",
+      figure: "Refinement progress survives a restart",
+    },
+    {
+      title: "Check your embedding model",
+      since: "1.3",
+      text: "Store a model fingerprint with the collection. Supply it again on open to catch a changed model revision, normalization setting or query prefix before mixing vectors.",
+      figure: "Optional fingerprint validation on open",
+    },
     {
       title: "Native CUDA GPU & Multi-GPU",
       since: "1.2",
@@ -392,7 +409,7 @@ epzero-collection prune ./documents --keep 2 --apply`,
     <p class="eyebrow">Download</p>
     <h1><span class="gradient-text">pip install epzero</span><br />and it configures itself.</h1>
     <p class="section-lede">
-      The engine behind this site, from Python: it chooses its own settings for your data and your machine, says why, keeps itself accurate as
+      The engine behind this site, from Python: it chooses its own settings for your data and your machine, says why, offers maintenance as
       the data changes, and plugs into LangChain, LlamaIndex and Haystack. Open source, MIT licensed.
     </p>
     <div class="install" use:spotlight>
@@ -402,11 +419,11 @@ epzero-collection prune ./documents --keep 2 --apply`,
       </button>
     </div>
     <p class="release">
-      <span class="tag next">1.2.1</span> on
+      <span class="tag next">1.3.0</span> on
       <a href="https://pypi.org/project/epzero/" target="_blank" rel="noopener noreferrer">PyPI</a>
       and
       <a href="https://github.com/Lazeeez/Epzero" target="_blank" rel="noopener noreferrer">GitHub</a>
-      now, for Linux, macOS and Windows. The <span class="tag next">1.2</span> tags mark what it adds.
+      now, for Linux, macOS and Windows. The <span class="tag next">1.3</span> tags mark new features. Back up your closed collection before upgrading.
     </p>
   </header>
 
@@ -497,13 +514,13 @@ epzero-collection prune ./documents --keep 2 --apply`,
   <section id="editions" class="container block" aria-labelledby="editions-title">
     <h2 id="editions-title" class="block-title" use:reveal>Editions</h2>
     <p class="caption lead" use:reveal>
-      Epzero is open-core: the full 1.2.1 engine is MIT-licensed on PyPI, while <strong>Epzero Pro 1.3</strong> adds our proprietary
+      Epzero is open-core: the full 1.3.0 engine is MIT-licensed on PyPI, while <strong>Epzero Pro 1.4</strong> adds our proprietary
       <code>SAH-SQ4</code> engine, disk-tiered <code>v7 mmap</code> + writable <code>MmapOverlay</code>, and GPU SAH-SQ4 offload for
       demanding high-dimensional, out-of-core, and cross-modal workloads.
     </p>
     <div class="editions">
       <article class="card edition" use:reveal use:spotlight>
-        <span class="tag now">Open Source · MIT · 1.2.1</span>
+        <span class="tag now">Open Source · MIT · 1.3.0</span>
         <h3>Epzero</h3>
         <p>
           Full C++20 HNSW engine with 8-bit &amp; 4-bit SQ8/RaBitQ quantization, principal-direction walk, <code>epzero.build</code>
@@ -519,24 +536,23 @@ epzero-collection prune ./documents --keep 2 --apply`,
         <p class="edition-meta"><code>pip install epzero</code> · MIT licensed</p>
       </article>
       <article class="card edition pro" use:reveal={0.08} use:spotlight>
-        <span class="tag next">1.3.0 · Commercial Early Access</span>
+        <span class="tag next">1.4.0 · Stable CPU library</span>
         <h3>Epzero Pro</h3>
         <p>
-          Everything in Epzero 1.2.1 plus our proprietary <strong>SAH-SQ4</strong> coupled subspace-rotated 4-bit traversal engine,
+          Everything in Epzero 1.3.0 plus our proprietary <strong>SAH-SQ4</strong> coupled subspace-rotated 4-bit traversal engine,
           single-file disk-tiered <code>v7 mmap</code> with batched async OS prefetch, crash-safe writable RAM delta <code>MmapOverlay</code>
           (<code>overlay.wal</code> + atomic <code>flush_to_v7</code> + <code>epzero-node --mmap-overlay</code>), CUDA GPU SAH-SQ4
           training/bridging, C++ automatic 4-bit/8-bit fallback (<code>measure_quantization</code>), and
           <code>epzero-node --quantization sah4</code>—drop-in compatible with the <code>epzero</code> Python API.
         </p>
         <p class="edition-stats num">
-          First Xeon Gold 6226 pass (early SAH-SQ4 vs 1.0): 1.06–1.20× on text, 1.61–1.89× on COCO/LAION text→image (6/11 wins;
-          Pro 1.3.0 adds auto 8-bit fallback). Full Xeon/EPYC/Xeon 6 reruns next.
+          In a Pro 1.3.1 benchmark at k=100 on GIST, SAH4-half reduced p99 from 0.998 ms with Pro auto to 0.749 ms. On COCO at the same depth it raised p99 from 1.565 to 2.116 ms. Start with auto and check the explicit preset on representative queries at your required recall.
         </p>
         <div class="edition-cta">
-          <a class="btn btn-primary" href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20Early%20Access">Request early access</a>
-          <a class="btn btn-ghost" href={router.href("home", "#pro")}>Preview benchmarks</a>
+          <a class="btn btn-primary" href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20License">Request a license</a>
+          <a class="btn btn-ghost" href={router.href("benchmarks", "#pro-benchmarks")}>Compare benchmark results</a>
         </div>
-        <p class="edition-meta"><a href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20Early%20Access">licensing@epzero.dev</a> · Commercial early access</p>
+        <p class="edition-meta"><a href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20License">licensing@epzero.dev</a> · Licensed private wheels</p>
       </article>
     </div>
   </section>

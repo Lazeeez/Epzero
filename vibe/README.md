@@ -5,12 +5,11 @@ including out-of-distribution queries (text searching images, for example). `epz
 in its format: the adapter (`module.py`), the parameter grid (`config.yml`) and the container
 (`image.def`, pinned to a released version).
 
-The adapter builds each index with `epzero.build`, so Epzero configures itself for each dataset, and
-VIBE sweeps the beam width. On out-of-distribution datasets VIBE passes sample queries (`fit_ood`), and
-Epzero calibrates its search on them and runs `check_walk=True` so cross-modal query shift (e.g. text
-searching images) automatically drops principal-direction traversal when full-dimension 8-bit codes are
-faster or more accurate. `query()` passes contiguous float32 vectors directly without per-query slicing
-or mask-copy overhead. Builds and queries use one thread, as VIBE requires.
+The adapter pins OSS 1.3.0 and builds each index with `epzero.build`. Small datasets below
+1,000 rows use full precision. For larger datasets, check the recorded `epzero_plan` for the
+chosen representation. VIBE sweeps the search beam width. For out-of-distribution datasets,
+`fit_ood` samples up to 1,000 learning queries with a fixed seed and enables `check_walk` when
+samples are available. Builds and searches use one thread.
 
 ## Running it
 
@@ -22,8 +21,8 @@ python3 run.py --dataset laion-clip-512-normalized --algorithm epzero
 ./export_results.sh && ./plot.sh --dataset laion-clip-512-normalized
 ```
 
-To submit, open a pull request adding `vibe/algorithms/epzero/` and a row in VIBE's algorithm table
-with the pinned version.
+Track the [upstream submission](https://github.com/vector-index-bench/vibe/pull/24).
+Runner compatibility tests do not establish an independent performance ranking.
 
 ## On PACE
 

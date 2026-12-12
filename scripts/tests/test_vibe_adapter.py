@@ -17,10 +17,11 @@ import epzero
 
 
 @pytest.mark.parametrize("metric", ["euclidean", "cosine", "normalized", "ip"])
-def test_upstream_runner_and_exact_neighbors(metric):
+@pytest.mark.parametrize(("rows", "encoding"), [(320, "none"), (1280, "sq8")])
+def test_upstream_runner_and_exact_neighbors(metric, rows, encoding):
     pytest.importorskip("numba")
     rng = np.random.default_rng(721)
-    x = rng.normal(size=(320,16)).astype(np.float32)
+    x = rng.normal(size=(rows,16)).astype(np.float32)
     q = rng.normal(size=(6,16)).astype(np.float32)
     if metric == "normalized":
         x /= np.linalg.norm(x,axis=1,keepdims=True)
@@ -29,13 +30,13 @@ def test_upstream_runner_and_exact_neighbors(metric):
     algo = Epzero(metric,16,100)
     algo.fit(x)
     np.testing.assert_array_equal(x,original)
-    algo.set_query_arguments(320)
+    algo.set_query_arguments(rows)
     attrs, results = run_individual_query(algo,x,q,metric,10,1,False)
     assert attrs['epzero_version'] == epzero.__version__
     plan = json.loads(attrs['epzero_plan'])
     assert attrs['epzero_build_threads'] == attrs['epzero_query_threads'] == 1
     assert plan['seed'] == attrs['epzero_build_seed'] == 42
-    assert plan['quantization'] == 'sq8'
+    assert plan['quantization'] == encoding
     from vibe.distance import metrics
     recalls = []
     for query, (_, pairs) in zip(q,results):

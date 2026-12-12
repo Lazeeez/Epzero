@@ -511,62 +511,21 @@
   </section>
 
   <section id="pro-benchmarks" class="container block pro-bench" aria-labelledby="pro-bench-title">
-    <h2 id="pro-bench-title" class="block-title" use:reveal>Epzero Pro: first SAH-SQ4 server results</h2>
-    <p class="caption lead" use:reveal>
-      <strong>Epzero Pro 1.3</strong> adds our proprietary <strong>SAH-SQ4</strong> (Signal-Aligned Hadamard 4-bit) traversal,
-      disk-tiered <code>v7 mmap</code> with async prefetch and crash-safe <code>MmapOverlay</code> (embedded &amp; <code>epzero-node --mmap-overlay</code>),
-      GPU SAH-SQ4 offload, and C++ automatic 4-bit/8-bit fallback on top of the same C++20 SIMD core. First server results below compare an early
-      SAH-SQ4 build (before C++ automatic 8-bit fallback) against Epzero 1.0's automatic configuration on one Intel Xeon Gold 6226 core (10
-      neighbours, recall 0.95). It was faster on 6 of 11 datasets and slower on 5. Frozen PACE reruns of Epzero 1.2.1 and Pro 1.3.0 via the unified
-      <code>bench/sigmod_harness.py</code> (Xeon Gold, AMD EPYC, Intel Xeon 6, and CUDA GPUs) are next.
-    </p>
-    <div class="card panel" use:reveal use:spotlight>
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <div class="table-wrap pro-wrap stack" tabindex="0" role="region" aria-label="Epzero Pro first server results">
-        <table class="pro-table">
-          <thead>
-            <tr>
-              <th>Dataset</th>
-              <th>SAH-SQ4 (Pro)</th>
-              <th>Epzero 1.0</th>
-              <th>Pro ÷ 1.0</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each [
-              ["Yahoo Answers · 384-d text", "16,142", "13,489", "1.20×", true],
-              ["GooAQ · 768-d text", "16,811", "14,060", "1.20×", true],
-              ["arXiv · 768-d text", "14,442", "12,835", "1.13×", true],
-              ["AG News · 1,024-d text", "13,857", "13,036", "1.06×", true],
-              ["DBpedia · 1,536-d text", "4,838", "7,213", "0.67×", false],
-              ["GIST · 960-d image", "2,542", "3,057", "0.83×", false],
-              ["ImageNet · 512-d CLIP", "5,319", "14,087", "0.38×", false],
-              ["GloVe · 100-d words", "below 0.95 (max 0.874)", "1,089", "—", false],
-              ["COCO · text → image", "5,097", "3,170", "1.61×", true],
-              ["LAION · text → image", "2,209", "1,171", "1.89×", true],
-              ["ImageNet · text → image (ALIGN)", "3,478", "3,537", "0.98×", false],
-            ] as [name, pro, open, ratio, win] (name)}
-              <tr>
-                <td>{name}</td>
-                <td class:win data-label="SAH-SQ4 (Pro)">{pro}</td>
-                <td data-label="Epzero 1.0">{open}</td>
-                <td class:win data-label="Pro ÷ 1.0">{ratio}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    </div>
-    <p class="caption" use:reveal>
-      Pro reranks with 16-bit vectors; so does Epzero 1.0 on the in-distribution rows (on text → image rows it keeps 32-bit vectors,
-      with check_walk). Text → image rows learn from 1,000 training queries, never the test queries. The early build lost where 4 bits
-      could not hold the ranking (DBpedia, ImageNet-CLIP, GloVe); Pro 1.3.0 now ships native C++ <code>measure_quantization</code>
-      automatic 8-bit fallback and an upgraded <code>ef</code>-inflation cost-model planner to handle those regimes automatically. Earlier
-      checks on a synthetic 8,000-vector, 512-d text → image benchmark (laptop, one thread) kept recall@10 at 99.45–99.95% with
-      50–5,000 training queries, against 88.70–97.80% for a query-only projection. See the
-      <a href={router.href("home", "#pro")}>Epzero Pro preview</a> or
-      <a href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20Early%20Access">request early access (licensing@epzero.dev)</a>.
-    </p>
+    <h2 id="pro-bench-title" class="block-title" use:reveal>Historical CPU comparison · December 2026</h2>
+    <p class="caption lead">Maintainer-run PACE comparison of OSS 1.2.2 and Pro 1.3.1. These historical results predate OSS 1.3.0 and Pro 1.4.0. Single-thread search on a Xeon Gold 6226. Each of three independent index builds used 24 build threads. For each build we selected the fastest measured search effort reaching 95% recall and report median QPS across builds. The selected efforts can achieve different recall. External engines were FAISS HNSW, hnswlib, Glass, and Glass SQ4.</p>
+    <div class="table-wrap pro-wrap stack"><table class="pro-table">
+      <thead><tr><th scope="col">Dataset</th><th scope="col">k</th><th scope="col">OSS auto</th><th scope="col">Pro auto</th><th scope="col">Pro SAH4-half</th><th scope="col">Fastest external</th></tr></thead>
+      <tbody>
+        <tr><td data-label="Dataset">GIST</td><td data-label="k">10</td><td data-label="OSS auto">3,099</td><td data-label="Pro auto">3,165</td><td data-label="Pro SAH4-half">3,091</td><td data-label="Fastest external">354 · Glass</td></tr>
+        <tr><td data-label="Dataset">GIST</td><td data-label="k">100</td><td data-label="OSS auto">1,075</td><td data-label="Pro auto">1,164</td><td data-label="Pro SAH4-half">1,559</td><td data-label="Fastest external">455 · Glass</td></tr>
+        <tr><td data-label="Dataset">GooAQ</td><td data-label="k">10</td><td data-label="OSS auto">15,258</td><td data-label="Pro auto">15,425</td><td data-label="Pro SAH4-half">16,680</td><td data-label="Fastest external">16,745 · Glass SQ4</td></tr>
+        <tr><td data-label="Dataset">GooAQ</td><td data-label="k">100</td><td data-label="OSS auto">4,299</td><td data-label="Pro auto">4,369</td><td data-label="Pro SAH4-half">4,826</td><td data-label="Fastest external">5,580 · Glass SQ4</td></tr>
+        <tr><td data-label="Dataset">COCO</td><td data-label="k">10</td><td data-label="OSS auto">1,524</td><td data-label="Pro auto">1,530</td><td data-label="Pro SAH4-half">1,273</td><td data-label="Fastest external">1,104 · hnswlib</td></tr>
+        <tr><td data-label="Dataset">COCO</td><td data-label="k">100</td><td data-label="OSS auto">1,075</td><td data-label="Pro auto">1,063</td><td data-label="Pro SAH4-half">651</td><td data-label="Fastest external">1,279 · Glass</td></tr>
+      </tbody>
+    </table></div>
+    <p class="caption">At k=100 on GIST, SAH4-half reduced p99 from 0.998 ms with Pro auto to 0.749 ms. On COCO at the same depth it raised p99 from 1.565 to 2.116 ms. Start with auto and check the explicit preset on representative queries at your required recall.</p>
+    <p class="caption"><a href="/benchmarks/pace-7687550-operating-points.csv" download>Download all recall floors and p99 measurements</a> · <a href="/benchmarks/pace-7687550-paired-summary.csv" download>Download per-build throughput</a></p>
   </section>
 
 </div>
@@ -1053,11 +1012,6 @@
   }
   .pro-bench td {
     white-space: normal;
-  }
-  .pro-bench td.win {
-    color: var(--good);
-    font-weight: 700;
-    white-space: nowrap;
   }
   @media (max-width: 720px) {
     .pro-wrap {

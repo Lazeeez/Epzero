@@ -21,8 +21,8 @@
     },
     {
       tag: "Drop-in & cluster-ready",
-      title: "Everything in 1.2.1, plus Pro cluster nodes",
-      text: "Includes all Epzero Open Source 1.2.1 capabilities (auto_maintain, GPU SQ8 + on-GPU rerank, MultiGpuHnswIndex, Sparse/ColBERT/Binary, TLS/quorum cluster) plus epzero-node --quantization sah4, --mmap-overlay, and online RetrainSah / BridgeQueries RPCs—drop-in compatible with the epzero Python API.",
+      title: "Everything in 1.3.0, plus Pro cluster nodes",
+      text: "Includes all Epzero Open Source 1.3.0 capabilities (auto_maintain, GPU SQ8 + on-GPU rerank, MultiGpuHnswIndex, Sparse/ColBERT/Binary, TLS/quorum cluster) plus epzero-node --quantization sah4, --mmap-overlay, and online RetrainSah / BridgeQueries RPCs—drop-in compatible with the epzero Python API.",
     },
   ];
 
@@ -65,11 +65,11 @@
 <section class="pro section" id="pro" aria-labelledby="pro-title">
   <div class="container">
     <header use:reveal>
-      <p class="eyebrow"><span class="status-dot" aria-hidden="true"></span> Epzero Pro 1.3 · Commercial Early Access</p>
+      <p class="eyebrow"><span class="status-dot" aria-hidden="true"></span> Epzero Pro 1.4.0 · Stable CPU library</p>
       <h2 id="pro-title" class="section-title">SAH-SQ4, disk-tiered mmap &amp; GPU acceleration.</h2>
       <p class="section-lede">
         Epzero Open Source (<code>pip install epzero</code>, MIT) remains free and self-contained. Alongside it,
-        <strong>Epzero Pro 1.3</strong> adds our proprietary <strong>SAH-SQ4</strong> (Signal-Aligned Hadamard 4-bit) engine,
+        <strong>Epzero Pro 1.4</strong> adds our proprietary <strong>SAH-SQ4</strong> (Signal-Aligned Hadamard 4-bit) engine,
         disk-tiered <code>v7 mmap</code> with async prefetch and writable <code>MmapOverlay</code>, GPU-accelerated SAH-SQ4 training
         and bridging, and C++ automatic 4-bit/8-bit fallback for high-dimensional and cross-modal workloads.
       </p>
@@ -147,19 +147,12 @@
 
     <div class="card roadmap" use:reveal={0.12} use:spotlight>
       <div class="roadmap-copy">
-        <span class="badge live">Pro 1.3.0 built · Server reruns next</span>
-        <h3>Faster on 6 of 11 real datasets on the first server pass</h3>
-        <p>
-          On an <strong>Intel Xeon Gold 6226</strong> (0.3M–1.5M vectors, recall 0.95, 10 neighbours), the initial SAH-SQ4 build beat
-          Epzero 1.0 by 1.06–1.20× on text embeddings and 1.61–1.89× on two text-to-image sets, and was slower on DBpedia, GIST,
-          ImageNet-CLIP, GloVe and ImageNet-ALIGN. <strong>Epzero Pro 1.3.0</strong> now ships C++ automatic 8-bit fallback,
-          crash-safe <code>v7 mmap</code> + <code>MmapOverlay</code> (embedded and <code>epzero-node --mmap-overlay</code>), and CUDA GPU offload;
-          frozen PACE reruns on <strong>Xeon Gold</strong>, <strong>AMD EPYC 7513</strong>, <strong>Intel Xeon 6</strong>, and CUDA GPUs are next.
-        </p>
+        <h3>Choosing a CPU search configuration</h3>
+        <p>In a Pro 1.3.1 benchmark at k=100 on GIST, SAH4-half reduced p99 from 0.998 ms with Pro auto to 0.749 ms. On COCO at the same depth it raised p99 from 1.565 to 2.116 ms. Start with auto and check the explicit preset on representative queries at your required recall.</p>
       </div>
       <div class="roadmap-actions">
-        <a class="btn btn-primary" href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20Early%20Access">
-          Request early access
+        <a class="btn btn-primary" href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20License">
+          Request a license
         </a>
         <a class="btn btn-ghost" href={router.href("download", "#editions")}>Compare editions</a>
         <a class="btn btn-ghost" href={router.href("benchmarks", "#pro-benchmarks")}>Full benchmark status</a>
@@ -258,11 +251,6 @@
     font: 600 11.5px var(--mono);
     letter-spacing: 0.03em;
   }
-  .badge.live {
-    border-color: color-mix(in srgb, var(--accent-2) 45%, var(--border));
-    background: color-mix(in srgb, var(--accent-2) 14%, transparent);
-    color: var(--text);
-  }
   table {
     width: 100%;
     border-collapse: collapse;
@@ -341,9 +329,6 @@
     display: grid;
     gap: 10px;
     justify-items: start;
-  }
-  .roadmap-copy strong {
-    color: var(--text);
   }
   .roadmap-actions {
     display: flex;

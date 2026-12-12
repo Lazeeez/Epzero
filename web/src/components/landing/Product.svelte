@@ -52,7 +52,7 @@
         <div>
           <span class="kicker">Open Source (MIT) · Linux · macOS · Windows · Python 3.10–3.13</span>
           <code><span aria-hidden="true">$ </span>pip install epzero</code>
-          <p class="pro-note">Need <strong>SAH-SQ4</strong>, disk-tiered <code>v7 mmap</code> + crash-safe <code>MmapOverlay</code> (embedded &amp; cluster), or GPU SAH-SQ4? <a href="#pro">Preview Epzero Pro 1.3 →</a></p>
+          <p class="pro-note">Need <strong>SAH-SQ4</strong>, disk-tiered <code>v7 mmap</code> + crash-safe <code>MmapOverlay</code> (embedded &amp; cluster), or GPU SAH-SQ4? <a href="#pro">Explore Epzero Pro 1.4.0 →</a></p>
         </div>
         <a class="btn btn-primary" href={router.href("download")}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 19h14" /></svg>
