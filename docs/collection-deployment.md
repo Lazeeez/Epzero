@@ -51,12 +51,19 @@ wrote a dense row while omitting a sidecar needs application data to reconstruct
 ## Operating a local collection
 
 1. Keep the encoder model snapshot, its prefix convention and original source documents alongside
-   the application. `embed` prepares vectors but Collection does not enforce model identity.
-2. Publish updates with `upsert`; inspect tombstones, capacity, live metadata and text storage.
+   the application. Record the model with the collection: `Collection.open(folder, embedding={"model": ...,
+   "revision": ..., "normalize": True, "query_prefix": ...})` (REST: `"embedding"` when creating). A later open
+   with a different fingerprint raises; vectors from another model cannot be detected by their dimension.
+2. Publish updates with `upsert`; inspect tombstones, capacity, live metadata and text storage. Give each
+   import batch a `batch_id` (REST: `batch_id` or an `Idempotency-Key` header): after a lost response, resend
+   it unchanged, and it is applied once. A durable collection remembers its last 65,536 batch ids.
 3. Run compaction with `--shrink-capacity` when reclaiming historical capacity is worth a rebuild.
    It needs old and new structures in memory simultaneously; reserved headroom may be useful for
    write-heavy applications. No automatic graph threshold has been fitted to the toy probes.
-4. Preview snapshot cleanup, then apply it. Capacity reclamation and disk retention are separate.
+4. Preview snapshot cleanup, then apply it. Capacity reclamation and disk retention are separate. Preview
+   maintenance the same way: `collection.maintain(dry_run=True)` lists the passes and their sizes; the
+   structural ones (compaction, link refinement) take the graph's exclusive lock while they run.
+   `epzero.estimate_memory(n, dim, ...)` gives the steady-state and compaction-peak bytes to plan headroom.
 5. Back up the committed manifest and its referenced generation together while coordinating with
    cleanup. Retain the installed package version and encoder configuration with the backup.
 
