@@ -220,7 +220,7 @@ def test_recalibrate_and_health_after_growth():
     base, more, queries = rows[:2000], rows[2000:8000], rows[8000:]
     index = epzero.build(base, capacity=8000, threads=2)
     assert index.health()["advice"] == []
-    index.add(more, labels=np.arange(2000, 8000))
+    index.add(more, labels=np.arange(2000, 8000), recalibrate=False)  # keep the stale beam to test the advice
     health = index.health()
     assert health["growth"] == pytest.approx(3.0) and "recalibrate" in health["advice"][0]
     result = index.recalibrate(queries, threads=2)
@@ -298,3 +298,49 @@ def test_check_queries_tells_shifted_queries_apart():
     assert shifted["shifted"] and shifted["ratio"] > 1.5 and "recalibrate" in shifted["advice"][0]
     calibrated = epzero.build(base, queries=alike, threads=2)  # already calibrated on queries: no advice
     assert calibrated.check_queries(alike + 4.0)["advice"] == []
+
+
+def _clustered(n, dim, seed):
+    rng = np.random.default_rng(seed)
+    centers = rng.normal(size=(64, dim)).astype(np.float32)
+    return (centers[rng.integers(0, 64, n)] + 0.3 * rng.normal(size=(n, dim))).astype(np.float32)
+
+
+def test_growth_recalibrates_the_beam_on_new_rows():
+    data = _clustered(9000, 32, 7)
+    idx = epzero.build(data[:1000], threads=2)
+    assert idx.profile["calibrated_size"] == 1000
+    idx.add(data[1000:1500])  # 1.5x: not yet due
+    assert idx.profile["calibrated_size"] == 1000
+    idx.add(data[1500:9000])  # past twice the calibrated size
+    assert idx.profile["calibrated_size"] >= 8500
+    assert "when the index grew from 1000" in idx.plan.reasons["ef"]
+    assert len(idx) == 9000 and all(idx.get_vector(i) is not None for i in (1500, 1501, 8999))
+    assert idx.profile["recall_measured"] >= 0.95
+
+    kept = epzero.build(data[:1000], threads=2)
+    kept.add(data[1000:9000], recalibrate=False)
+    assert kept.profile["calibrated_size"] == 1000
+
+    fixed = epzero.build(data[:1000], ef=40, threads=2)
+    fixed.add(data[1000:9000])
+    assert fixed.plan.ef == 40 and fixed.profile["calibrated_size"] in (0, 1000)
+
+    small = epzero.build(data[:1000], threads=2)
+    for start in range(1000, 2400, 100):  # batches too small to hold rows back
+        small.add(data[start:start + 100])
+    assert small.profile["calibrated_size"] == 1000
+
+
+def test_recalibration_keeps_the_growth_refinement_tail():
+    """Recalibrating after growth, automatically or by hand, must not mark the grown tail as refined."""
+    data = np.random.default_rng(32).normal(size=(2400, 16)).astype(np.float32)
+    for manual in (False, True):
+        idx = epzero.build(data[:600], M=8, ef_construction=40, threads=1, quantization="none")
+        idx.add(data[600:2400], recalibrate=not manual)
+        if manual:
+            idx.recalibrate(data[:200], threads=1)
+        assert idx.profile["calibrated_size"] >= 1900
+        report = epzero.auto_maintain(idx, threads=1)
+        assert "refined_links" in report["actions"] and report["refined_nodes"] >= 1800, (manual, report)
+        assert epzero.auto_maintain(idx, threads=1)["refined_nodes"] == 0
