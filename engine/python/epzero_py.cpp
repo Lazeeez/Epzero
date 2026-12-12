@@ -648,6 +648,11 @@ class Index {
     return index_->refine_growth(threshold, threads);
   }
 
+  std::size_t growth_tail(double threshold) {
+    const auto lock = reading();
+    return index_->growth_tail(threshold);
+  }
+
   void set_extra_backlinks(std::size_t count) {
     py::gil_scoped_release release;
     std::unique_lock exclusive(sync_->lock);
@@ -1330,6 +1335,8 @@ class Database {
     py::gil_scoped_release release;
     return db_->refine_growth(threshold, threads);
   }
+
+  std::size_t growth_tail(double threshold) { return db_->growth_tail(threshold); }
 
   void set_extra_backlinks(std::size_t count) {
     py::gil_scoped_release release;
@@ -2126,6 +2133,7 @@ PYBIND11_MODULE(_core, m) {
       .def("set_prefetch", &Index::set_prefetch, py::arg("depth") = py::none(), py::arg("lines") = 1,
            "Prefetch `lines` cache lines of `depth` neighbors ahead (None: every neighbor up front).")
       .def("_refine_growth", &Index::refine_growth, py::arg("threshold"), py::arg("threads") = 0)
+      .def("_growth_tail", &Index::growth_tail, py::arg("threshold"))
       .def("refine_links", &Index::refine_links, py::arg("threads") = 0, py::arg("ef") = 0, py::arg("first") = 0,
            py::arg("around") = false,
            "Once built: every node searches the finished graph and reconnects (ef 0: ef_construction).\n"
@@ -2358,6 +2366,7 @@ PYBIND11_MODULE(_core, m) {
       .def("health", &Database::health, py::arg("threads") = 0,
            "Index health diagnostics: live/deleted counts, growth, nav variance, code error, and advice.")
       .def("_refine_growth", &Database::refine_growth, py::arg("threshold"), py::arg("threads") = 0)
+      .def("_growth_tail", &Database::growth_tail, py::arg("threshold"))
       .def("refine_links", &Database::refine_links, py::arg("threads") = 0, py::arg("ef") = 0,
            py::arg("first") = 0, py::arg("around") = false,
            "Reconnect graph links (optionally from `first` onward / `around` them) to repair arrival bias, then checkpoint.")
