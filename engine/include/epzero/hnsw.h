@@ -290,15 +290,15 @@ class HnswIndex {
   // that later insertions are refined like the bulk-built ones. `around`: also the older nodes those
   // link to on layer 0, so that they can choose the new nodes beside them. Returns the nodes refined.
   std::size_t refine_links(std::size_t threads = 0, std::size_t ef = 0, bool exact = false,
-                           std::size_t first = 0, bool around = false);  // ef 0: ef_construction
-  // Refine a sufficiently grown tail once per open graph. Same exclusive access as refine_links().
-  std::size_t refine_growth(double threshold, std::size_t threads = 0);
+                           std::size_t first = 0, bool around = false, std::size_t limit = 0);  // ef 0: ef_construction
+  // Refine a sufficiently grown tail in resumable chunks (zero means unrestricted). Same exclusive access as refine_links().
+  std::size_t refine_growth(double threshold, std::size_t threads = 0, std::size_t max_nodes = 0);
   // The nodes refine_growth(threshold) would refine from (before the older neighbours `around` adds), 0 if not
   // due: what a maintenance dry run reports.
   std::size_t growth_tail(double threshold) const;
   // The size refine_growth() measures growth from: the calibrated size the graph was built (or loaded) with. A
   // recalibration calls this with the size it replaces before moving calibrated_size forward, so the grown tail is
-  // still refined; later recalibrations leave it. Not saved, like the growth cursor.
+  // still refined; later recalibrations leave it. Snapshots preserve the effective cursor.
   void keep_growth_base(std::uint64_t slots) noexcept {
     if (growth_base_ == kNoGrowthBase) growth_base_ = slots;
   }
@@ -603,6 +603,7 @@ class HnswIndex {
   std::size_t prefetch_lines_ = 1;
   IndexProfile profile_;
   std::size_t refined_slots_ = 0;
+  bool growth_pending_ = false;  // finish a bounded pass even below the trigger
   static constexpr std::uint64_t kNoGrowthBase = std::numeric_limits<std::uint64_t>::max();
   std::uint64_t growth_base_ = kNoGrowthBase;  // keep_growth_base(); unset: profile_.calibrated_size
   std::uint64_t growth_base() const noexcept {

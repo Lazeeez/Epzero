@@ -237,6 +237,8 @@ def auto_maintain(
     code_error_threshold: float = 0.12,
     shrink_capacity: bool = False,
     dry_run: bool = False,
+    max_refine_nodes: int = 0,
+    max_compaction_bytes: int | None = None,
 ) -> dict:
     """Zero-knob closed-loop maintenance for an Index, Database, or Collection.
 
@@ -251,7 +253,10 @@ def auto_maintain(
     with its size (tombstones to compact, tail nodes to refine), judged on the current state, so that the
     passes that take the graph's exclusive lock can be scheduled.
     `refined_nodes` counts nodes visited by link refinement, including older neighbors.
-    The growth cursor belongs to the open graph and resets on load. For standalone `Index`,
+    Snapshots preserve progress. A positive max_refine_nodes limits tail slots per
+    pass and skips the extra sweep of older neighbors. Zero means unrestricted.
+    max_compaction_bytes defers the entire plan if compaction would require a
+    second copy larger than this estimate. This is not a peak RSS limit. For standalone `Index`,
     `compact()` returns a fresh copy stored under `"index"`.
     """
     is_collection = hasattr(target, "index") and hasattr(target, "_labels")
@@ -260,7 +265,22 @@ def auto_maintain(
             target._check_open()
         return _maintain(target.index if is_collection else target, target if is_collection else None,
                          queries, threads, tombstone_ratio, growth_threshold, nav_drop_threshold,
-                         code_error_threshold, shrink_capacity, dry_run)
+                         code_error_threshold, shrink_capacity, dry_run, max_refine_nodes, max_compaction_bytes)
+
+
+def _refit_plan(idx, health, shifted, has_queries, nav_drop_threshold, code_error_threshold):
+    params = getattr(idx, "params", {})
+    params = params if isinstance(params, dict) else {}
+    quant, keep = params.get("quantization"), params.get("keep_vectors", True)
+    built, now = float(health.get("nav_variance_built", 0)), float(health.get("nav_variance_now", 0))
+    dropped = built > 0 and built - now >= nav_drop_threshold
+    error = float(health.get("code_error", 0))
+    if keep and quant == "sq8":
+        if dropped and int(params.get("nav_dim", 0)) > 0 and hasattr(idx, "retrain_nav"):
+            return [{"action": "retrained_nav", "variance_built": built, "variance_now": now}]
+        if error >= code_error_threshold and hasattr(idx, "requantize"):
+            return [{"action": "requantized", "code_error": error}]
+    return []
 
 
 def _plan_maintenance(idx, health, shifted, has_queries, tombstone_ratio, growth_threshold, nav_drop_threshold,
@@ -271,24 +291,25 @@ def _plan_maintenance(idx, health, shifted, has_queries, tombstone_ratio, growth
     deleted = int(health.get("deleted", getattr(idx, "deleted_count", 0)))
     if deleted > 0 and deleted / max(live + deleted, 1) >= tombstone_ratio and hasattr(idx, "compact"):
         planned.append({"action": "compacted", "tombstones": deleted})
-    params = getattr(idx, "params", {}) if not callable(getattr(idx, "params", None)) else {}
-    params = params if isinstance(params, dict) else {}
-    nav_built, nav_now = float(health.get("nav_variance_built", 0.0)), float(health.get("nav_variance_now", 0.0))
-    sq8, keep = params.get("quantization", "none") == "sq8", bool(params.get("keep_vectors", True))
-    if keep and sq8 and int(params.get("nav_dim", 0)) > 0 and nav_built > 0 and nav_built - nav_now >= nav_drop_threshold:
-        planned.append({"action": "retrained_nav", "variance_built": nav_built, "variance_now": nav_now})
-    elif keep and sq8 and float(health.get("code_error", 0.0)) >= code_error_threshold:
-        planned.append({"action": "requantized", "code_error": float(health.get("code_error", 0.0))})
+    planned.extend(_refit_plan(idx, health, shifted, has_queries, nav_drop_threshold, code_error_threshold))
     tail = int(idx._growth_tail(growth_threshold)) if hasattr(idx, "_growth_tail") else 0
     if tail:
         planned.append({"action": "refined_links", "tail_nodes": tail})
-    if has_queries and (shifted or planned):
+    if has_queries and hasattr(idx, "recalibrate") and (shifted or planned or health.get("growth", 0) >= 1):
         planned.append({"action": "recalibrated"})
     return planned
 
 
 def _maintain(idx, collection, queries, threads, tombstone_ratio, growth_threshold, nav_drop_threshold,
-              code_error_threshold, shrink_capacity, dry_run=False):
+              code_error_threshold, shrink_capacity, dry_run, max_refine_nodes, max_compaction_bytes):
+    for name, limit in (("max_refine_nodes", max_refine_nodes),
+                        ("max_compaction_bytes", 0 if max_compaction_bytes is None else max_compaction_bytes)):
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 0 <= limit <= np.iinfo(np.uintp).max:
+            raise ValueError(f"{name} must be a non-negative integer that fits size_t")
+    for name, value in (("tombstone_ratio", tombstone_ratio), ("nav_drop_threshold", nav_drop_threshold),
+                        ("code_error_threshold", code_error_threshold)):
+        if not np.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and non-negative")
     actions: list[str] = []
     if not np.isfinite(growth_threshold) or growth_threshold < 0:
         raise ValueError("growth_threshold must be finite and non-negative")
@@ -303,11 +324,20 @@ def _maintain(idx, collection, queries, threads, tombstone_ratio, growth_thresho
             shifted = bool(idx.check_queries(q_arr, threads=threads).get("shifted", False))
 
     health_before = idx.health(threads=threads) if hasattr(idx, "health") else {}
-    if dry_run:
-        planned = _plan_maintenance(idx, health_before, shifted, q_arr is not None, tombstone_ratio, growth_threshold,
-                                    nav_drop_threshold, code_error_threshold)
-        return {"actions": [], "planned": planned, "refined_nodes": 0, "health_before": health_before,
-                "health_after": health_before, "index": idx}
+    planned = _plan_maintenance(idx, health_before, shifted, q_arr is not None, tombstone_ratio, growth_threshold,
+                                nav_drop_threshold, code_error_threshold)
+    deferred = []
+    for step in planned:
+        if step["action"] == "compacted":
+            estimate = int(idx.memory_bytes)
+            step["estimated_copy_bytes"] = estimate
+            if max_compaction_bytes is not None and estimate > max_compaction_bytes:
+                deferred.append("max_compaction_bytes")
+        elif step["action"] == "refined_links" and max_refine_nodes:
+            step["slot_limit"] = min(max_refine_nodes, step["tail_nodes"])
+    if dry_run or deferred:
+        return {"actions": [], "planned": planned, "deferred": deferred, "refined_nodes": 0,
+                "health_before": health_before, "health_after": health_before, "index": idx}
     live = int(health_before.get("live", len(idx)))
     deleted = int(health_before.get("deleted", getattr(idx, "deleted_count", 0)))
     total_slots = max(live + deleted, 1)
@@ -323,35 +353,23 @@ def _maintain(idx, collection, queries, threads, tombstone_ratio, growth_thresho
                 idx = compacted
         actions.append("compacted")
 
-    # 2) Subspace / code drift refit
-    params = getattr(idx, "params", {}) if not callable(getattr(idx, "params", None)) else {}
-    quant = params.get("quantization", "none") if isinstance(params, dict) else "none"
-    nav_dim = int(params.get("nav_dim", 0)) if isinstance(params, dict) else 0
-    keep_vecs = bool(params.get("keep_vectors", True)) if isinstance(params, dict) else True
-
+    # Compaction can change the drift measurements. Recheck before refitting.
     health = idx.health(threads=threads) if "compacted" in actions else health_before
-    nav_built = float(health.get("nav_variance_built", 0.0))
-    nav_now = float(health.get("nav_variance_now", 0.0))
-    code_err = float(health.get("code_error", 0.0))
-    retrained = False
-
-    if keep_vecs and quant == "sq8" and nav_dim > 0 and nav_built > 0.0 and (nav_built - nav_now) >= nav_drop_threshold:
-        if hasattr(idx, "retrain_nav"):
+    for step in _refit_plan(idx, health, shifted, q_arr is not None, nav_drop_threshold, code_error_threshold):
+        action = step["action"]
+        if action == "retrained_nav":
             idx.retrain_nav(threads=threads)
-            actions.append("retrained_nav")
-            retrained = True
-
-    if not retrained and keep_vecs and quant == "sq8" and code_err >= code_error_threshold and hasattr(idx, "requantize"):
-        idx.requantize(refine=False, threads=threads)
-        actions.append("requantized")
+        elif action == "requantized":
+            idx.requantize(refine=False, threads=threads)
+        actions.append(action)
 
     # 3) Arrival-bias / growth tail refinement
-    refined_nodes = idx._refine_growth(growth_threshold, threads)
+    refined_nodes = idx._refine_growth(growth_threshold, threads, max_refine_nodes)
     if refined_nodes:
         actions.append("refined_links")
 
     # 4) Query shift / recalibration
-    if q_arr is not None and hasattr(idx, "recalibrate") and (shifted or actions):
+    if q_arr is not None and hasattr(idx, "recalibrate") and (shifted or actions or health_before.get("growth", 0) >= 1):
         idx.recalibrate(q_arr, threads=threads)
         actions.append("recalibrated")
 
@@ -359,6 +377,8 @@ def _maintain(idx, collection, queries, threads, tombstone_ratio, growth_thresho
     return {
         "actions": actions,
         "refined_nodes": refined_nodes,
+        "remaining_tail": idx._growth_tail(growth_threshold),
+        "deferred": [],
         "health_before": health_before,
         "health_after": health_after,
         "index": idx,

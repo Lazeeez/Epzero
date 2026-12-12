@@ -67,6 +67,7 @@ def parser():
     update = commands.add_parser("upsert", help="insert documents or replace matching ids and save")
     update.add_argument("folder", type=Path)
     update.add_argument("documents", type=Path)
+    update.add_argument("--batch-id", help="retry an identical import without publishing another snapshot")
     remove = commands.add_parser("remove", help="remove document ids and save")
     remove.add_argument("folder", type=Path)
     remove.add_argument("ids", nargs="+")
@@ -113,13 +114,14 @@ def main(argv=None):
                 collection = ir.Collection._load_snapshot(args.folder)
                 if documents is not None:
                     ids, vectors, texts = documents
-                    collection.add(ids, vectors, texts=texts)
-                    changed = len(ids)
+                    applied = collection.add(ids, vectors, texts=texts, batch_id=args.batch_id)
+                    changed = len(ids) if applied else 0
                 elif args.command == "remove":
                     changed = collection.remove(args.ids)
                 else:
                     compaction = collection.compact(threads=args.threads, shrink_capacity=args.shrink_capacity)
-                collection._save_snapshot(args.folder)
+                if documents is None or applied:
+                    collection._save_snapshot(args.folder)
                 output = {"documents": len(collection), "compaction": compaction} if args.command == "compact" else {
                     "documents": len(collection), "changed": changed}
         elif args.command == "query":

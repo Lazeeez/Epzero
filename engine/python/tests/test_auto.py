@@ -391,3 +391,36 @@ def test_memory_estimate_matches_a_filled_index(settings):
     assert est["compaction_peak_bytes"] == 2 * est["index_bytes"]
     assert est["build_peak_bytes"] == est["index_bytes"] + n * dim * 4
     assert epzero.estimate_memory(n, dim, M=12, capacity=2 * n, **settings)["index_bytes"] > est["index_bytes"]
+
+
+def test_bounded_growth_resumes_after_snapshot(tmp_path):
+    data = np.random.default_rng(46).normal(size=(1600, 16)).astype("f")
+    idx = epzero.build(data[:400], M=8, ef_construction=40, threads=1, quantization="none")
+    idx.add(data[400:])
+    assert idx._growth_tail(.25) == 1200
+    path = str(tmp_path / "graph")
+    for remaining in (1200, 700, 200, 0):
+        idx.save(path)
+        idx = epzero.Index.load(path)
+        assert idx._growth_tail(.25) == remaining
+        plan = epzero.auto_maintain(idx, threads=1, max_refine_nodes=500, dry_run=True)
+        if remaining:
+            assert plan["planned"][0]["slot_limit"] == min(remaining, 500)
+        done = epzero.auto_maintain(idx, threads=1, max_refine_nodes=500)
+        assert done["refined_nodes"] == min(remaining, 500)
+        assert done["remaining_tail"] == max(remaining - 500, 0)
+
+
+def test_compaction_preflight_and_invalid_limits_are_read_only(tmp_path):
+    data = np.random.default_rng(47).normal(size=(40, 16)).astype("f")
+    ids = list(map(str, range(40)))
+    with epzero.Collection.open(tmp_path, dim=16) as col:
+        col.add(ids, data)
+        col.remove(ids[:12])
+        for bad in (-1, 1.5, True, 2**80):
+            with pytest.raises(ValueError):
+                col.maintain(max_refine_nodes=bad)
+        report = col.maintain(max_compaction_bytes=0)
+        assert report["actions"] == [] and report["deferred"] == ["max_compaction_bytes"]
+        assert report["planned"][0]["estimated_copy_bytes"] > 0
+        assert col.index.deleted_count == 12

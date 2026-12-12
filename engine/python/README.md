@@ -1,5 +1,10 @@
 # epzero
 
+**OSS 1.3.0** · Retry an import with `batch_id` or `epzero-collection upsert --batch-id`.
+Preview maintenance with `collection.maintain(dry_run=True, max_refine_nodes=5000)`.
+Back up the closed collection before upgrading, including both retry ledgers when present.
+Performance figures apply to the versions measured.
+
 An HNSW vector search library written from scratch in C++20, with Python bindings.
 
 The [Python 1.0 contract](https://github.com/Lazeeez/Epzero/blob/main/docs/python-1.0-contract.md) describes the supported APIs, tested platforms, snapshot migration and concurrency limits. The distributed cluster and browser demo are experimental.

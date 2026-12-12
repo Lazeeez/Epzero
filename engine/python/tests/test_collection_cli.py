@@ -105,3 +105,21 @@ for step in range(8):
     ir.Collection.prune_snapshots(folder, keep=1, dry_run=False)
     assert len(ir.Collection.snapshot_inventory(folder)) == 1
     assert len(ir.Collection.load(folder)) == 19
+
+
+def test_retry_survives_cli_restart_and_missing_ledger_blocks_prune(tmp_path, capsys):
+    source, folder = tmp_path / "input.jsonl", tmp_path / "index"
+    write(source, [dict(id="a", vector=[1, 0])])
+    assert cli.main(["build", str(folder), str(source)]) == 0
+    args = ["upsert", str(folder), str(source), "--batch-id", "import-1"]
+    assert cli.main(args) == 0
+    capsys.readouterr()
+    manifest = (folder / "collection.json").read_bytes()
+    assert cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["changed"] == 0
+    write(source, [dict(id="b", vector=[0, 1])])
+    assert cli.main(args) == 2
+    assert (folder / "collection.json").read_bytes() == manifest
+    (folder / json.loads(manifest)["generation"] / "batches.json").unlink()
+    assert cli.main(["prune", str(folder), "--keep", "1", "--apply"]) == 2
+    assert len(list(folder.glob("generation-*"))) == 2

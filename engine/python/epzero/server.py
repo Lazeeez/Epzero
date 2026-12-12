@@ -288,7 +288,7 @@ def _openapi_spec() -> dict[str, Any]:
             "metadatas": {"type": "array", "items": {"type": "object"}},
             "sparse_vectors": {"type": "array", "items": {**sparse, "nullable": True}},
             "multivectors": {"type": "array", "items": {"type": "array", "items": floats, "nullable": True}},
-            "batch_id": {"type": "string", "maxLength": 256,
+            "batch_id": {"type": "string", "minLength": 1, "maxLength": 256,
                          "description": "Retry key: a repeat with the same contents is not applied again"}}},
         "UpsertResult": {"type": "object", "properties": {
             "upserted": {"type": "integer"}, "applied": {"type": "boolean"}, "count": {"type": "integer"}}},
@@ -560,11 +560,18 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
                             texts = body.get("texts")
                             metas = body.get("metadatas")
                             # A retried request with the same batch id (or Idempotency-Key header) is not applied twice.
-                            batch_id = body.get("batch_id", self.headers.get("Idempotency-Key"))
+                            keys = self.headers.get_all("Idempotency-Key", [])
+                            if len(keys) > 1:
+                                raise ValueError("send only one Idempotency-Key")
+                            if "batch_id" in body and not isinstance(body["batch_id"], str):
+                                raise ValueError("batch_id must be a string")
+                            if keys and body.get("batch_id", keys[0]) != keys[0]:
+                                raise ValueError("batch_id and Idempotency-Key must match")
+                            batch_id = body.get("batch_id", keys[0] if keys else None)
                             applied = bundle.collection.add(ids, vecs, texts=texts, metadatas=metas,
                                                             sparse_vectors=body.get("sparse_vectors"),
                                                             multivectors=body.get("multivectors"),
-                                                            batch_id=None if batch_id is None else str(batch_id))
+                                                            batch_id=batch_id)
                             self._send_json(HTTPStatus.OK, {"upserted": len(ids) if applied else 0, "applied": applied,
                                                             "count": len(bundle.collection)}, _t0=t0)
                             return

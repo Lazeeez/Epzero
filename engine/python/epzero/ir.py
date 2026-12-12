@@ -76,6 +76,58 @@ def _canonical_embedding(value, dim: int) -> dict | None:
 _BATCH_ID_LIMIT = 65_536
 
 
+def _read_batches(root: str, cfg: dict) -> OrderedDict[str, str]:
+    # Legacy checkpoints predate the ledger. Once a checkpoint names one,
+    # opening an incomplete backup must fail before vector recovery starts.
+    ref = cfg.get("batch_ledger")
+    if "batch_ledger" in cfg:
+        if not isinstance(ref, dict) or ref.get("file") not in ("batches.json", "batches.alt.json"):
+            raise ValueError("invalid batch ledger reference")
+        name = ref["file"]
+    else:
+        name = "batches.json"
+        if not os.path.exists(os.path.join(root, name)):
+            return OrderedDict()
+    try:
+        with open(os.path.join(root, name), "rb") as f:
+            raw = f.read()
+    except FileNotFoundError as exc:
+        raise ValueError(f"incomplete durable collection, missing {name}") from exc
+    if ref is not None and hashlib.sha256(raw).hexdigest() != ref.get("sha256"):
+        raise ValueError(f"batch ledger checksum mismatch in {name}")
+    data = json.loads(raw, object_pairs_hook=collection_ids.unique_object)
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("batches"), list):
+        raise ValueError("invalid batch ledger")
+    batches = OrderedDict()
+    for pair in data["batches"]:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("invalid batch ledger entry")
+        key, digest = pair
+        if (not isinstance(key, str) or not 0 < len(key) <= 256 or key in batches
+                or not isinstance(digest, str) or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest) or len(batches) >= _BATCH_ID_LIMIT):
+            raise ValueError("invalid batch ledger entry")
+        batches[key] = digest
+    return batches
+
+
+def _write_batches(root: str, batches: OrderedDict[str, str]) -> dict:
+    # Alternate files so an interrupted checkpoint leaves the previous ledger
+    # reachable via durable.json until the new manifest is atomically published.
+    manifest = os.path.join(root, "durable.json")
+    active = None
+    if os.path.isfile(manifest):
+        with open(manifest, encoding="utf-8") as f:
+            active = json.load(f).get("batch_ledger", {}).get("file")
+    name = "batches.json"
+    if active == name or (active is None and os.path.exists(os.path.join(root, name))):
+        name = "batches.alt.json"
+    path = os.path.join(root, name)
+    _write_json_atomically(path, {"version": 1, "batches": list(batches.items())})
+    with open(path, "rb") as f:
+        return {"file": name, "sha256": hashlib.sha256(f.read()).hexdigest()}
+
+
 def _batch_digest(doc_ids, vectors, texts, metadatas, sparse, multivectors) -> str:
     """A digest of a batch's contents, so a retried batch_id can be told from a reused one."""
     h = hashlib.sha256()
@@ -394,6 +446,7 @@ class Collection:
                 }
                 adopt_embedding = False
                 _write_json_atomically(meta_path, cfg)
+            batches = _read_batches(root, cfg)
 
             db_kwargs.setdefault("auto_grow", True)
             db = Database.open(vec_dir, dim=dim, metric=metric, max_elements=max_elements, M=M,
@@ -428,11 +481,7 @@ class Collection:
             col._wal_sync = sync
             col._wal_seq = checkpoint_seq
             col._checkpoint_bytes = int(checkpoint_mb * (1 << 20)) if checkpoint_mb > 0 else 0
-            batches_path = os.path.join(root, "batches.json")
-            if os.path.exists(batches_path):
-                with open(batches_path, encoding="utf-8") as f:
-                    for batch_id, digest in json.load(f).get("batches", []):
-                        col._remember_batch(str(batch_id), str(digest))
+            col._batches = batches
             records, valid_bytes, truncated = _read_wal_records(wal_path)
             replayed = 0
             rejected_legacy_adds = 0
@@ -696,7 +745,7 @@ class Collection:
                 _save_native_snapshot(index, os.path.join(root, f"{name}.epzero"))
         _write_json_atomically(os.path.join(root, "docs.snapshot.json"),
                                collection_ids.encode(self._ids, self._next_label))
-        _write_json_atomically(os.path.join(root, "batches.json"), {"version": 1, "batches": list(self._batches.items())})
+        ledger = _write_batches(root, self._batches)
         _write_json_atomically(os.path.join(root, "durable.json"), {
             "version": 1, "has_checkpoint": True,
             "dim": int(self.index.dim),
@@ -708,7 +757,7 @@ class Collection:
             "multivector_sq8": False if self.multivector is None else bool(self.multivector.quantize_sq8),
             "binary": self.binary is not None,
             "checkpoint_seq": self._wal_seq,
-            "embedding": self._embedding,
+            "embedding": self._embedding, "batch_ledger": ledger,
         })
         if self._wal_fd is not None:
             os.ftruncate(self._wal_fd, 0)
@@ -905,7 +954,7 @@ class Collection:
         _sync_file(m_path)
         _write_json_atomically(os.path.join(root, "docs.snapshot.json"),
                                collection_ids.encode(self._ids, self._next_label))
-        _write_json_atomically(os.path.join(root, "batches.json"), {"version": 1, "batches": list(self._batches.items())})
+        ledger = _write_batches(root, self._batches)
         with open(os.path.join(root, "docs.wal"), "xb") as f:
             os.fsync(f.fileno())
         _write_json_atomically(os.path.join(root, "durable.json"), {
@@ -916,7 +965,7 @@ class Collection:
             "multivector_sq8": False if self.multivector is None else bool(self.multivector.quantize_sq8),
             "binary": self.binary is not None,
             "checkpoint_seq": 0,
-            "embedding": self._embedding,
+            "embedding": self._embedding, "batch_ledger": ledger,
         })
         return Collection.open(root, sync=sync, checkpoint_mb=checkpoint_mb)
 
@@ -1015,7 +1064,11 @@ class Collection:
                     raise ValueError(f"batch_id {batch_id!r} was already used for a batch with different contents")
                 return False
         if not doc_ids:
-            self._remember_batch(batch_id, digest)
+            if batch_id is not None:
+                self._append_wal({"version": 2, "op": "add", "ids": [], "labels": [],
+                                  "batch_id": batch_id, "digest": digest})
+                self._remember_batch(batch_id, digest)
+                self._maybe_checkpoint()
             return True
         first = self._next_label
         if len(doc_ids) > collection_ids.LABEL_LIMIT - first:
@@ -1321,6 +1374,7 @@ class Collection:
             json.dump(collection_ids.encode(self._ids, self._next_label), f)
             f.flush()
             os.fsync(f.fileno())
+        ledger = _write_batches(path, self._batches) if self._batches else None
         _sync_directory(path)
         _sync_directory(folder)
         manifest = {
@@ -1331,6 +1385,9 @@ class Collection:
             "multivector": self.multivector is not None,
             "binary": self.binary is not None,
         }
+        manifest["metadata"] = len(self.metadata) > 0
+        if ledger is not None:
+            manifest["batch_ledger"] = ledger
         if self._embedding is not None:
             manifest["embedding"] = self._embedding
         temporary = os.path.join(folder, "." + generation + ".json")
@@ -1374,6 +1431,7 @@ class Collection:
         except FileNotFoundError:
             manifest = None
         else:
+            snapshots.check_components(root, manifest)
             folder = os.path.join(folder, manifest["generation"])
         with open(os.path.join(folder, "ids.json"), encoding="utf-8") as f:
             ids, next_label = collection_ids.decode(json.load(f, object_pairs_hook=collection_ids.unique_object),
@@ -1404,6 +1462,8 @@ class Collection:
         result._labels = {doc: label for label, doc in ids.items()}
         result._loaded_generation = manifest["generation"] if manifest is not None else None
         result._loaded_folder = root
+        if manifest is not None and "batch_ledger" in manifest:
+            result._batches = _read_batches(folder, manifest)
         if manifest is not None and manifest.get("embedding") is not None:
             result._embedding = _canonical_embedding(manifest["embedding"], int(index.dim))
         return result

@@ -88,3 +88,16 @@ def test_openapi_schemas_resolve(tmp_path):
     upsert = spec["paths"]["/collections/{name}/upsert"]["post"]
     assert upsert["requestBody"]["content"]["application/json"]["schema"]["$ref"].endswith("/Upsert")
     assert "batch_id" in schemas["Upsert"]["properties"] and "503" in upsert["responses"]
+
+
+def test_retry_rejects_ambiguous_keys_before_upsert(tmp_path):
+    with EpzeroServer(str(tmp_path / "srv"), host="127.0.0.1", port=0) as srv:
+        conn = _conn(srv)
+        assert _request(conn, "POST", "/collections", {"name": "c", "dim": 2})[0].status == 201
+        path = "/collections/c/upsert"
+        body = {"ids": ["a"], "vectors": [[1, 0]]}
+        headers = {"Idempotency-Key": "abc"}
+        for bad in (0, None, ["abc"], "different"):
+            assert _request(conn, "POST", path, dict(body, batch_id=bad), headers)[0].status == 400
+        assert _request(conn, "POST", path, body, headers)[1]["applied"] is True
+        assert _request(conn, "POST", path, dict(body, batch_id="abc"))[1]["applied"] is False

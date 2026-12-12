@@ -1,7 +1,7 @@
 # Deploying and upgrading a local Collection
 
 Epzero supports an embedded document collection, a snapshot CLI and a local REST server. The
-document write and upgrade behavior described here applies to OSS 1.2.2.
+document write and upgrade behavior described here applies to OSS 1.3.0.
 
 ## Concurrency and persistence
 
@@ -89,3 +89,30 @@ archive in isolation and passed all 260 packaged Python tests on Linux, with Lan
 Haystack and the TREC metric reference installed. Source/wheel artifacts now include the repository
 license. The release workflow adds source-archive testing before publication; the remaining
 platform matrix still needs a real CI run.
+
+## Retrying imports and scheduling maintenance
+
+Use one stable ID per logical import. For example, run
+`epzero-collection upsert my-index documents.jsonl --batch-id catalog-042`.
+An identical retry reports zero changes and keeps the current generation. Reusing the
+ID for different input fails. Python accepts `Collection.add(..., batch_id="catalog-042")`.
+REST accepts a string `batch_id` or one `Idempotency-Key` header. If both are supplied they must
+agree. Each collection remembers up to 65,536 batches. After eviction, a retry can apply again.
+
+Back up the complete closed folder before upgrading. A durable checkpoint names and hashes
+its active ledger in `durable.json`. Keep both ledger files when present. A missing or changed
+active ledger prevents opening the checkpoint. Restore a consistent backup in that case.
+Use the pre-upgrade backup to roll back. Older readers can ignore newer retry and cursor state.
+
+```python
+limits = dict(max_refine_nodes=5000, max_compaction_bytes=2 * 1024**3)
+preview = collection.maintain(dry_run=True, **limits)
+print(preview["planned"], preview.get("deferred", []))
+```
+
+Call `collection.maintain(**limits)` in a maintenance window. If the estimated cost of a second
+graph exceeds the compaction allowance, the whole plan is deferred. The estimate uses the current
+graph size and excludes temporary allocations. A positive refinement limit processes at most
+that many tail slots, skipping deleted slots and the extra sweep of older neighbors. Run again
+while `remaining_tail` is positive. Zero restores unrestricted refinement. A snapshot preserves
+progress. These controls do not cap elapsed time, process memory, or the cost of a refit.

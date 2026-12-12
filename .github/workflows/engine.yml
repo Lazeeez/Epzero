@@ -108,7 +108,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
   fuzz:
-    name: fuzz (snapshot, graph, write-ahead log)
+    name: fuzz (all six readers)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -132,7 +132,7 @@ jobs:
         env:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          for target in snapshot graph wal text metadata; do
+          for target in snapshot graph wal text metadata modalities; do
             build/fuzz_$target corpus/$target -max_total_time=60 -max_len=4096 -timeout=10 -artifact_prefix=fuzz-$target-
           done
       - uses: actions/upload-artifact@v4

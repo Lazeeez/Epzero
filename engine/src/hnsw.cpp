@@ -1,6 +1,7 @@
 #include "epzero/hnsw.h"
 
 #include <algorithm>
+#include <charconv>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -2933,12 +2934,13 @@ std::unique_ptr<HnswIndex> HnswIndex::compacted(std::size_t threads, bool shrink
 }
 
 std::size_t HnswIndex::refine_links(std::size_t threads, std::size_t ef, bool exact, std::size_t first,
-                                     bool around) {
+                                     bool around, std::size_t limit) {
   if (ef == 0) ef = params_.ef_construction;
   const std::uint64_t entry = entry_.load(std::memory_order_acquire);
   if (entry == kEmpty) return 0;
-  const std::size_t n = size();
-  first = std::min(first, n);
+  const std::size_t total = size();
+  first = std::min(first, total);
+  const std::size_t n = limit ? first + std::min(limit, total - first) : total;
   // The nodes to refine: those from `first` on, then (around) the older nodes they link to, marked
   // from the links as they stand before the pass.
   std::vector<id_t> ids;
@@ -2986,7 +2988,11 @@ std::size_t HnswIndex::refine_links(std::size_t threads, std::size_t ef, bool ex
     if (!candidates.empty()) connect(id, select_neighbors(std::move(candidates), max_links0_), 0);
   });
   build_exact_ = false;
-  if (first <= std::max<std::uint64_t>(refined_slots_, growth_base())) refined_slots_ = n;
+  const auto cursor = std::max<std::uint64_t>(refined_slots_, growth_base());
+  if (first <= cursor && n >= cursor) {
+    refined_slots_ = n;
+    growth_pending_ = n < total;
+  }
   return ids.size();
 }
 
@@ -2998,15 +3004,15 @@ std::size_t HnswIndex::growth_tail(double threshold) const {
   // From the built size (growth_base: calibrated_size until a recalibration moves it), or the last pass.
   const auto first = std::max<std::uint64_t>(growth_base(), refined_slots_);
   if (first >= n || (first == 0 && threshold > 0)) return 0;
-  if (static_cast<double>(n - first) < threshold * static_cast<double>(first)) return 0;
+  if (!growth_pending_ && static_cast<double>(n - first) < threshold * static_cast<double>(first)) return 0;
   return n - static_cast<std::size_t>(first);
 }
 
-std::size_t HnswIndex::refine_growth(double threshold, std::size_t threads) {
+std::size_t HnswIndex::refine_growth(double threshold, std::size_t threads, std::size_t max_nodes) {
   const std::size_t tail = growth_tail(threshold);
   if (tail == 0) return 0;
   const std::size_t first = size() - tail;
-  return refine_links(threads, 0, false, first, first > 0);
+  return refine_links(threads, 0, false, first, first > 0 && !max_nodes, max_nodes);
 }
 
 std::size_t HnswIndex::fill_free_links(std::size_t threads) {
@@ -3315,7 +3321,11 @@ std::size_t HnswIndex::memory_bytes() const noexcept {
 void HnswIndex::save(const std::string& path) const {
   ChunkedWriter out(path);
   out.write(kMagic, sizeof(kMagic));
-  const bool with_profile = !is_default(profile_) || params_.half_vectors || four_bit();
+  // A reserved note keeps older snapshot readers compatible. Calibration can
+  // move independently of the last completed link pass.
+  const auto cursor = std::max<std::uint64_t>(growth_base(), refined_slots_);
+  const bool save_cursor = cursor <= size() && (cursor != profile_.calibrated_size || growth_pending_);
+  const bool with_profile = save_cursor || !is_default(profile_) || params_.half_vectors || four_bit();
   out.pod(with_profile ? kFormatVersionFlags : params_.nav_dim != 0 ? kFormatVersionNav : kFormatVersion);
   out.pod<std::uint64_t>(params_.dim);
   out.pod<std::uint32_t>(static_cast<std::uint32_t>(params_.metric));
@@ -3348,8 +3358,12 @@ void HnswIndex::save(const std::string& path) const {
     out.pod<std::uint64_t>(p.prefetch_depth);
     out.pod<std::uint64_t>(p.prefetch_lines);
     string(p.machine);
-    const std::size_t notes = std::min<std::size_t>(p.notes.size(), 256);
-    out.pod<std::uint32_t>(static_cast<std::uint32_t>(notes));
+    const std::size_t notes = std::min<std::size_t>(p.notes.size(), save_cursor ? 255 : 256);
+    out.pod<std::uint32_t>(static_cast<std::uint32_t>(notes + save_cursor));
+    if (save_cursor) {
+      string("__epzero_growth_v1");
+      string((growth_pending_ ? "p" : "c") + std::to_string(cursor));
+    }
     for (std::size_t i = 0; i < notes; ++i) {
       string(p.notes[i].first);
       string(p.notes[i].second);
@@ -3512,6 +3526,22 @@ std::unique_ptr<HnswIndex> HnswIndex::load(const std::string& path, std::size_t 
   // A prefetch setting is a measurement of one kind of machine: keep it only on the same kind.
   if (!profile.machine.empty() && profile.machine.front() != '/' && profile.machine == machine_name()) {
     index->set_prefetch(profile.prefetch_depth, profile.prefetch_lines);
+  }
+  for (auto it = profile.notes.begin(); it != profile.notes.end();) {
+    if (it->first != "__epzero_growth_v1") {
+      ++it;
+      continue;
+    }
+    const auto& value = it->second;
+    if (index->growth_base_ != kNoGrowthBase || value.size() < 2 || (value[0] != 'p' && value[0] != 'c'))
+      throw std::runtime_error(path + ": corrupt growth cursor");
+    const auto* end = value.data() + value.size();
+    const auto result = std::from_chars(value.data() + 1, end, index->growth_base_);
+    index->growth_pending_ = value[0] == 'p';
+    if (result.ec != std::errc{} || result.ptr != end || index->growth_base_ > count ||
+        (index->growth_pending_ && index->growth_base_ == count))
+      throw std::runtime_error(path + ": corrupt growth cursor");
+    it = profile.notes.erase(it);
   }
   index->profile_ = std::move(profile);
   if (index->sq8() && in.pod<std::uint8_t>() != 0) {

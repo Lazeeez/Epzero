@@ -12,7 +12,7 @@ from .collection_ids import unique_object
 
 GENERATION = re.compile(r"generation-[0-9a-f]{32}")
 COMPONENTS = {"vectors.epzero", "text.epzero", "metadata.epzero", "ids.json",
-              "sparse.epzero", "multivector.epzero", "binary.epzero"}  # every file _save_snapshot writes
+              "sparse.epzero", "multivector.epzero", "binary.epzero", "batches.json"}  # every file _save_snapshot writes
 
 
 def _is_link(path):
@@ -125,17 +125,30 @@ def manifest(folder):
     return value
 
 
-def _inventory(folder):
-    root = Path(folder).resolve(strict=True)
-    committed = manifest(root)
-    current = root / committed["generation"]
+def check_components(root, committed):
+    current = Path(root) / committed["generation"]
     if not current.is_dir() or _is_link(current):
         raise ValueError("committed generation must be a regular directory")
-    required = {"vectors.epzero", "ids.json"} | ({"text.epzero"} if committed["text"] else set())
+    required = {"vectors.epzero", "ids.json"}
+    for name in ("text", "sparse", "multivector", "binary", "metadata"):
+        if type(committed.get(name, False)) is not bool:
+            raise ValueError("invalid snapshot component flag")
+        if committed.get(name):
+            required.add(name + ".epzero")
+    if "batch_ledger" in committed:
+        ref = committed["batch_ledger"]
+        if not isinstance(ref, dict) or ref.get("file") != "batches.json":
+            raise ValueError("invalid snapshot ledger reference")
+        required.add("batches.json")
     for name in required:
         path = current / name
         if not path.is_file() or _is_link(path):
             raise ValueError("committed snapshot is incomplete or contains a link")
+
+def _inventory(folder):
+    root = Path(folder).resolve(strict=True)
+    committed = manifest(root)
+    check_components(root, committed)
     entries = []
     for path in root.iterdir():
         if not GENERATION.fullmatch(path.name):

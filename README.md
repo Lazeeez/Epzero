@@ -1,5 +1,10 @@
 # Epzero
 
+**OSS 1.3.0** · Retry an import with `batch_id` or `epzero-collection upsert --batch-id`.
+Preview maintenance with `collection.maintain(dry_run=True, max_refine_nodes=5000)`.
+Back up the closed collection before upgrading, including both retry ledgers when present.
+Performance figures apply to the versions measured.
+
 **Benchmark provenance:** the performance figures below are maintainer-run measurements. They are not an independent public ranking. We are preparing public benchmark integration; results apply to the recorded versions and configurations.
 
 **[epzero.dev](https://epzero.dev/)** · **[Reproduce the benchmarks yourself](BENCHMARKS.md)**: regenerate every

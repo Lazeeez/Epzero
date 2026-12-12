@@ -642,10 +642,10 @@ class Index {
     return index_->refine_links(threads, ef, false, first, around);
   }
 
-  std::size_t refine_growth(double threshold, std::size_t threads) {
+  std::size_t refine_growth(double threshold, std::size_t threads, std::size_t max_nodes) {
     py::gil_scoped_release release;
     std::unique_lock exclusive(sync_->lock);
-    return index_->refine_growth(threshold, threads);
+    return index_->refine_growth(threshold, threads, max_nodes);
   }
 
   std::size_t growth_tail(double threshold) {
@@ -1340,9 +1340,9 @@ class Database {
     return db_->refine_links(threads, ef, first, around);
   }
 
-  std::size_t refine_growth(double threshold, std::size_t threads) {
+  std::size_t refine_growth(double threshold, std::size_t threads, std::size_t max_nodes) {
     py::gil_scoped_release release;
-    return db_->refine_growth(threshold, threads);
+    return db_->refine_growth(threshold, threads, max_nodes);
   }
 
   std::size_t growth_tail(double threshold) { return db_->growth_tail(threshold); }
@@ -2141,7 +2141,8 @@ PYBIND11_MODULE(_core, m) {
            "The stored vector of `label` (normalized for cosine). KeyError if it isn't in the index.")
       .def("set_prefetch", &Index::set_prefetch, py::arg("depth") = py::none(), py::arg("lines") = 1,
            "Prefetch `lines` cache lines of `depth` neighbors ahead (None: every neighbor up front).")
-      .def("_refine_growth", &Index::refine_growth, py::arg("threshold"), py::arg("threads") = 0)
+      .def("_refine_growth", &Index::refine_growth, py::arg("threshold"), py::arg("threads") = 0,
+           py::arg("max_nodes") = 0)
       .def("_growth_tail", &Index::growth_tail, py::arg("threshold"))
       .def("refine_links", &Index::refine_links, py::arg("threads") = 0, py::arg("ef") = 0, py::arg("first") = 0,
            py::arg("around") = false,
@@ -2377,7 +2378,8 @@ PYBIND11_MODULE(_core, m) {
            "Online compaction: rebuilds without tombstones off the read lock, swaps atomically, and checkpoints.")
       .def("health", &Database::health, py::arg("threads") = 0,
            "Index health diagnostics: live/deleted counts, growth, nav variance, code error, and advice.")
-      .def("_refine_growth", &Database::refine_growth, py::arg("threshold"), py::arg("threads") = 0)
+      .def("_refine_growth", &Database::refine_growth, py::arg("threshold"), py::arg("threads") = 0,
+           py::arg("max_nodes") = 0)
       .def("_growth_tail", &Database::growth_tail, py::arg("threshold"))
       .def("refine_links", &Database::refine_links, py::arg("threads") = 0, py::arg("ef") = 0,
            py::arg("first") = 0, py::arg("around") = false,

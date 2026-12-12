@@ -63,3 +63,74 @@ def test_snapshot_inventory_accepts_every_modality(tmp_path):
     assert sum(1 for entry in inventory if entry["committed"]) == 1
     Collection.prune_snapshots(tmp_path / "snap", keep=1, dry_run=False)
     assert len(Collection.load(tmp_path / "snap")) == 4
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed"])
+def test_checkpoint_verifies_retry_history_before_open(tmp_path, damage):
+    root = tmp_path / "docs"
+    with Collection.open(root, dim=4) as collection:
+        for i in range(2):
+            collection.add(["a"], _vectors(1, i), batch_id=f"batch-{i}")
+            collection.checkpoint()
+    ledger = root / json.loads((root / "durable.json").read_text())["batch_ledger"]["file"]
+    if damage == "missing":
+        ledger.unlink()
+    else:
+        ledger.write_text('{"version": 1, "batches": []}')
+    with pytest.raises(ValueError, match="missing batches|checksum mismatch"):
+        Collection.open(root)
+
+
+def test_empty_and_concurrent_retries(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    with Collection.open(tmp_path, dim=4) as col:
+        assert col.add([], _vectors(0, 1), batch_id="empty")
+        with ThreadPoolExecutor(4) as workers:
+            results = list(workers.map(lambda _: col.add(["a"], _vectors(1, 2), batch_id="one"), range(12)))
+        assert sum(results) == 1
+    with Collection.open(tmp_path) as col:
+        assert not col.add([], _vectors(0, 1), batch_id="empty")
+        assert not col.add(["a"], _vectors(1, 2), batch_id="one")
+
+
+def test_interrupted_ledger_publish_preserves_retry_history(tmp_path, monkeypatch):
+    import epzero.ir as ir
+
+    original = ir._write_json_atomically
+
+    def fail_manifest(path, payload):
+        if str(path).endswith("durable.json"):
+            raise OSError("simulated interruption")
+        original(path, payload)
+
+    with Collection.open(tmp_path, dim=4) as col:
+        col.add(["a"], _vectors(1, 1), batch_id="old")
+        col.checkpoint()
+        col.add(["b"], _vectors(1, 2), batch_id="new")
+        with monkeypatch.context() as m:
+            m.setattr(ir, "_write_json_atomically", fail_manifest)
+            with pytest.raises(OSError):
+                col.checkpoint()
+    with Collection.open(tmp_path) as col:
+        assert len(col) == 2
+        assert not col.add(["a"], _vectors(1, 1), batch_id="old")
+        assert not col.add(["b"], _vectors(1, 2), batch_id="new")
+
+
+@pytest.mark.parametrize("component", ["sparse", "multivector", "binary", "metadata"])
+def test_incomplete_snapshot_cannot_be_opened_or_pruned(tmp_path, component):
+    data = _vectors(2, 56)
+    collection = Collection.build(["a", "b"], data, binary=True,
+                                  multivectors=[row[None, :] for row in data],
+                                  sparse_vectors=[([7], [1.0]), ([8], [1.0])],
+                                  metadatas=[{"x": 1}, {"x": 2}])
+    collection.save(tmp_path)
+    collection.save(tmp_path)
+    manifest = json.loads((tmp_path / "collection.json").read_bytes())
+    (tmp_path / manifest["generation"] / (component + ".epzero")).unlink()
+    with pytest.raises(ValueError, match="incomplete"):
+        Collection.load(tmp_path)
+    with pytest.raises(ValueError, match="incomplete"):
+        Collection.prune_snapshots(tmp_path, keep=1, dry_run=False)
+    assert len(list(tmp_path.glob("generation-*"))) == 2

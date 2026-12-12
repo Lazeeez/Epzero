@@ -765,14 +765,16 @@ std::size_t Database::growth_tail(double threshold) const {
   return index_->growth_tail(threshold);
 }
 
-std::size_t Database::refine_growth(double threshold, std::size_t threads) {
+std::size_t Database::refine_growth(double threshold, std::size_t threads, std::size_t max_nodes) {
   std::lock_guard lock(write_lock_);
   std::size_t refined;
   {
     std::unique_lock exclusive(index_lock_);
-    refined = index_->refine_growth(threshold, threads);
+    if (!index_->growth_tail(threshold)) return 0;
+    refined = index_->refine_growth(threshold, threads, max_nodes);
   }
-  if (refined > 0) checkpoint_locked();
+  // A chunk containing only tombstones still advances the cursor.
+  checkpoint_locked();
   return refined;
 }
 

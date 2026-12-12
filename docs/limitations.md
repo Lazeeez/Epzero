@@ -1,23 +1,24 @@
 # Known limitations and trade-offs
 
-The document and maintenance fixes below are included in OSS 1.2.2. The performance
+The document and maintenance fixes below are included in OSS 1.3.0. The performance
 figures are historical. The [scoreboard](scoreboard.md) and [performance log](performance.md)
 identify the workload and settings for each comparison.
 
 ## Document writes and upgrades
 
-| Consumer operation | 1.2.1 caveat | 1.2.2 behavior |
+| Consumer operation | 1.2.1 caveat | 1.3.0 behavior |
 | --- | --- | --- |
 | Replace a document with invalid metadata | A rejected add can leave a document journal record that prevents reopening. | The document journal commits after all supplied indexes accept the batch. A rejected replacement preserves the previous document. |
 | Patch several documents | A later invalid field can leave earlier rows changed in memory. | Collection rolls back staged rows on rejection. A successful durable batch uses one document record. |
 | Upsert through REST | A rejected modality can leave a dense document, and an old sparse or MaxSim label can consume a top result after replacement. | REST sends the whole request through Collection. Replacement retires all old modalities. An omitted optional sparse or token vector leaves the new document without that modality. |
-| Run growth maintenance repeatedly | A calibrated graph can refine the same tail on every call. | The open graph tracks processed slots and waits for the next growth threshold. The report includes the number of refined nodes. Reloading a graph resets this cursor. |
+| Run growth maintenance repeatedly | A calibrated graph can refine the same tail on every call. | The open graph tracks processed slots and waits for the next growth threshold. The report includes the number of refined nodes. New snapshots preserve this cursor. |
 
 For a 1.2.1 REST folder, keep a closed backup before the first upgrade. Opening the folder imports the
 legacy sidecar journal and publishes updated snapshots. A dense document already acknowledged or
 partially written by the old server stays present. An embedding missing from that folder needs its source
 data to rebuild. Recovery details and the rollback procedure are in the [deployment guide](collection-deployment.md).
 
+See [deployment](collection-deployment.md) for the optional tail limit and compaction preflight.
 Maintenance still takes an exclusive graph lock for structural work. It has no elapsed-time or peak-memory
 budget. In a seeded 200-to-400-vector check, the first growth pass visited 394 nodes, including older
 neighbors, and an immediate second pass visited zero. This count measures work on that graph.

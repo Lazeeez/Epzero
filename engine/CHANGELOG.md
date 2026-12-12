@@ -1,10 +1,14 @@
 # Changelog
 
-## 1.3.0 (unreleased)
+## 1.3.0, 12 December 2026
 
-Correctness and operations release. The file formats are unchanged; indexes and collections written by 1.2.x
-open as before.
+Existing 1.2.x collections remain readable. Back up the complete folder before upgrading.
 
+- Snapshots keep the growth cursor across restarts. Use `max_refine_nodes` to split a pass
+  and `max_compaction_bytes` to defer a plan that needs a second large graph.
+- Retry IDs survive CLI snapshot updates and interrupted durable checkpoints. The loader
+  verifies the active retry ledger and checks for missing declared snapshot components.
+- REST rejects conflicting retry keys. The CLI accepts `upsert --batch-id`.
 - **Growing indexes keep their recall target.** A beam calibrated at one size misses more as the graph grows:
   CC-News (k = 10, target 0.95) built at 2,000 rows and grown to 262,000 by insertion reached 0.853 on real
   queries with its old ef 18. `Index.add` now recalibrates when a batch takes an automatically calibrated index

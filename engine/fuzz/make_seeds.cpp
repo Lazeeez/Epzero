@@ -8,7 +8,10 @@
 #include <vector>
 
 #include "common.h"
+#include "epzero/binary.h"
 #include "epzero/database.h"
+#include "epzero/multivector.h"
+#include "epzero/sparse.h"
 #include "epzero/metadata.h"
 #include "epzero/text.h"
 
@@ -21,7 +24,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   const fs::path out = argv[1];
-  for (const char* name : {"snapshot", "graph", "wal", "text", "metadata", "collection"}) fs::create_directories(out / name);
+  for (const char* name : {"snapshot", "graph", "wal", "text", "metadata", "modalities", "collection"}) fs::create_directories(out / name);
 
   std::vector<float> vectors(40 * kDim);
   for (std::size_t i = 0; i < vectors.size(); ++i) vectors[i] = static_cast<float>((i * 7919) % 101) / 101.0f;
@@ -74,6 +77,29 @@ int main(int argc, char** argv) {
   plain.add(1, "red car by the river");
   plain.add(7, "café über 42");
   plain.save((out / "text" / "valid-v1").string());
+
+  // The first byte selects the reader in fuzz_modalities.
+  const auto seed = [&](const auto& source, char kind, const char* name) {
+    const auto path = out / "modality.tmp";
+    source.save(path.string());
+    {
+      std::ifstream input(path, std::ios::binary);
+      std::ofstream output(out / "modalities" / name, std::ios::binary);
+      output.put(kind) << input.rdbuf();
+      if (!output) throw std::runtime_error("could not write modality seed");
+    }
+    fs::remove(path);
+  };
+  epzero::SparseIndex sparse;
+  const std::uint32_t term = 7;
+  sparse.add(1, &term, vectors.data() + 1, 1);
+  seed(sparse, 0, "sparse");
+  epzero::MultiVectorIndex multi({.dim = kDim});
+  multi.add(1, vectors.data(), 2);
+  seed(multi, 1, "multi");
+  epzero::BinaryIndex binary({.dim_bits = kDim});
+  binary.add_float(1, vectors.data(), kDim);
+  seed(binary, 2, "binary");
 
   epzero::MetadataIndex meta;
   meta.set(1, {{"source", std::string("faq")}, {"year", std::int64_t{2021}}, {"public", true}});
