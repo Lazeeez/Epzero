@@ -423,10 +423,14 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
                             vecs = np.asarray(body["vectors"], dtype=np.float32)
                             texts = body.get("texts")
                             metas = body.get("metadatas")
-                            bundle.collection.add(ids, vecs, texts=texts, metadatas=metas,
-                                                  sparse_vectors=body.get("sparse_vectors"),
-                                                  multivectors=body.get("multivectors"))
-                            self._send_json(HTTPStatus.OK, {"upserted": len(ids), "count": len(bundle.collection)}, _t0=t0)
+                            # A retried request with the same batch id (or Idempotency-Key header) is not applied twice.
+                            batch_id = body.get("batch_id", self.headers.get("Idempotency-Key"))
+                            applied = bundle.collection.add(ids, vecs, texts=texts, metadatas=metas,
+                                                            sparse_vectors=body.get("sparse_vectors"),
+                                                            multivectors=body.get("multivectors"),
+                                                            batch_id=None if batch_id is None else str(batch_id))
+                            self._send_json(HTTPStatus.OK, {"upserted": len(ids) if applied else 0, "applied": applied,
+                                                            "count": len(bundle.collection)}, _t0=t0)
                             return
 
                         if action == "delete":
