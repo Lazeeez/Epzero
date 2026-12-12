@@ -883,6 +883,15 @@ class Guard {
     guard_.monitor().drain();
   }
 
+  py::dict coverage() {
+    auto& monitor = guard_.monitor();
+    py::dict out;
+    out["observed"] = monitor.observed();
+    out["checked"] = monitor.checked();
+    out["dropped"] = monitor.dropped();
+    return out;
+  }
+
  private:
   const Index& index_;
   epzero::RecallGuard guard_;
@@ -2219,7 +2228,10 @@ PYBIND11_MODULE(_core, m) {
            py::arg("filter") = py::none(), "Returns (labels, distances), like Index.search.")
       .def("report", &Guard::report,
            "Per segment: its beam width, how often it moved, and the recall estimate with its interval.")
-      .def("drain", &Guard::drain, "Waits for the queued exact checks to finish.");
+      .def("drain", &Guard::drain, "Waits for the queued exact checks to finish.")
+      .def("coverage", &Guard::coverage,
+           "Queries observed, re-answered exactly (checked) and skipped because the check queue was full (dropped):\n"
+           "a high dropped share means the estimate covers less traffic than sample_rate asks for.");
 
   py::class_<Metadata>(m, "Metadata",
                        "Fields per label (str, int, float, bool) for filtered search: select(where) returns the\n"
