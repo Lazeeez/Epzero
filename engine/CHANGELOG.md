@@ -1,5 +1,53 @@
 # Changelog
 
+## 1.3.0 (unreleased)
+
+Correctness and operations release. The file formats are unchanged; indexes and collections written by 1.2.x
+open as before.
+
+- **Growing indexes keep their recall target.** A beam calibrated at one size misses more as the graph grows:
+  CC-News (k = 10, target 0.95) built at 2,000 rows and grown to 262,000 by insertion reached 0.853 on real
+  queries with its old ef 18. `Index.add` now recalibrates when a batch takes an automatically calibrated index
+  past twice its calibrated size, on a few hundred of the batch's rows held back until the beam is measured
+  (the rows build() calibrates on are likewise not in the graph): the same stream reached 0.957 (ef 48).
+  Batches under 200 rows don't trigger it; `recalibrate(queries)` and `health()` advice remain for those.
+  `add(..., recalibrate=False)` opts out. A fixed ef is never changed.
+- **Recalibrating no longer cancels growth refinement.** `auto_maintain`'s arrival-bias pass measured the new
+  tail from the calibrated size, so a recalibration after growth (automatic, or `recalibrate()` by hand in
+  1.2.x) marked the unrefined tail as refined. The tail now starts at the size the graph was built with.
+- **No 8-bit codes fitted on a handful of rows.** Code ranges fitted on very few rows clamp everything added
+  later: an index built from one vector and grown to 2,000 found a vector's own nearest neighbour 28% of the
+  time (dim 8). Below 1,000 rows `build()` keeps full-precision vectors (the plan says why).
+- **4-bit walks on every dimension are measured, not assumed.** 1.2.0 fixed 4 bits whenever the planner walks
+  every dimension (dim >= 256, recall <= 0.96). Both widths are now calibrated and timed on the one graph and 4
+  bits are kept only if 3% faster. On LAION (300,000 image vectors, text queries passed as `queries=`) this
+  keeps 8 bits (181 against 224 us) and reaches 0.939 on held-out text queries. Without representative queries
+  every width calibrates on image rows and misses the target on text queries (0.71-0.78): pass `queries=` for
+  cross-modal search. `preset="fast"` still fixes 4 bits.
+- **Retry-safe imports.** `Collection.add(..., batch_id=...)` applies a batch once: a retry with the same
+  contents returns False, reuse for different contents raises. Durable collections keep the last 65,536 ids
+  across checkpoints and reopens. REST upserts take `batch_id` or an `Idempotency-Key` header and report
+  `applied`.
+- **Embedding fingerprints.** `Collection.open(..., embedding={...})` and `Collection.build(..., embedding=...)`
+  record the model and conventions that produced the vectors; reopening with a different fingerprint raises
+  (equal dimensions cannot tell two encoders apart). REST `create` accepts and reports it.
+- **REST contract.** Responses carry `X-Request-ID` (echoed or generated) and errors a machine-readable `code`;
+  `max_inflight` (default 64, `--max-inflight`) answers 503 with `Retry-After` beyond it, health and metrics
+  always served; the OpenAPI document has request and response schemas; a response sent with the request body
+  unread (413, 503) closes the connection instead of leaving the body to be parsed as the next request.
+  `/metrics` times every response from its request's start (searches recorded 0 s before) and adds a latency
+  histogram per route.
+- **Maintenance dry runs and memory estimates.** `auto_maintain(..., dry_run=True)` lists the passes it would
+  run with their sizes and changes nothing. `epzero.estimate_memory(n, dim, ...)` gives an index's steady-state,
+  build-peak, compaction-peak and GPU bytes from the engine's own record layout (within 5% of filled indexes in
+  five layouts).
+- **RecallGuard samples per query.** Sampling every n-th query aliased with periodic traffic (with every 10th
+  query of one kind, 10% sampling saw only that kind); queries are now sampled by a hash of their arrival
+  number, and `RecallGuard.coverage()` reports observed, checked and dropped queries.
+- **Fixes.** Snapshot pruning and inventory rejected collections with sparse, multi-vector or binary data;
+  `Collection.build` can now give multi-vectors their own metric (`multivector_metric`), so an L2 collection can
+  hold them; a results page no longer comes back short when a label has no live document.
+
 ## 1.2.2 (2026-12-11)
 
 - Python and REST now commit a document batch through the same Collection journal. Rejected replacement
