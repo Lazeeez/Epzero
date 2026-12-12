@@ -206,7 +206,6 @@ export default defineConfig({
   // The site lives at the root of epzero.dev.
   base: "/",
   plugins: [svelte(), articleModule(), inlineBoot(), dropBundledOrt(), staticRoutes(), serviceWorker()],
-  // The benchmark pages import their numbers straight from bench/results at the repo root.
   server: { headers: isolation, fs: { allow: [".."] } },
   // EPZERO_NO_ISOLATION serves without the isolation headers, for the service worker's own tests.
   preview: { headers: process.env.EPZERO_NO_ISOLATION ? {} : isolation },

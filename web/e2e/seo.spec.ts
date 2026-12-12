@@ -40,7 +40,7 @@ test("every page's raw HTML is ready for search engines", async ({ request, base
 
   // The article's whole text is in its static HTML, with its own structured data and GitHub source link.
   const article = await (await request.get("blog/")).text();
-  expect(article).toContain("Where the time actually goes");
+  expect(article).toContain("Count bytes before timing");
   expect(article).toContain('"@type":"BlogPosting"');
   expect(article).toContain("https://github.com/Lazeeez/Epzero");
 

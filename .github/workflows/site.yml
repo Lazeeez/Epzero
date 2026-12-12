@@ -4,7 +4,7 @@ name: site
 on:
   push:
     branches: [main]
-    paths: ["engine/**", "cluster/**", "web/**", "bench/results/**", "scripts/build_wasm.sh", "scripts/build_sim_wasm.sh", ".github/workflows/site.yml"]
+    paths: ["engine/**", "cluster/**", "web/**", "scripts/build_wasm.sh", "scripts/build_sim_wasm.sh", ".github/workflows/site.yml"]
   workflow_dispatch:
 
 permissions:
@@ -19,6 +19,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Verify release measurements before building
+        run: python3 scripts/pace/tests/test_release_pilot.py
       - uses: mymindstorm/setup-emsdk@v14
         with:
           version: 6.0.10

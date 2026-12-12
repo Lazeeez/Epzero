@@ -77,8 +77,7 @@ build path:
    at each `ef`; `bench/compete.py` compares against other libraries.
 2. Report recall and speed at equal recall, both before and after. A gain smaller than the spread between
    rounds isn't a gain.
-3. If it doesn't help, say so in `docs/performance.md` under "Tried and removed": negative results are
-   kept on purpose.
+3. Include negative results and full sweeps with your change. Keep exploratory results separate from the release table.
 
 CI checks that recall and distance computations per query on a fixed synthetic dataset stay within their
 recorded bounds (`engine/bench/regression.json`); update the bounds in the same pull request, with a

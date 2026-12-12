@@ -1,6 +1,7 @@
 """Recompute the public Fashion-MNIST comparison with only the standard library."""
 
 import csv
+import hashlib
 import itertools
 import math
 from pathlib import Path
@@ -16,6 +17,13 @@ def read(part):
 
 
 def test_published_pilot():
+    # Bind public data to the reviewed wheel pilot. Ignore checkout CRLF conversion.
+    expected_hashes = {
+        'fashion-130-140-summary.csv': 'dd41fc6017507d8e140a30ea88821d88a38fa6d55dd12a494cf45ac3ccdac7e2',
+        'fashion-130-140-sweeps.csv': '669f725ff5ee6ad34f29a0fdc0610b9ac0358ed5563473903c50f0da0cdb403e',
+    }
+    for name, digest in expected_hashes.items():
+        assert hashlib.sha256((ROOT / name).read_text().encode()).hexdigest() == digest
     sweeps = read("sweeps")
     targets = read("summary")
     methods = {(r["edition"], r["method"]) for r in sweeps}

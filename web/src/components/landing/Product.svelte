@@ -6,24 +6,24 @@
   const tiles = [
     {
       kicker: "Configures & heals itself",
-      since: "1.2.1",
+      since: "1.3.0",
       title: "Presets, auto-tuning & auto_maintain()",
-      text: "epzero.build picks SQ8, rotated/auto 4-bit or compressed 4-bit RaBitQ (~7.5× smaller) with fast / streaming / high_recall presets, rescues shifted queries online (auto_shift_fallback), and repairs drift or churn via epzero.auto_maintain().",
-      figure: "Within 1–5% of hand-tuned settings, on three CPUs",
+      text: "epzero.build picks SQ8, rotated/auto 4-bit or compressed 4-bit RaBitQ with fast / streaming / high_recall presets, rescues shifted queries online (auto_shift_fallback), and repairs drift or churn via epzero.auto_maintain().",
+      figure: "Inspect the saved plan and validate on held-out queries",
     },
     {
       kicker: "Multi-modal & GPU",
-      since: "1.2.1",
+      since: "1.3.0",
       title: "Dense, sparse, ColBERT, binary & CUDA",
       text: "Native SparseIndex (Block-Max WAND), MultiVectorIndex (ColBERT MaxSim), 32× BinaryIndex, TextIndex v2 (Unicode/CJK/phrases/fuzzy), Metadata v2 + payload links, plus CUDA GpuIndex, SQ8 + on-GPU rerank GpuHnswIndex & MultiGpuHnswIndex.",
       figure: "One C++20 engine for dense, hybrid, late-interaction & GPU",
     },
     {
       kicker: "Plugs in & serves",
-      since: "1.2.1",
+      since: "1.3.0",
       title: "WAL collections, cluster & frameworks",
       text: "Crash-safe multi-modal Collection.open() with WAL group commit, epzero-serve HTTP/REST (OpenAPI 3.0), TLS/quorum-replicated cluster (dense + sidecars), epzero.ir TREC evaluation, and LangChain, LlamaIndex and Haystack stores.",
-      figure: "Hybrid nDCG@10 0.713 on BEIR SciFact",
+      figure: "Evaluate ranked results with your own relevance judgments",
     },
   ];
 </script>
@@ -42,7 +42,7 @@
     <div class="grid">
       {#each tiles as tile, i (tile.kicker)}
         <article class="card tile" use:reveal={i * 0.08} use:spotlight>
-          <span class="kicker">{tile.kicker} <em class:next={tile.since.startsWith("1.2")}>{tile.since}</em></span>
+          <span class="kicker">{tile.kicker} <em class:next={tile.since.startsWith("1.3")}>{tile.since}</em></span>
           <h3>{tile.title}</h3>
           <p>{tile.text}</p>
           <p class="figure num">{tile.figure}</p>

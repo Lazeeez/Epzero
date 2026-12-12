@@ -68,9 +68,8 @@
   </p>
   {#if small && !trace.strategy && engine.count < 5000}
     <p class="note">
-      With {engine.count.toLocaleString()} photos, scanning every one is about as quick. A graph pays off with many more: on the
-      29,825 demo photos it is typically 10–40× faster.
-    </p>
+      Try a larger collection to see how the cost of an exact scan grows with the number of photos.
+      </p>
   {/if}
   {#if trace.hybrid}
     <p class="keywords">

@@ -52,7 +52,7 @@
       title: "4-bit RaBitQ & auto-4bit",
       since: "1.2",
       text: "Extended 4-bit RaBitQ (keep_vectors=False) with 4-way SIMD integer scoring, rotated 4-bit principal directions (1.1), and smart auto-4bit on flat high-dimensional spaces (nav_dim=0, dim>=256, recall<=0.96).",
-      figure: "~7.5× RAM reduction in 4-bit RaBitQ compressed-only mode",
+      figure: "Set keep_vectors=False to omit full vectors",
     },
     {
       title: "Multi-modal WAL & REST server",
@@ -76,7 +76,7 @@
       title: "Faster search & 4-way SIMD",
       since: "1.0",
       text: "4-way unrolled AVX2/VNNI/AVX-512/F16C kernels, zero-branch search dispatch, an 8-byte branchless Beam, transposed outlier projection and sliding-window rerank prefetch.",
-      figure: "+7–19% QPS on local interleaved A/B runs, identical results",
+      figure: "CPU kernels are selected at runtime",
     },
     {
       title: "Filtered hybrid & live guard",
@@ -91,28 +91,28 @@
       figure: "Direct native persistence, no load-time graph rebuild",
     },
     {
-      title: "Fair to new data",
+      title: "Maintain incoming links",
       since: "0.6",
-      text: "A graph grown by appending serves its newest vectors worst. extra_backlinks and refine_links(first=…) give each new batch the incoming links a rebuild would.",
-      figure: "The newest vectors' extra misses removed, for 9% more insertion work",
+      text: "Measure retrieval separately by insertion cohort. extra_backlinks and refine_links(first=…) let you trade insertion and maintenance work for more graph connections.",
+      figure: "Check recall separately for newly inserted vectors",
     },
     {
       title: "Searches deeper at k = 100",
       since: "0.6",
       text: "With a walk on principal directions, the re-rank with full vectors now scores as many candidates as the beam holds, so wide searches find their last neighbours.",
-      figure: "Highest recall@100 on GIST1M: 0.910 → 0.995",
+      figure: "Tune the search effort at your actual retrieval depth",
     },
     {
       title: "4-bit codes",
       since: "0.6",
       text: "code_bits=4 walks the same graph on half the bytes per node, with kernels for AVX2, AVX-512, VNNI and NEON. Opt-in: it pays on some embeddings and not others.",
-      figure: "25–43% faster on GooAQ and Yahoo",
+      figure: "Four bits per code component",
     },
     {
       title: "The right walk for unlike queries",
       since: "0.6",
       text: "check_walk=True, with your queries: when they don't look like the data, the build times walking on the data's directions against not, and keeps the faster. Opt-in.",
-      figure: "COCO, text searching images: recall 0.82 → 0.996",
+      figure: "Test the walk against representative queries",
     },
     {
       title: "Clear errors",
@@ -124,25 +124,25 @@
       title: "Configures itself",
       since: "0.4",
       text: "epzero.build chooses 8-bit codes, principal directions, build passes, the re-rank and the beam width for your recall target, and times prefetching on your CPU.",
-      figure: "Within 1–5% of hand-tuned settings on three CPUs",
+      figure: "Inspect the plan stored with the index",
     },
     {
       title: "Keeps itself accurate",
       since: "0.5",
       text: "health() says when an index needs recalibrating, requantizing, compacting or rebuilding, and each fix runs in place.",
-      figure: "After a 4 sd drift: beam width 200 → 12, in half a rebuild's time",
+      figure: "Monitor recall before and after maintenance",
     },
     {
       title: "Spots unlike queries",
       since: "0.5",
       text: "check_queries() measures whether queries look like the data. Text searching images doesn't, and recall calibrated on the data then overstates theirs.",
-      figure: "Recall 0.74–0.80 → 0.945–0.960 once recalibrated on the queries",
+      figure: "Use a separate query sample for recalibration",
     },
     {
       title: "Grows in place",
       since: "0.5",
       text: "add() past capacity copies the nodes into larger blocks and keeps the graph, so stores no longer rebuild themselves as they fill.",
-      figure: "40,000 documents into LangChain: 6.0 s → 3.4 s",
+      figure: "Add new batches to the existing index",
     },
     {
       title: "Metadata in the engine",
@@ -160,13 +160,13 @@
       title: "Retrieval evaluation",
       since: "0.5",
       text: "epzero.ir: documents under string ids, dense, keyword and hybrid runs, TREC run files, and nDCG, MAP, recall and MRR scored exactly as trec_eval does.",
-      figure: "Hybrid nDCG@10 0.713 on BEIR SciFact",
+      figure: "Measure nDCG and recall against relevance judgments",
     },
     {
       title: "Stemmed keyword search",
       since: "0.5",
       text: "BM25 reduces English words to their Porter stems, so “connections” finds “connected”; the same algorithm Lucene uses.",
-      figure: "BM25 nDCG@10 0.660 → 0.688 on SciFact",
+      figure: "Evaluate stemming on your corpus",
     },
     {
       title: "Linux, macOS and Windows",
@@ -373,12 +373,6 @@ epzero-collection prune ./documents --keep 2 --apply`,
     },
   ];
 
-  // BEIR, all-MiniLM-L6-v2 embeddings, scored with epzero.ir (examples/04_retrieval_evaluation.ipynb).
-  const beir = [
-    { name: "SciFact", docs: "5,183", queries: 300, keyword: [0.688, 0.931], dense: [0.645, 0.925], hybrid: [0.713, 0.964] },
-    { name: "NFCorpus", docs: "3,633", queries: 323, keyword: [0.321, 0.248], dense: [0.313, 0.299], hybrid: [0.354, 0.325] },
-  ];
-
   let active = $state("build");
   const current = $derived(examples.find((e) => e.id === active)!);
 
@@ -475,42 +469,6 @@ epzero-collection prune ./documents --keep 2 --apply`,
     </div>
   </section>
 
-  <section class="container block" aria-labelledby="beir-title">
-    <h2 id="beir-title" class="block-title" use:reveal>Retrieval quality, scored as TREC scores it</h2>
-    <p class="caption lead" use:reveal>
-      Two BEIR datasets, embedded with the small all-MiniLM-L6-v2 model and searched with <code>epzero.ir</code>. The dense scores match the model's
-      published ones exactly; hybrid search beats both of its halves.
-    </p>
-    <div class="card panel" use:reveal use:spotlight>
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <div class="table-wrap" tabindex="0" role="region" aria-label="BEIR results">
-        <table>
-          <thead>
-            <tr><th>Dataset</th><th>Keyword (BM25)</th><th>Dense</th><th>Hybrid</th></tr>
-          </thead>
-          <tbody>
-            {#each beir as b (b.name)}
-              <tr>
-                <td><b>{b.name}</b><span class="meta">{b.docs} documents · {b.queries} queries</span></td>
-                {#each [b.keyword, b.dense, b.hybrid] as [ndcg, recall], i (i)}
-                  <td class="num" class:best={i === 2}>
-                    <span class="score">{ndcg.toFixed(3)}</span><span class="meta">recall@100 {recall.toFixed(3)}</span>
-                  </td>
-                {/each}
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    </div>
-    <p class="caption" use:reveal>
-      nDCG@10, the measure BEIR and TREC rank by. With English words stemmed, keyword search is above BEIR's Anserini baseline on SciFact (0.665) and
-      close to it on NFCorpus (0.325); on hybrid, the claims share exact terms with their abstracts (gene names, drugs) that the small
-      model blurs, while the embeddings find paraphrases that share no word. The same toolkit carries Epzero's research on how retrieval holds up as
-      a collection changes over time.
-    </p>
-  </section>
-
   <section id="editions" class="container block" aria-labelledby="editions-title">
     <h2 id="editions-title" class="block-title" use:reveal>Editions</h2>
     <p class="caption lead" use:reveal>
@@ -546,7 +504,7 @@ epzero-collection prune ./documents --keep 2 --apply`,
           <code>epzero-node --quantization sah4</code>—drop-in compatible with the <code>epzero</code> Python API.
         </p>
         <p class="edition-stats num">
-          In a Pro 1.3.1 benchmark at k=100 on GIST, SAH4-half reduced p99 from 0.998 ms with Pro auto to 0.749 ms. On COCO at the same depth it raised p99 from 1.565 to 2.116 ms. Start with auto and check the explicit preset on representative queries at your required recall.
+          Compare auto and SAH4-half on your own queries. Our release pilot measures batch throughput on Fashion-MNIST.
         </p>
         <div class="edition-cta">
           <a class="btn btn-primary" href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20License">Request a license</a>
@@ -785,42 +743,6 @@ epzero-collection prune ./documents --keep 2 --apply`,
   }
   .caption.lead {
     margin: 10px 0 24px;
-  }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 14px;
-  }
-  th,
-  td {
-    padding: 12px 14px;
-    border-bottom: 1px solid var(--border);
-    text-align: right;
-    white-space: nowrap;
-  }
-  th {
-    color: var(--muted);
-    font: 500 12.5px var(--mono);
-  }
-  th:first-child,
-  td:first-child {
-    text-align: left;
-  }
-  tbody tr:last-child td {
-    border-bottom: 0;
-  }
-  td .meta {
-    display: block;
-    margin-top: 3px;
-    color: var(--text-2);
-    font-size: 12px;
-  }
-  td .score {
-    font-size: 18px;
-    font-weight: 650;
-  }
-  td.best .score {
-    color: var(--accent-strong);
   }
   .editions {
     display: grid;

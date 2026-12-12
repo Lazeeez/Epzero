@@ -62,7 +62,7 @@ export const PAGES = {
     path: "blog",
     title: "Vector search is a memory problem · Epzero",
     description:
-      "How an HNSW vector index got 31% faster from memory work, which obvious optimizations did nothing, and where it stands against FAISS, hnswlib and Glass.",
+      "How to compare memory and search effort for vector indexes using current CPU measurements.",
     heading: "Vector search is a memory problem",
   },
   notfound: {

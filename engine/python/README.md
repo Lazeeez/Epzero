@@ -3,23 +3,18 @@
 **OSS 1.3.0** · Retry an import with `batch_id` or `epzero-collection upsert --batch-id`.
 Preview maintenance with `collection.maintain(dry_run=True, max_refine_nodes=5000)`.
 Back up the closed collection before upgrading, including both retry ledgers when present.
-Performance figures apply to the versions measured.
+OSS 1.3.0 · [Release measurements and complete timed samples](https://github.com/Lazeeez/Epzero/blob/main/docs/fashion-cpu-20261212.md). This is a single-machine maintainer pilot.
 
 An HNSW vector search library written from scratch in C++20, with Python bindings.
 
 The [Python 1.0 contract](https://github.com/Lazeeez/Epzero/blob/main/docs/python-1.0-contract.md) describes the supported APIs, tested platforms, snapshot migration and concurrency limits. The distributed cluster and browser demo are experimental.
-
-**Performance evidence:** numerical comparisons below are maintainer-run experiments, not independent benchmark rankings. See the [reproduction guide](https://github.com/Lazeeez/Epzero/blob/main/BENCHMARKS.md) for versions, settings and limitations.
 
 - **Configures itself:** `epzero.build(vectors)` picks compression, the graph build and the search
   effort for your data and recall target, times memory prefetching on your CPU, saves the choices
   inside the index and tells you why it made each one. Any setting can be overridden.
 - **Fast search:** hand-written SIMD kernels (AVX2, AVX-VNNI, AVX-512, NEON, ARMv8.2 SDOT) chosen
   at runtime, 8-bit and 4-bit SQ8/RaBitQ quantization, an optional walk on principal directions, and
-  lock-free reads. On dedicated Intel Xeon Gold 6226 and AMD EPYC 7513 servers, one thread, at equal
-  recall: 1.4-4.2× the queries per second of Glass, the fastest library we compared, on GIST1M,
-  OpenAI DBpedia and DEEP10M, and 1.0-1.3× on GloVe-100 (with each dataset's best settings; see the
-  project's scoreboard for every loss).
+  lock-free reads.
 - **Optional native CUDA GPU backend:** build with `-DEPZERO_BUILD_CUDA=AUTO|ON` for `GpuIndex`
   (FP32/FP16 Tensor-Core GEMM exact search), `MultiGpuIndex`, `GpuHnswIndex` (warp-cooperative GPU
   HNSW traversal with live `add_batch()`, VRAM `compact()`, 4× SQ8 traversal + on-GPU FP16/FP32
@@ -43,8 +38,7 @@ The [Python 1.0 contract](https://github.com/Lazeeez/Epzero/blob/main/docs/pytho
   so easy queries cost less and hard ones search further.
 - **Retrieval evaluation:** `epzero.ir` keeps documents under string ids, runs dense, keyword and
   hybrid retrieval, writes TREC run files and scores them against relevance judgements exactly as
-  trec_eval does. On BEIR with all-MiniLM-L6-v2, hybrid reaches nDCG@10 0.713 on SciFact and 0.354 on
-  NFCorpus, above either half alone.
+  trec_eval does.
 - **Durable & servable:** `Database` (CRC32C leader/follower group-commit WAL + checkpoints),
   `Collection.open()` (crash-safe WAL-backed dense + text + metadata + sparse + multivector +
   binary collections), and the zero-dependency `epzero-serve` / `EpzeroServer` HTTP/REST server
@@ -52,7 +46,7 @@ The [Python 1.0 contract](https://github.com/Lazeeez/Epzero/blob/main/docs/pytho
 - **8-bit & 4-bit quantization:** SQ8 with exact re-ranking (stopped early per query), automatic
   4-bit SQ8 on flat high-dimensional spaces (`nav_dim == 0`, `dim >= 256`, `recall <= 0.96`),
   `BuildPreset` (`balanced`/`fast`/`streaming`/`high_recall`), and 4-bit Extended RaBitQ
-  (`keep_vectors=False`, ~7.5× RAM compression).
+  (`keep_vectors=False`).
 - **Stays accurate as data changes:** `health()` says when an index needs recalibrating,
   requantizing, compacting or refining, `epzero.auto_maintain()` / `collection.maintain()` runs
   the needed fixes automatically, and `auto_shift_fallback=True` rescues severely shifted queries
@@ -408,6 +402,6 @@ replacement/deletion history accumulates; a newly built collection may use more 
 Wheels for Linux (x86-64 and ARM64, glibc 2.28+), macOS (Apple silicon and Intel) and Windows (x64), Python 3.10 to 3.13. Elsewhere, `pip install epzero` builds from source (CMake 3.20+, a C++20 compiler).
 
 - **Epzero Open Source (`epzero`, MIT):** This package on PyPI.
-- **Epzero Pro (`1.3.0`, Proprietary):** Commercial edition adding the `SAH-SQ4` coupled subspace-rotated 4-bit engine, single-file disk-tiered `v7 mmap` with async prefetch and crash-safe `overlay.wal`-backed writable `MmapOverlay` (wired into `Collection.open(..., mmap_overlay=True)`, `epzero-serve`, and `epzero-node --mmap-overlay`), GPU-accelerated `SAH-SQ4` training/bridging, C++ automatic 4-bit/8-bit fallback (`measure_quantization`), and online Pro cluster RPCs (`RetrainSah`, `BridgeQueries`, `CheckQueries`), drop-in compatible with the `epzero` Python API. Inquiries: `licensing@epzero.dev`.
+- **Epzero Pro (`1.4.0`, Proprietary):** Commercial edition adding the `SAH-SQ4` coupled subspace-rotated 4-bit engine, single-file disk-tiered `v7 mmap` with async prefetch and crash-safe `overlay.wal`-backed writable `MmapOverlay` (wired into `Collection.open(..., mmap_overlay=True)`, `epzero-serve`, and `epzero-node --mmap-overlay`), GPU-accelerated `SAH-SQ4` training/bridging, C++ automatic 4-bit/8-bit fallback (`measure_quantization`), and online Pro cluster RPCs (`RetrainSah`, `BridgeQueries`, `CheckQueries`), drop-in compatible with the `epzero` Python API. Inquiries: `licensing@epzero.dev`.
 
 Live demo, benchmarks and design notes: https://epzero.dev/ · MIT license.

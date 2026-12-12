@@ -2,7 +2,7 @@ name: public benchmark adapter
 on:
   workflow_dispatch:
   pull_request:
-    paths: ["vibe/**", "scripts/tests/test_vibe_adapter.py", ".github/workflows/public-benchmark.yml"]
+    paths: ["vibe/**", "web/public/benchmarks/**", "scripts/pace/tests/test_release_pilot.py", "scripts/tests/test_vibe_adapter.py", ".github/workflows/public-benchmark.yml"]
 permissions:
   contents: read
 jobs:
@@ -16,6 +16,8 @@ jobs:
       NUMBA_NUM_THREADS: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Verify release CSVs
+        run: python3 scripts/pace/tests/test_release_pilot.py
       - uses: actions/checkout@v4
         with:
           repository: vector-index-bench/vibe

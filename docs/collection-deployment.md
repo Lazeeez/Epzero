@@ -71,24 +71,9 @@ Local process-exit tests do not certify power-loss durability or a network files
 delete `.collection.lock` while any process uses the folder. Older readers must upgrade for v2
 metadata and do not participate in the new locking protocol.
 
-## Historical validation of the December 2 snapshot release candidate
+## Validate the release in a staging copy
 
-Linux source-built wheels, native tests, mixed workload observations, compatibility fixtures and
-recovery tests are recorded with hashes in the independent-work checkpoint. A local Linux wheel
-is not a manylinux certification. The Windows candidate was built with MSVC 14.44 and a workspace-local
-Microsoft Windows SDK 10.0.26100.3916, then passed 167 collection tests (two platform skips),
-82 research tests and a 24-cycle recovery probe with eight deliberate process exits. Linux passed
-169 collection tests, 82 research tests and 128 native tests. These are CPython 3.11 Windows and
-CPython 3.12 Linux checks, not validation of every supported platform. Use platform wheel CI before publishing.
-No release, remote service or package registry upload is performed by this work.
-The Python package is identified as `0.7.0.dev0` so the candidate cannot be mistaken for the
-released `0.6.0` package. Older experiment records retain the versions actually used in those runs.
-
-The subsequent [source-release check](release-validation-20261202.md) rebuilt the corrected source
-archive in isolation and passed all 260 packaged Python tests on Linux, with LangChain, LlamaIndex,
-Haystack and the TREC metric reference installed. Source/wheel artifacts now include the repository
-license. The release workflow adds source-archive testing before publication; the remaining
-platform matrix still needs a real CI run.
+Use a closed backup for migration testing. Verify label membership, the document journal, metadata filters and retry behavior after reopening. Exercise an interrupted import and a restart on the intended filesystem before moving traffic. Do not infer ingestion throughput or recovery time from the [static CPU comparison](fashion-cpu-20261212.md).
 
 ## Retrying imports and scheduling maintenance
 

@@ -5,7 +5,7 @@
 #   2. Search three times from the saved index, pinned to one socket and its local memory, so a
 #      search never reads the other socket's RAM. The README reports the median of the three.
 # Results: pace-results/gold6226/sift1m-{build,run1,run2,run3}.json (untracked; copy them back with
-# scp, and they're committed to bench/results/pace/ from there)
+# scp to a private development directory)
 #
 # Submit from the repository root, after scripts/download_sift1m.sh on the login node:
 #   sbatch scripts/pace/sift1m.sbatch

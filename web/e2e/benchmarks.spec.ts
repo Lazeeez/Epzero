@@ -11,36 +11,19 @@ test("benchmarks page: interactive charts, and the lab runs on this device", asy
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("benchmarks");
   await expect(page.getByRole("heading", { level: 1 })).toContainText("Epzero performance measurements");
-  await expect(page.locator(".stats dd").first()).toHaveText(/^1\.\d\d×$/);
+  const pilot = page.locator("#pro-benchmarks");
+  await expect(pilot.locator("tbody tr")).toHaveCount(7);
+  await expect(pilot.locator("tbody tr").first()).toContainText("Glass SQ4");
+  await expect(pilot.locator("tbody tr").first()).toContainText("53,711");
+  await expect(pilot.getByRole("row", { name: /OSS auto/ })).toContainText("23,969");
+  await pilot.getByLabel("Recall floor").selectOption({ label: "0.99" });
+  await expect(pilot.getByRole("row", { name: /OSS auto/ })).toContainText("Qualified in 0 of 3 builds");
+  await pilot.getByLabel("Neighbours").selectOption({ label: "100" });
+  await pilot.getByLabel("Recall floor").selectOption({ label: "0.95" });
+  await expect(pilot.getByRole("row", { name: /Pro SAH4-half/ })).toContainText("11,045");
+  await expect(pilot.getByRole("row", { name: /Glass SQ4/ })).toContainText("0.9937");
+  await expect(pilot.locator("a[download]")).toHaveCount(2);
 
-  // Against the field: switching datasets re-ranks the bars, fastest first.
-  const field = page.locator("section[aria-labelledby=field-title]");
-  await field.scrollIntoViewIfNeeded();
-  await expect(field.locator(".row")).toHaveCount(8);
-  await field.getByRole("radio", { name: "DEEP10M" }).click();
-  await expect(field.getByRole("radio", { name: "DEEP10M" })).toHaveAttribute("aria-checked", "true");
-  await expect(field.locator(".meta")).toContainText("9,990,000");
-  await expect(field.locator(".row.epzero")).toHaveCount(2);
-
-  // Hovering a point compares the libraries at the same ef.
-  const chart = page.getByRole("img", { name: /recall versus queries per second on SIFT1M/i });
-  await chart.scrollIntoViewIfNeeded();
-  const box = (await chart.boundingBox())!;
-  await page.mouse.move(box.x + box.width * 0.55, box.y + box.height * 0.5);
-  for (let x = 0.3; x < 0.95 && !(await page.locator(".tooltip").isVisible()); x += 0.05) {
-    for (let y = 0.1; y < 0.9 && !(await page.locator(".tooltip").isVisible()); y += 0.1) {
-      await page.mouse.move(box.x + box.width * x, box.y + box.height * y);
-    }
-  }
-  await expect(page.locator(".tooltip")).toContainText("ef =");
-  await expect(page.locator(".tooltip .ratio")).toContainText("Epzero");
-  if (shots) await page.screenshot({ path: `${shots}/bench-chart.png` });
-
-  // Quantization tabs.
-  await page.getByRole("tab", { name: /CLIP/ }).click();
-  await expect(page.getByRole("table", { name: /CLIP/ })).toContainText("0.9981");
-
-  // The lab: the real engine in WebAssembly, threads and SIMD, on this machine.
   const lab = page.locator("#lab");
   await lab.scrollIntoViewIfNeeded();
   await expect(lab.locator(".env")).toContainText("SIMD128", { timeout: 30_000 });
