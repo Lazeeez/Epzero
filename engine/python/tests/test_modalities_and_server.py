@@ -435,3 +435,23 @@ def test_auto_maintain_and_shift_fallback_metrics(tmp_path):
     rep = col.maintain(tombstone_ratio=0.15)
     assert "compacted" in rep["actions"]
     assert col.index.deleted_count == 0
+
+
+def test_metrics_time_every_route(tmp_path):
+    """Search and write responses are timed from the request's start, per route, as a histogram."""
+    with EpzeroServer(str(tmp_path / "srv"), host="127.0.0.1", port=0) as srv:
+        _http_json(f"{srv.url}/collections", method="POST", body={"name": "c", "dim": 4})
+        vecs = np.eye(4, dtype=np.float32).tolist()
+        _http_json(f"{srv.url}/collections/c/upsert", method="POST", body={"ids": list("abcd"), "vectors": vecs})
+        for _ in range(3):
+            status, out = _http_json(f"{srv.url}/collections/c/search", method="POST", body={"vector": vecs[0], "k": 2})
+            assert status == 200 and out["hits"][0]["id"] == "a"
+        with urllib.request.urlopen(f"{srv.url}/metrics", timeout=10) as resp:
+            text = resp.read().decode("utf-8")
+    rows = dict(line.rsplit(" ", 1) for line in text.splitlines() if line and not line.startswith("#"))
+    assert rows['epzero_http_route_duration_seconds_count{route="search"}'] == "3"
+    assert float(rows['epzero_http_route_duration_seconds_sum{route="search"}']) > 0
+    assert rows['epzero_http_route_duration_seconds_bucket{route="search",le="+Inf"}'] == "3"
+    assert rows['epzero_http_route_duration_seconds_count{route="upsert"}'] == "1"
+    assert rows['epzero_http_route_duration_seconds_count{route="create"}'] == "1"
+    assert float(rows["epzero_http_request_duration_seconds_sum"]) > 0
