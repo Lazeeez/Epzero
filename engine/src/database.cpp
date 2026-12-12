@@ -760,6 +760,11 @@ std::size_t Database::refine_links(std::size_t threads, std::size_t ef, std::siz
   return refined;
 }
 
+std::size_t Database::growth_tail(double threshold) const {
+  std::shared_lock reading(index_lock_);
+  return index_->growth_tail(threshold);
+}
+
 std::size_t Database::refine_growth(double threshold, std::size_t threads) {
   std::lock_guard lock(write_lock_);
   std::size_t refined;
