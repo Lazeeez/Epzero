@@ -75,6 +75,8 @@ class RecallMonitor {
   void drain();
 
   std::size_t checked() const noexcept { return checked_.load(std::memory_order_relaxed); }
+  // Queries observed, sampled or not: checked() + dropped() over observed() is the sampling coverage.
+  std::uint64_t observed() const noexcept { return seen_.load(std::memory_order_relaxed); }
   std::size_t dropped() const noexcept { return dropped_.load(std::memory_order_relaxed); }
 
   // Called on the monitor's thread after each exact check, with the segment it updated.
@@ -89,11 +91,12 @@ class RecallMonitor {
     std::string segment;
   };
   void run();
+  bool sampled() noexcept;
   RecallEstimate estimate_locked(const std::deque<double>& window) const;
 
   const HnswIndex& index_;
   Options options_;
-  std::uint64_t period_;
+  std::uint64_t threshold_;  // a query is sampled when the hash of its arrival number is below this
   std::atomic<std::uint64_t> seen_{0};
   std::atomic<std::size_t> checked_{0};
   std::atomic<std::size_t> dropped_{0};
