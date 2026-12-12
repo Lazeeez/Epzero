@@ -370,3 +370,24 @@ def test_recall_guard_reports_its_coverage():
     guard.drain()
     cov = guard.coverage()
     assert cov["observed"] == 200 and 60 <= cov["checked"] + cov["dropped"] <= 140
+
+
+@pytest.mark.parametrize("settings", [
+    {"quantization": "none"},
+    {"quantization": "sq8"},
+    {"quantization": "sq8", "nav_dim": 32},
+    {"quantization": "sq8", "nav_dim": 32, "code_bits": 4},
+    {"quantization": "sq8", "half_vectors": True},
+])
+def test_memory_estimate_matches_a_filled_index(settings):
+    n, dim = 6000, 64
+    data = clustered(n, dim, 16, 3)
+    idx = epzero.Index(dim=dim, max_elements=n, M=12, **settings)
+    if settings["quantization"] != "none":
+        idx.train(data)
+    idx.add(data)
+    est = epzero.estimate_memory(n, dim, M=12, **settings)
+    assert abs(est["index_bytes"] - idx.memory_bytes) / idx.memory_bytes < 0.05, (est, idx.memory_bytes)
+    assert est["compaction_peak_bytes"] == 2 * est["index_bytes"]
+    assert est["build_peak_bytes"] == est["index_bytes"] + n * dim * 4
+    assert epzero.estimate_memory(n, dim, M=12, capacity=2 * n, **settings)["index_bytes"] > est["index_bytes"]
