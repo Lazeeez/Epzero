@@ -219,7 +219,7 @@ if(EPZERO_BUILD_BENCH)
 endif()
 
 if(EPZERO_BUILD_FUZZ)
-  foreach(target snapshot graph wal text metadata)
+  foreach(target snapshot graph wal text metadata modalities)
     add_executable(fuzz_${target} fuzz/fuzz_${target}.cpp)
     target_link_libraries(fuzz_${target} PRIVATE epzero_engine)
     target_link_options(fuzz_${target} PRIVATE -fsanitize=fuzzer)
