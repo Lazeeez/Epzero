@@ -26,6 +26,8 @@ import shutil
 import ssl
 import threading
 import time
+import uuid
+from functools import wraps
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -50,6 +52,11 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ROUTES = ("upsert", "delete", "search", "facets", "stats", "checkpoint", "compact")
 _DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB
 _DEFAULT_REQUEST_TIMEOUT = 30.0
+_DEFAULT_MAX_INFLIGHT = 64  # concurrent requests served before answering 503 (health and metrics always served)
+# Machine-readable error codes by HTTP status, sent beside the message as {"error": ..., "code": ...}.
+_ERROR_CODES = {400: "invalid_request", 401: "unauthorized", 404: "not_found", 409: "conflict",
+                413: "payload_too_large", 500: "internal", 503: "overloaded"}
+_REQUEST_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
 class _CollectionNotFound(KeyError):
@@ -233,34 +240,144 @@ class CollectionRegistry:
 
 
 def _openapi_spec() -> dict[str, Any]:
+    """OpenAPI 3.0 description with request/response schemas, so generated clients are typed."""
+    def ref(name: str) -> dict[str, str]:
+        return {"$ref": f"#/components/schemas/{name}"}
+
+    def body(name: str) -> dict[str, Any]:
+        return {"required": True, "content": {"application/json": {"schema": ref(name)}}}
+
+    def ok(name: str, status: str = "200") -> dict[str, Any]:
+        errors = {code: {"description": text, "content": {"application/json": {"schema": ref("Error")}}}
+                  for code, text in (("400", "Invalid request"), ("401", "Missing or wrong bearer token"),
+                                     ("404", "No such collection"), ("413", "Body over the size limit"),
+                                     ("503", "At the concurrent request limit; see Retry-After"))}
+        return {status: {"description": "Success", "content": {"application/json": {"schema": ref(name)}}}, **errors}
+
+    floats = {"type": "array", "items": {"type": "number"}}
+    sparse = {"type": "object", "required": ["indices", "values"],
+              "properties": {"indices": {"type": "array", "items": {"type": "integer", "minimum": 0}}, "values": floats}}
+    name_param = {"name": "name", "in": "path", "required": True,
+                  "schema": {"type": "string", "pattern": _NAME_RE.pattern}}
+    request_id = {"name": "X-Request-ID", "in": "header", "required": False, "schema": {"type": "string"},
+                  "description": "Echoed in the response (one is generated when absent)"}
+    action = lambda summary, req, resp, extra=(): {"post": {
+        "summary": summary, "parameters": [name_param, request_id, *extra], "requestBody": body(req), "responses": ok(resp)}}
+    schemas = {
+        "Error": {"type": "object", "required": ["error", "code"], "properties": {
+            "error": {"type": "string"}, "code": {"type": "string", "enum": sorted(set(_ERROR_CODES.values()))},
+            "request_id": {"type": "string"}}},
+        "CreateCollection": {"type": "object", "required": ["name", "dim"], "properties": {
+            "name": {"type": "string", "pattern": _NAME_RE.pattern}, "dim": {"type": "integer", "minimum": 1},
+            "metric": {"type": "string", "enum": ["cosine", "l2", "ip"], "default": "cosine"},
+            "text": {"type": "boolean", "default": False}, "sparse": {"type": "boolean", "default": False},
+            "multivector_dim": {"type": "integer", "minimum": 0, "default": 0},
+            "multivector_sq8": {"type": "boolean", "default": False},
+            "quantization": {"type": "string", "enum": ["none", "sq8", "rabitq"], "default": "none"},
+            "sync": {"type": "string", "enum": ["always", "batch", "none"], "default": "always"},
+            "embedding": {"type": "object", "additionalProperties": {"nullable": True},
+                          "description": "Model fingerprint, e.g. model, revision, normalize, query_prefix"}}},
+        "CollectionInfo": {"type": "object", "properties": {
+            "name": {"type": "string"}, "count": {"type": "integer"}, "dim": {"type": "integer"},
+            "has_text": {"type": "boolean"}, "has_sparse": {"type": "boolean"}, "has_multivector": {"type": "boolean"},
+            "multivector_tokens": {"type": "integer"}, "embedding": {"type": "object", "nullable": True}}},
+        "CollectionList": {"type": "object", "properties": {"collections": {"type": "array", "items": ref("CollectionInfo")}}},
+        "Upsert": {"type": "object", "required": ["ids", "vectors"], "properties": {
+            "ids": {"type": "array", "items": {"type": "string"}}, "vectors": {"type": "array", "items": floats},
+            "texts": {"type": "array", "items": {"type": "string"}},
+            "metadatas": {"type": "array", "items": {"type": "object"}},
+            "sparse_vectors": {"type": "array", "items": {**sparse, "nullable": True}},
+            "multivectors": {"type": "array", "items": {"type": "array", "items": floats, "nullable": True}},
+            "batch_id": {"type": "string", "maxLength": 256,
+                         "description": "Retry key: a repeat with the same contents is not applied again"}}},
+        "UpsertResult": {"type": "object", "properties": {
+            "upserted": {"type": "integer"}, "applied": {"type": "boolean"}, "count": {"type": "integer"}}},
+        "Delete": {"type": "object", "required": ["ids"], "properties": {"ids": {"type": "array", "items": {"type": "string"}}}},
+        "DeleteResult": {"type": "object", "properties": {"removed": {"type": "integer"}, "count": {"type": "integer"}}},
+        "Search": {"type": "object", "properties": {
+            "k": {"type": "integer", "minimum": 1, "default": 10},
+            "mode": {"type": "string", "enum": ["dense", "keyword", "sparse", "hybrid"], "default": "dense"},
+            "vector": floats, "text": {"type": "string"}, "sparse_query": sparse,
+            "query_tokens": {"type": "array", "items": floats, "description": "ColBERT MaxSim (re)ranking"},
+            "where": {"type": "object", "description": "Metadata filter"}, "ef": {"type": "integer", "minimum": 1},
+            "candidates": {"type": "integer", "minimum": 1}, "rrf_k": {"type": "number", "default": 60},
+            "vector_weight": {"type": "number"}, "text_weight": {"type": "number"}, "sparse_weight": {"type": "number"}}},
+        "SearchResult": {"type": "object", "properties": {"hits": {"type": "array", "items": {
+            "type": "object", "properties": {"id": {"type": "string"}, "score": {"type": "number"}}}}}},
+        "FieldQuery": {"type": "object", "required": ["field"], "properties": {
+            "field": {"type": "string"}, "where": {"type": "object"}, "limit": {"type": "integer", "minimum": 0}}},
+        "Facets": {"type": "object", "properties": {"facets": {"type": "array", "items": {
+            "type": "object", "properties": {"value": {}, "count": {"type": "integer"}}}}}},
+        "Stats": {"type": "object", "additionalProperties": True},
+        "Compact": {"type": "object", "properties": {"threads": {"type": "integer", "minimum": 1, "default": 1}}},
+        "Report": {"type": "object", "additionalProperties": True},
+        "Empty": {"type": "object"},
+    }
+    idempotency = {"name": "Idempotency-Key", "in": "header", "required": False, "schema": {"type": "string"},
+                   "description": "Same as batch_id"}
     return {
         "openapi": "3.0.3",
         "info": {"title": "Epzero Vector Database API", "version": __version__},
+        "components": {"schemas": schemas,
+                       "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}}},
+        "security": [{"bearer": []}],
         "paths": {
-            "/healthz": {"get": {"summary": "Liveness and runtime info"}},
-            "/metrics": {"get": {"summary": "Prometheus text exposition metrics"}},
-            "/gpu": {"get": {"summary": "CUDA GPU availability and VRAM info"}},
+            "/healthz": {"get": {"summary": "Liveness and runtime info", "security": [],
+                                 "responses": {"200": {"description": "Server status"}}}},
+            "/metrics": {"get": {"summary": "Prometheus text metrics, with a latency histogram per route", "security": [],
+                                 "responses": {"200": {"description": "Prometheus exposition format"}}}},
+            "/openapi.json": {"get": {"summary": "This document", "security": [],
+                                      "responses": {"200": {"description": "OpenAPI 3.0"}}}},
+            "/gpu": {"get": {"summary": "CUDA GPU availability and VRAM info", "responses": ok("Report")}},
             "/collections": {
-                "get": {"summary": "List collections"},
-                "post": {"summary": "Create a durable collection"},
+                "get": {"summary": "List collections", "responses": ok("CollectionList")},
+                "post": {"summary": "Create a durable collection", "requestBody": body("CreateCollection"),
+                         "responses": {**ok("CollectionInfo", "201"),
+                                       "409": {"description": "Exists", "content": {"application/json": {"schema": ref("Error")}}}}},
             },
             "/collections/{name}": {
-                "get": {"summary": "Collection metadata and counts"},
-                "delete": {"summary": "Delete a collection"},
+                "get": {"summary": "Collection metadata and counts", "parameters": [name_param], "responses": ok("CollectionInfo")},
+                "delete": {"summary": "Delete a collection and its folder", "parameters": [name_param], "responses": ok("Report")},
             },
-            "/collections/{name}/upsert": {"post": {"summary": "Batch upsert dense/text/metadata/sparse/multivector"}},
-            "/collections/{name}/delete": {"post": {"summary": "Remove documents by id"}},
-            "/collections/{name}/search": {"post": {"summary": "Dense, keyword, sparse, 3-way hybrid, or ColBERT MaxSim search"}},
-            "/collections/{name}/facets": {"post": {"summary": "Metadata value frequency counts"}},
-            "/collections/{name}/stats": {"post": {"summary": "Metadata numeric summary stats"}},
-            "/collections/{name}/checkpoint": {"post": {"summary": "Force durable WAL checkpoint"}},
-            "/collections/{name}/compact": {"post": {"summary": "Online tombstone compaction"}},
+            "/collections/{name}/upsert": action("Add or replace documents, all modalities in one transaction",
+                                                 "Upsert", "UpsertResult", (idempotency,)),
+            "/collections/{name}/delete": action("Remove documents by id", "Delete", "DeleteResult"),
+            "/collections/{name}/search": action("Dense, keyword, sparse, hybrid or MaxSim search", "Search", "SearchResult"),
+            "/collections/{name}/facets": action("Metadata value counts", "FieldQuery", "Facets"),
+            "/collections/{name}/stats": action("Numeric metadata summary", "FieldQuery", "Stats"),
+            "/collections/{name}/checkpoint": action("Checkpoint the journals", "Empty", "Report"),
+            "/collections/{name}/compact": action("Rebuild without tombstones", "Compact", "Report"),
         },
     }
 
 
 def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _ServerMetrics,
-                  max_body_bytes: int, request_timeout: float):
+                  max_body_bytes: int, request_timeout: float, max_inflight: int = _DEFAULT_MAX_INFLIGHT):
+    slots = threading.BoundedSemaphore(max_inflight) if max_inflight > 0 else None
+
+    def admitted(method):
+        """Request bookkeeping: start time, request id, and the concurrent-request limit."""
+        @wraps(method)
+        def run(self) -> None:
+            self._started = time.perf_counter()
+            self._body_read = False
+            incoming = self.headers.get("X-Request-ID", "")
+            self._request_id = incoming if _REQUEST_ID.match(incoming) else uuid.uuid4().hex
+            path = urlparse(self.path).path.rstrip("/") or "/"
+            if slots is None or path in ("/healthz", "/metrics"):
+                method(self)
+                return
+            if not slots.acquire(blocking=False):
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE,
+                                {"error": f"the server is serving its limit of {max_inflight} requests; retry shortly"},
+                                headers={"Retry-After": "1"})
+                return
+            try:
+                method(self)
+            finally:
+                slots.release()
+        return run
+
     class _PayloadTooLargeError(ValueError):
         pass
 
@@ -288,11 +405,25 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
             start = t0 if t0 is not None else getattr(self, "_started", None)
             return 0.0 if start is None else time.perf_counter() - start
 
-        def _send_json(self, status: int, payload: Any, *, _t0: float | None = None) -> None:
+        def _common_headers(self) -> None:
+            self.send_header("X-Request-ID", getattr(self, "_request_id", "") or uuid.uuid4().hex)
+            # A body left unread would be parsed as the next request on this keep-alive connection.
+            if int(self.headers.get("Content-Length") or 0) > 0 and not getattr(self, "_body_read", False):
+                self.close_connection = True
+                self.send_header("Connection", "close")
+
+        def _send_json(self, status: int, payload: Any, *, _t0: float | None = None,
+                       headers: dict[str, str] | None = None) -> None:
+            if int(status) >= 400 and isinstance(payload, dict) and "error" in payload:
+                payload = {**payload, "code": payload.get("code", _ERROR_CODES.get(int(status), "error")),
+                           "request_id": getattr(self, "_request_id", None)}
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self._common_headers()
             self.end_headers()
             self.wfile.write(raw)
             metrics.record(int(status), self._elapsed(_t0), self._route())
@@ -302,6 +433,7 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(raw)))
+            self._common_headers()
             self.end_headers()
             self.wfile.write(raw)
             metrics.record(int(status), self._elapsed(_t0), self._route())
@@ -329,13 +461,15 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
             if length == 0:
                 return {}
             body = self.rfile.read(length)
+            self._body_read = True
             obj = json.loads(body.decode("utf-8"))
             if not isinstance(obj, dict):
                 raise ValueError("JSON body must be an object")
             return obj
 
+        @admitted
         def do_GET(self) -> None:  # noqa: N802
-            t0 = self._started = time.perf_counter()
+            t0 = self._started
             path = urlparse(self.path).path.rstrip("/") or "/"
             if path == "/healthz":
                 self._send_json(HTTPStatus.OK, {
@@ -375,8 +509,9 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, _t0=t0)
 
+        @admitted
         def do_DELETE(self) -> None:  # noqa: N802
-            t0 = self._started = time.perf_counter()
+            t0 = self._started
             if not self._check_auth(t0):
                 return
             path = urlparse(self.path).path.rstrip("/")
@@ -390,8 +525,9 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"}, _t0=t0)
 
+        @admitted
         def do_POST(self) -> None:  # noqa: N802
-            t0 = self._started = time.perf_counter()
+            t0 = self._started
             if not self._check_auth(t0):
                 return
             path = urlparse(self.path).path.rstrip("/")
@@ -569,6 +705,7 @@ class EpzeroServer:
         tls_key: str | None = None,
         max_body_bytes: int = _DEFAULT_MAX_BODY_BYTES,
         request_timeout: float = _DEFAULT_REQUEST_TIMEOUT,
+        max_inflight: int = _DEFAULT_MAX_INFLIGHT,
     ):
         if api_key and auth_token and api_key != auth_token:
             raise ValueError("pass either api_key or auth_token, not conflicting values")
@@ -581,7 +718,8 @@ class EpzeroServer:
         self.tls = bool(tls_cert and tls_key)
         self._httpd = ThreadingHTTPServer(
             (host, port),
-            _make_handler(self.registry, token, self.metrics, int(max_body_bytes), float(request_timeout)),
+            _make_handler(self.registry, token, self.metrics, int(max_body_bytes), float(request_timeout),
+                          int(max_inflight)),
         )
         if self.tls:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -636,6 +774,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-body-mb", type=float, default=32.0, help="Maximum JSON request body size in MiB")
     parser.add_argument("--timeout", type=float, default=_DEFAULT_REQUEST_TIMEOUT,
                         help="Per-connection socket timeout in seconds")
+    parser.add_argument("--max-inflight", type=int, default=_DEFAULT_MAX_INFLIGHT,
+                        help="Concurrent requests served before answering 503 with Retry-After (0: no limit)")
     args = parser.parse_args(argv)
     srv = EpzeroServer(
         args.data,
@@ -646,6 +786,7 @@ def main(argv: list[str] | None = None) -> int:
         tls_key=args.tls_key,
         max_body_bytes=int(max(0.0, args.max_body_mb) * 1024 * 1024),
         request_timeout=float(args.timeout),
+        max_inflight=int(args.max_inflight),
     )
     print(f"epzero-serve {__version__} listening on {srv.url} (data={args.data}, simd={simd_level()}, gpu={gpu_available()})")
     try:
