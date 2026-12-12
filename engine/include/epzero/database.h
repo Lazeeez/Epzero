@@ -133,6 +133,7 @@ class Database {
   // then checkpoints durably. Returns how many nodes were refined.
   std::size_t refine_links(std::size_t threads = 0, std::size_t ef = 0, std::size_t first = 0, bool around = false);
   std::size_t refine_growth(double threshold, std::size_t threads = 0);
+  std::size_t growth_tail(double threshold) const;  // HnswIndex::growth_tail, for a dry run
   // Links each future insertion from this many nearby nodes it did not choose (arrival-bias mitigation).
   void set_extra_backlinks(std::size_t count);
 
