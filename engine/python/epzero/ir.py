@@ -48,6 +48,36 @@ def _parse_sparse_item(item) -> tuple[np.ndarray, np.ndarray]:
     return idx, val
 
 
+def _canonical_embedding(value, dim: int) -> dict | None:
+    """The embedding fingerprint as stored: a flat dict of JSON scalars, e.g. {"model": ..., "revision": ...,
+    "normalize": True, "document_prefix": ..., "query_prefix": ..., "chunking": ...}. Vectors of the same
+    dimension from another model are not comparable, which the dimension alone cannot detect."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or not value:
+        raise ValueError("embedding must be a non-empty dict, e.g. {'model': ..., 'revision': ...}")
+    out = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError("embedding keys must be non-empty strings")
+        if item is not None and type(item) not in (str, int, float, bool):
+            raise ValueError(f"embedding[{key!r}] must be a string, number, boolean or None")
+        if isinstance(item, float) and not np.isfinite(item):
+            raise ValueError(f"embedding[{key!r}] must be finite")
+        out[key] = item
+    if "dimension" in out and out["dimension"] != dim:
+        raise ValueError(f"embedding dimension {out['dimension']} does not match the vectors' {dim}")
+    return dict(sorted(out.items()))
+
+
+def _check_embedding(stored: dict | None, given: dict | None) -> None:
+    if stored is not None and given is not None and stored != given:
+        changed = sorted(k for k in set(stored) | set(given) if stored.get(k) != given.get(k))
+        raise ValueError(f"embedding fingerprint differs from the collection's in {', '.join(changed)}: stored "
+                         f"{stored}, given {given}; vectors from another model or convention are not comparable, "
+                         "so build a new collection for them")
+
+
 def _parse_multivector_item(item, expected_dim: int | None = None) -> np.ndarray:
     arr = np.ascontiguousarray(item, dtype=np.float32)
     if arr.ndim == 1:
@@ -199,6 +229,12 @@ class Collection:
         self._recovery: dict | None = None
         self._loaded_generation: str | None = None
         self._loaded_folder: str | None = None
+        self._embedding: dict | None = None
+
+    @property
+    def embedding(self) -> dict | None:
+        """The embedding fingerprint recorded with the collection (None if none was given)."""
+        return None if self._embedding is None else dict(self._embedding)
 
     @property
     def is_durable(self) -> bool:
@@ -259,8 +295,11 @@ class Collection:
              multivector_metric: str | None = None,
              sync: str = "always", checkpoint_mb: float = 256.0, quantization: str = "none",
              max_elements: int = 65_536, M: int = 16, ef_construction: int = 200,
-             lock: bool = True, **db_kwargs) -> Collection:
+             lock: bool = True, embedding: dict | None = None, **db_kwargs) -> Collection:
         """Opens (or creates) a crash-safe WAL-backed Collection directory.
+
+        ``embedding`` records which model and conventions produced the vectors (see ``Collection.embedding``).
+        Reopening with a different fingerprint raises; a collection without one adopts the given one.
 
         Vectors are stored in a C++ WAL-backed ``epzero.Database`` (with ``auto_grow=True`` by default)
         and document IDs, BM25 text, metadata, and optional Sparse/MultiVector/Binary indexes are logged
@@ -314,6 +353,9 @@ class Collection:
                 for path in required:
                     if not os.path.isfile(path):
                         raise ValueError(f"incomplete durable collection, missing {os.path.relpath(path, root)}")
+                given_embedding = _canonical_embedding(embedding, dim)
+                _check_embedding(cfg.get("embedding"), given_embedding)
+                adopt_embedding = cfg.get("embedding") is None and given_embedding is not None
             else:
                 if dim is None or dim < 1:
                     raise ValueError("dim must be a positive integer when creating a new durable Collection")
@@ -322,7 +364,9 @@ class Collection:
                     "sparse": bool(sparse), "multivector_dim": int(multivector_dim),
                     "multivector_sq8": bool(multivector_sq8), "binary": bool(binary), "checkpoint_seq": 0,
                     "multivector_metric": multivector_metric or metric,
+                    "embedding": _canonical_embedding(embedding, int(dim)),
                 }
+                adopt_embedding = False
                 _write_json_atomically(meta_path, cfg)
 
             db_kwargs.setdefault("auto_grow", True)
@@ -478,6 +522,12 @@ class Collection:
                 "reconciled_uncommitted_vectors": uncommitted_vectors,
             }
             col._upgrade_server_sidecars(cfg)
+            if adopt_embedding:
+                with open(meta_path, encoding="utf-8") as f:
+                    current = json.load(f)
+                _write_json_atomically(meta_path, {**current, "embedding": given_embedding})
+                cfg["embedding"] = given_embedding
+            col._embedding = cfg.get("embedding")
             col._lock_stream = lock_stream
             return col
         except BaseException:
@@ -624,6 +674,7 @@ class Collection:
             "multivector_sq8": False if self.multivector is None else bool(self.multivector.quantize_sq8),
             "binary": self.binary is not None,
             "checkpoint_seq": self._wal_seq,
+            "embedding": self._embedding,
         })
         if self._wal_fd is not None:
             os.ftruncate(self._wal_fd, 0)
@@ -635,10 +686,12 @@ class Collection:
     def build(cls, doc_ids: Sequence[str], vectors: np.ndarray, texts: Sequence[str] | None = None,
               metric: str = "cosine", metadatas: Sequence[dict] | None = None, *,
               sparse_vectors: Sequence | None = None, multivectors: Sequence | None = None,
-              multivector_sq8: bool = False, binary: bool = False, **settings) -> Collection:
+              multivector_sq8: bool = False, binary: bool = False, embedding: dict | None = None,
+              **settings) -> Collection:
         """Indexes `vectors` with epzero.build (settings such as recall=, queries= or M= pass through),
         plus optional BM25 `texts`, `metadatas`, `sparse_vectors` (SPLADE/BGE-M3), `multivectors`
-        (ColBERT/ColPali MaxSim), and 32x bit-packed `binary=True` Hamming HNSW."""
+        (ColBERT/ColPali MaxSim), and 32x bit-packed `binary=True` Hamming HNSW. `embedding` records the
+        model that produced the vectors (see Collection.embedding); it is saved with the collection."""
         doc_ids = [str(d) for d in doc_ids]
         if len(set(doc_ids)) != len(doc_ids):
             raise ValueError("document ids must be unique")
@@ -652,6 +705,7 @@ class Collection:
         if multivectors is not None and len(multivectors) != len(doc_ids):
             raise ValueError("one multivector per document id")
         parsed_sparse = None if sparse_vectors is None else [_parse_sparse_item(s) for s in sparse_vectors]
+        fingerprint = _canonical_embedding(embedding, int(vectors.shape[1]) if vectors.ndim == 2 else 0)
         parsed_mv = None
         if multivectors is not None:
             first_mv = _parse_multivector_item(multivectors[0]) if len(multivectors) > 0 else None
@@ -681,7 +735,9 @@ class Collection:
             bn = BinaryIndex(dim_bits=int(vectors.shape[1]))
             if len(doc_ids) > 0:
                 bn.add_float(vectors, np.arange(len(doc_ids), dtype=np.int64))
-        return cls(index, text, list(doc_ids), metadata=md, sparse=sp, multivector=mv, binary=bn)
+        result = cls(index, text, list(doc_ids), metadata=md, sparse=sp, multivector=mv, binary=bn)
+        result._embedding = fingerprint
+        return result
 
     @_serialized
     def __len__(self) -> int:
@@ -824,6 +880,7 @@ class Collection:
             "multivector_sq8": False if self.multivector is None else bool(self.multivector.quantize_sq8),
             "binary": self.binary is not None,
             "checkpoint_seq": 0,
+            "embedding": self._embedding,
         })
         return Collection.open(root, sync=sync, checkpoint_mb=checkpoint_mb)
 
@@ -1152,7 +1209,8 @@ class Collection:
                 else:
                     fused, scores = fuse_rankings(rankings, k=need, rrf_k=rrf_k, weights=r_weights)
                     pairs = list(zip(fused.tolist(), scores.tolist()))
-            run[qid] = [(self._ids[l], s) for l, s in pairs[offset:need] if l in self._ids]
+            # Labels without a live document are skipped before the page is cut, so they never shorten it.
+            run[qid] = [(self._ids[l], s) for l, s in pairs if l in self._ids][offset:need]
         return run
 
     @_serialized
@@ -1219,6 +1277,8 @@ class Collection:
             "multivector": self.multivector is not None,
             "binary": self.binary is not None,
         }
+        if self._embedding is not None:
+            manifest["embedding"] = self._embedding
         temporary = os.path.join(folder, "." + generation + ".json")
         with open(temporary, "x", encoding="utf-8") as f:
             json.dump(manifest, f)
@@ -1290,6 +1350,8 @@ class Collection:
         result._labels = {doc: label for label, doc in ids.items()}
         result._loaded_generation = manifest["generation"] if manifest is not None else None
         result._loaded_folder = root
+        if manifest is not None and manifest.get("embedding") is not None:
+            result._embedding = _canonical_embedding(manifest["embedding"], int(index.dim))
         return result
 
 
