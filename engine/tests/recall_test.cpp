@@ -133,9 +133,27 @@ TEST_F(RecallTest, MonitorSamplesAndNeverBlocks) {
     monitor.observe(query, kK, index_->search(query, kK, {.ef = 32}));
   }
   monitor.drain();
-  // 200 sampled; with room for one pending check, some were dropped rather than waited for.
-  EXPECT_EQ(monitor.checked() + monitor.dropped(), 200u);
+  // About 200 sampled (10%, drawn per query); with room for one pending check, some were dropped rather than
+  // waited for.
+  EXPECT_NEAR(static_cast<double>(monitor.checked() + monitor.dropped()), 200.0, 50.0);
   EXPECT_GT(monitor.checked(), 0u);
+  EXPECT_EQ(monitor.observed(), 2000u);
+}
+
+// Traffic with a period equal to the sampling period's: every 10th query is of kind A. Sampling every 10th
+// query would see only kind A; per-query draws see both, in proportion.
+TEST_F(RecallTest, MonitorSamplingDoesNotAliasWithPeriodicTraffic) {
+  RecallMonitor monitor(*index_, {.sample_rate = 0.1, .window = 10'000, .queue = 10'000});
+  for (std::size_t i = 0; i < 5000; ++i) {
+    const float* query = data_.queries.row(i % kQueries);
+    monitor.observe(query, kK, index_->search(query, kK, {.ef = 32}), nullptr, i % 10 == 0 ? "A" : "B");
+  }
+  monitor.drain();
+  const double a = static_cast<double>(monitor.estimate("A").samples);
+  const double b = static_cast<double>(monitor.estimate("B").samples);
+  EXPECT_GT(a, 20.0);
+  EXPECT_GT(b, 300.0);
+  EXPECT_NEAR(b / (a + b), 0.9, 0.06);
 }
 
 TEST_F(RecallTest, GuardRaisesTheBeamToMeetItsTarget) {
