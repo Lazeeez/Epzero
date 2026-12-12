@@ -40,7 +40,7 @@ from ._core import (
     machine,
     simd_level,
 )
-from .auto import Plan, auto_maintain, build, plan
+from .auto import Plan, auto_maintain, build, estimate_memory, plan
 from .ir import Collection
 
 try:
@@ -69,6 +69,7 @@ __all__ = [
     "TextIndex",
     "auto_maintain",
     "build",
+    "estimate_memory",
     "fuse_rankings",
     "gpu_available",
     "gpu_device_count",
