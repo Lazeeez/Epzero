@@ -142,15 +142,21 @@ if epzero.gpu_available():
     g_labels, g_dists = gpu.search(queries, k=10, ef=64)
 
 # Crash-safe multi-modal WAL collection (Database WAL + docs.wal) & zero-dependency REST server
-col = epzero.Collection.open("./my_collection", dim=768, text=True, sparse=True, multivector_dim=128, binary=True)
-col.add(["doc-1"], vectors[:1], texts=["hello world"], metadatas=[{"lang": "en"}])
+col = epzero.Collection.open("./my_collection", dim=768, text=True, sparse=True, multivector_dim=128, binary=True,
+                            embedding={"model": "nomic-embed-text-v1.5", "revision": "abc123"})  # checked on reopen
+col.add(["doc-1"], vectors[:1], texts=["hello world"], metadatas=[{"lang": "en"}],
+        batch_id="import-0001")                      # a retried batch with the same id is applied once
+print(col.maintain(dry_run=True)["planned"])         # what maintenance would do, and how much
 col.maintain()                                       # zero-knob health-driven maintenance
 col.checkpoint()
+print(epzero.estimate_memory(10_000_000, 768))       # steady-state, build-peak and compaction-peak bytes
 # CLI server with OpenAPI 3.0 (/openapi.json), native TLS, Prometheus /metrics, and Bearer auth:
 # epzero-serve --data-dir ./my_collection --port 8080 --auth-token "$TOKEN"
 ```
 
-**After the build.** An index keeps changing; its calibration doesn't, by itself:
+**After the build.** An index keeps changing. A batch that takes it past twice the size its beam
+width was calibrated at recalibrates it on a few hundred of the batch's own rows (`add(..., recalibrate=False)`
+to opt out); smaller batches and everything else are yours to check:
 
 ```python
 print(index.health())          # growth since calibration, deleted share, code error, fit of the directions, advice
