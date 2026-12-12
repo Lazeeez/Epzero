@@ -15,12 +15,14 @@ query populations. A query missing from the run scores 0.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import struct
 import uuid
 import zlib
+from collections import OrderedDict
 from functools import wraps
 from threading import RLock
 from collections.abc import Iterable, Sequence
@@ -68,6 +70,21 @@ def _canonical_embedding(value, dim: int) -> dict | None:
     if "dimension" in out and out["dimension"] != dim:
         raise ValueError(f"embedding dimension {out['dimension']} does not match the vectors' {dim}")
     return dict(sorted(out.items()))
+
+
+# The most recent batch ids a collection remembers for retries (Collection.add's batch_id).
+_BATCH_ID_LIMIT = 65_536
+
+
+def _batch_digest(doc_ids, vectors, texts, metadatas, sparse, multivectors) -> str:
+    """A digest of a batch's contents, so a retried batch_id can be told from a reused one."""
+    h = hashlib.sha256()
+    h.update(json.dumps(doc_ids, ensure_ascii=False).encode("utf-8"))
+    h.update(np.ascontiguousarray(vectors, dtype=np.float32).tobytes())
+    sp = None if sparse is None else [None if x is None else [x[0].tolist(), x[1].tolist()] for x in sparse]
+    mv = None if multivectors is None else [None if x is None else x.tolist() for x in multivectors]
+    h.update(json.dumps([texts, metadatas, sp, mv], sort_keys=True, ensure_ascii=False, default=repr).encode("utf-8"))
+    return h.hexdigest()
 
 
 def _check_embedding(stored: dict | None, given: dict | None) -> None:
@@ -230,6 +247,15 @@ class Collection:
         self._loaded_generation: str | None = None
         self._loaded_folder: str | None = None
         self._embedding: dict | None = None
+        self._batches: OrderedDict[str, str] = OrderedDict()  # batch_id -> contents digest, oldest first
+
+    def _remember_batch(self, batch_id: str | None, digest: str | None) -> None:
+        if batch_id is None:
+            return
+        self._batches[batch_id] = digest or ""
+        self._batches.move_to_end(batch_id)
+        while len(self._batches) > _BATCH_ID_LIMIT:
+            self._batches.popitem(last=False)
 
     @property
     def embedding(self) -> dict | None:
@@ -402,6 +428,11 @@ class Collection:
             col._wal_sync = sync
             col._wal_seq = checkpoint_seq
             col._checkpoint_bytes = int(checkpoint_mb * (1 << 20)) if checkpoint_mb > 0 else 0
+            batches_path = os.path.join(root, "batches.json")
+            if os.path.exists(batches_path):
+                with open(batches_path, encoding="utf-8") as f:
+                    for batch_id, digest in json.load(f).get("batches", []):
+                        col._remember_batch(str(batch_id), str(digest))
             records, valid_bytes, truncated = _read_wal_records(wal_path)
             replayed = 0
             rejected_legacy_adds = 0
@@ -461,6 +492,8 @@ class Collection:
                             vec = db.get_vector(lbl)
                             if vec is not None:
                                 col.binary.add_float(vec.reshape(1, -1), np.array([lbl], dtype=np.int64))
+                    if isinstance(rec.get("batch_id"), str):
+                        col._remember_batch(rec["batch_id"], rec.get("digest"))
                     replayed += 1
                 elif op == "remove":
                     for lbl in [int(x) for x in rec["labels"]]:
@@ -663,6 +696,7 @@ class Collection:
                 _save_native_snapshot(index, os.path.join(root, f"{name}.epzero"))
         _write_json_atomically(os.path.join(root, "docs.snapshot.json"),
                                collection_ids.encode(self._ids, self._next_label))
+        _write_json_atomically(os.path.join(root, "batches.json"), {"version": 1, "batches": list(self._batches.items())})
         _write_json_atomically(os.path.join(root, "durable.json"), {
             "version": 1, "has_checkpoint": True,
             "dim": int(self.index.dim),
@@ -687,11 +721,12 @@ class Collection:
               metric: str = "cosine", metadatas: Sequence[dict] | None = None, *,
               sparse_vectors: Sequence | None = None, multivectors: Sequence | None = None,
               multivector_sq8: bool = False, binary: bool = False, embedding: dict | None = None,
-              **settings) -> Collection:
+              multivector_metric: str | None = None, **settings) -> Collection:
         """Indexes `vectors` with epzero.build (settings such as recall=, queries= or M= pass through),
         plus optional BM25 `texts`, `metadatas`, `sparse_vectors` (SPLADE/BGE-M3), `multivectors`
-        (ColBERT/ColPali MaxSim), and 32x bit-packed `binary=True` Hamming HNSW. `embedding` records the
-        model that produced the vectors (see Collection.embedding); it is saved with the collection."""
+        (ColBERT/ColPali MaxSim, scored with `multivector_metric`, default `metric`: cosine or ip), and 32x
+        bit-packed `binary=True` Hamming HNSW. `embedding` records the model that produced the vectors (see
+        Collection.embedding); it is saved with the collection."""
         doc_ids = [str(d) for d in doc_ids]
         if len(set(doc_ids)) != len(doc_ids):
             raise ValueError("document ids must be unique")
@@ -727,7 +762,7 @@ class Collection:
         mv = None
         if parsed_mv is not None:
             mv = MultiVectorIndex(dim=int(parsed_mv[0].shape[1]) if parsed_mv else int(vectors.shape[1]),
-                                  metric=metric, quantize_sq8=multivector_sq8)
+                                  metric=multivector_metric or metric, quantize_sq8=multivector_sq8)
             for i, arr in enumerate(parsed_mv):
                 mv.add(i, arr)
         bn = None
@@ -870,6 +905,7 @@ class Collection:
         _sync_file(m_path)
         _write_json_atomically(os.path.join(root, "docs.snapshot.json"),
                                collection_ids.encode(self._ids, self._next_label))
+        _write_json_atomically(os.path.join(root, "batches.json"), {"version": 1, "batches": list(self._batches.items())})
         with open(os.path.join(root, "docs.wal"), "xb") as f:
             os.fsync(f.fileno())
         _write_json_atomically(os.path.join(root, "durable.json"), {
@@ -915,11 +951,15 @@ class Collection:
     @_serialized
     def add(self, doc_ids: Sequence[str], vectors: np.ndarray, texts: Sequence[str] | None = None,
             metadatas: Sequence[dict] | None = None, *, sparse_vectors: Sequence | None = None,
-            multivectors: Sequence | None = None) -> None:
+            multivectors: Sequence | None = None, batch_id: str | None = None) -> bool:
         """Adds documents; an id already present is replaced. The index grows as needed.
 
         Input is validated before mutation, and old documents remain live until their replacements
         have been indexed. A failed native insertion is cleaned up, but may leave graph tombstones.
+
+        `batch_id` makes a retry safe: a batch id seen before with the same contents is not applied
+        again (returns False), and with different contents raises ValueError. Durable collections keep
+        the most recent 65,536 ids across reopens. Returns True when the batch was applied.
         """
         doc_ids = [str(d) for d in doc_ids]
         vectors = np.ascontiguousarray(vectors, dtype=np.float32)
@@ -964,8 +1004,19 @@ class Collection:
             parsed_mv = [None if m is None else _parse_multivector_item(m, self.multivector.dim) for m in multivectors]
             if self.is_durable:
                 wal_mv = [None if m is None else m.tolist() for m in parsed_mv]
+        digest = None
+        if batch_id is not None:
+            if not isinstance(batch_id, str) or not 0 < len(batch_id) <= 256:
+                raise ValueError("batch_id must be a non-empty string of at most 256 characters")
+            digest = _batch_digest(doc_ids, vectors, texts, parsed_metas, parsed_sparse, parsed_mv)
+            known = self._batches.get(batch_id)
+            if known is not None:
+                if known != digest:
+                    raise ValueError(f"batch_id {batch_id!r} was already used for a batch with different contents")
+                return False
         if not doc_ids:
-            return
+            self._remember_batch(batch_id, digest)
+            return True
         first = self._next_label
         if len(doc_ids) > collection_ids.LABEL_LIMIT - first:
             raise OverflowError("collection label space exhausted")
@@ -995,6 +1046,7 @@ class Collection:
                     "version": 2, "op": "add", "labels": labels.tolist(), "ids": doc_ids,
                     "replaced": replaced_labels, "texts": texts, "metadatas": parsed_metas,
                     "sparse_vectors": wal_sparse, "multivectors": wal_mv,
+                    **({"batch_id": batch_id, "digest": digest} if batch_id is not None else {}),
                 })
             else:
                 self.index.add(vectors, labels=labels)
@@ -1005,7 +1057,9 @@ class Collection:
         self._retire_labels(replaced_labels, committed=self.is_durable)
         self._ids.update({int(label): doc for label, doc in zip(labels, doc_ids)})
         self._labels.update({d: int(l) for d, l in zip(doc_ids, labels)})
+        self._remember_batch(batch_id, digest)
         self._maybe_checkpoint()
+        return True
 
     def _retire_labels(self, labels, *, committed: bool = False) -> None:
         try:
