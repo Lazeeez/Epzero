@@ -170,7 +170,7 @@ class CollectionRegistry:
 
     def create(self, name: str, *, dim: int, metric: str = "cosine", text: bool = False,
                sparse: bool = False, multivector_dim: int = 0, multivector_sq8: bool = False,
-               quantization: str = "none", sync: str = "always") -> dict[str, Any]:
+               quantization: str = "none", sync: str = "always", embedding: dict | None = None) -> dict[str, Any]:
         if not _NAME_RE.match(name):
             raise ValueError("collection name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
         with self._lock:
@@ -180,7 +180,7 @@ class CollectionRegistry:
             col = Collection.open(folder, dim=int(dim), metric=metric, text=bool(text),
                                   sparse=bool(sparse), multivector_dim=int(multivector_dim),
                                   multivector_sq8=bool(multivector_sq8), multivector_metric="cosine",
-                                  quantization=quantization, sync=sync)
+                                  quantization=quantization, sync=sync, embedding=embedding)
             try:
                 _write_json_atomically(os.path.join(folder, "server_meta.json"), {
                     "name": name, "dim": int(dim), "metric": metric, "text": bool(text),
@@ -228,6 +228,7 @@ class CollectionRegistry:
             "has_sparse": bundle.sparse is not None,
             "has_multivector": bundle.multivector is not None,
             "multivector_tokens": 0 if bundle.multivector is None else int(bundle.multivector.total_tokens),
+            "embedding": bundle.collection.embedding,
         }
 
 
@@ -408,6 +409,7 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
                         multivector_sq8=bool(body.get("multivector_sq8", False)),
                         quantization=str(body.get("quantization", "none")),
                         sync=str(body.get("sync", "always")),
+                        embedding=body.get("embedding"),
                     )
                     self._send_json(HTTPStatus.CREATED, info)
                     return
