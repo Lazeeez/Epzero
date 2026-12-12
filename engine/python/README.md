@@ -3,7 +3,7 @@
 **OSS 1.3.0** · Retry an import with `batch_id` or `epzero-collection upsert --batch-id`.
 Preview maintenance with `collection.maintain(dry_run=True, max_refine_nodes=5000)`.
 Back up the closed collection before upgrading, including both retry ledgers when present.
-OSS 1.3.0 · [Release measurements and complete timed samples](https://github.com/Lazeeez/Epzero/blob/main/docs/fashion-cpu-20261212.md). This is a single-machine maintainer pilot.
+OSS 1.3.0 · [PACE server measurements](https://github.com/Lazeeez/Epzero/blob/main/docs/pace-cpu-20261213.md) · [Laptop pilot](https://github.com/Lazeeez/Epzero/blob/main/docs/fashion-cpu-20261212.md). Both were run by the maintainers.
 
 An HNSW vector search library written from scratch in C++20, with Python bindings.
 

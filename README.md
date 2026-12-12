@@ -44,21 +44,20 @@ Start with auto and evaluate recall on your own held-out queries before changing
 
 ## Release benchmarks
 
-We measured OSS 1.3.0 and Pro 1.4.0 alongside Glass, hnswlib and FAISS on Fashion-MNIST. The table reports **one laptop**, 60,000 vectors, 1,000 queries and one search thread. Each entry is the median across three builds at the fastest measured setting per build reaching at least 0.95 recall.
+We measured OSS 1.3.0 and Pro 1.4.0 on Georgia Tech PACE with one search thread. Each number is median batch QPS across three builds. Each build had to reach at least 95% recall. A dash means fewer than three builds qualified. Bold marks the highest observed median.
 
-| Configuration | QPS at k=10 | Recall | Build (s) | QPS at k=100 | Recall | Build (s) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| OSS auto | 23,969 | 0.9523 | 5.27 | 6,834 | 0.9518 | 5.45 |
-| Pro auto | 23,628 | 0.9524 | 5.31 | 6,967 | 0.9518 | 5.29 |
-| Pro SAH4-half | 44,950 | 0.9552 | 4.04 | 11,045 | 0.9519 | 4.08 |
-| Glass | 48,532 | 0.9511 | 9.20 | 9,034 | 0.9938 | 9.52 |
-| Glass SQ4 | 53,711 | 0.9517 | 3.94 | 10,553 | 0.9937 | 4.09 |
-| hnswlib | 15,266 | 0.9505 | 7.20 | 3,773 | 0.9937 | 6.98 |
-| FAISS HNSW | 17,215 | 0.9689 | 7.46 | 4,374 | 0.9932 | 7.48 |
+| Dataset | k | OSS auto | Pro auto | Pro SAH4-half | Glass | Glass SQ4 | hnswlib | FAISS HNSW |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| COCO | 10 | 1,512 | **1,526** | 1,290 | — | — | 1,103 | 1,044 |
+| COCO | 100 | 1,073 | 1,056 | 656 | **1,282** | — | 800 | 746 |
+| GIST | 10 | 3,078 | **3,207** | 3,088 | 467 | — | 282 | 210 |
+| GIST | 100 | 1,110 | 1,169 | **1,560** | 458 | — | 155 | 146 |
+| GooAQ | 10 | 15,777 | 15,261 | **16,613** | 14,325 | 16,320 | 4,685 | 4,313 |
+| GooAQ | 100 | 4,475 | 4,370 | 4,854 | 2,865 | **5,394** | 1,464 | 1,753 |
 
-At k=100 the competing libraries reached about 0.99 recall and the Epzero configurations about 0.95. These throughputs correspond to different operating points. A stricter requirement can change which methods qualify.
+**Choosing a configuration.** OSS auto exceeded hnswlib and FAISS HNSW in all six comparisons at this floor. Pro SAH4-half was fastest on GIST at k=100, but trailed both auto modes on COCO at that depth. Glass SQ4 led GooAQ at k=100 and Glass led COCO at k=100. These are maintainer measurements. The methods reached different recall levels, and small differences can change across builds.
 
-[Full sweep and reproduction details](docs/fashion-cpu-20261212.md) · [Explore four recall floors](https://epzero.dev/benchmarks) · [Evidence policy](BENCHMARKS.md)
+[Achieved recall, latency and complete sweeps](docs/pace-cpu-20261213.md) · [Separate Fashion-MNIST laptop pilot](docs/fashion-cpu-20261212.md) · [Explore four recall floors](https://epzero.dev/benchmarks)
 
 ## Architecture
 
@@ -352,7 +351,7 @@ repository.
 
 ## Build and test
 
-[BENCHMARKS.md](BENCHMARKS.md) explains how to verify the published pilot and prepare server comparisons.
+[BENCHMARKS.md](BENCHMARKS.md) explains how to check both the laptop and server results.
 
 Linux, macOS or WSL2, CMake ≥ 3.20, GCC ≥ 13 or Clang ≥ 17; Windows with
 MSVC (Visual Studio 2022) for the engine and the Python package; Go ≥ 1.27 for

@@ -7,7 +7,7 @@
   <h2 class="section-title" id="engineering-title">Choose your recall target first.</h2>
   <p class="section-lede">How many of the exact neighbours do you need to find? Compare all seven configurations at your search depth and check how much recall each one actually achieved.</p>
   <div class="links">
-    <a class="btn btn-primary" href={router.href("benchmarks")}>Explore Fashion-MNIST results</a>
+    <a class="btn btn-primary" href={router.href("benchmarks")}>Explore four datasets</a>
     <a class="btn btn-ghost" href={router.href("benchmarks", "#lab")}>Run a browser benchmark</a>
   </div>
 </section>

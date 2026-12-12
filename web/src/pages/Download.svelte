@@ -504,7 +504,7 @@ epzero-collection prune ./documents --keep 2 --apply`,
           <code>epzero-node --quantization sah4</code>—drop-in compatible with the <code>epzero</code> Python API.
         </p>
         <p class="edition-stats num">
-          Compare auto and SAH4-half on your own queries. Our release pilot measures batch throughput on Fashion-MNIST.
+          Compare auto and SAH4-half on your own queries. Compare our CPU results on COCO, GIST, GooAQ and Fashion-MNIST.
         </p>
         <div class="edition-cta">
           <a class="btn btn-primary" href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20License">Request a license</a>

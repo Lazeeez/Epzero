@@ -2,7 +2,16 @@
   import Lab from "../components/bench/Lab.svelte";
   import { onMount } from "svelte";
 
-  const base = "/benchmarks/fashion-130-140-";
+  const datasets = [
+    { id: "coco-nomic-768-normalized", name: "COCO", size: "282,360 normalized 768-dimensional vectors" },
+    { id: "gist-960-euclidean", name: "GIST", size: "1,000,000 Euclidean 960-dimensional vectors" },
+    { id: "gooaq-distilroberta-768-normalized", name: "GooAQ", size: "1,475,024 normalized 768-dimensional vectors" },
+    { id: "fashion", name: "Fashion-MNIST", size: "60,000 Euclidean 784-dimensional vectors" },
+  ];
+  let dataset = $state(datasets[0].id);
+  const current = $derived(datasets.find(d => d.id === dataset)!);
+  const laptop = $derived(dataset === "fashion");
+  const base = $derived("/benchmarks/" + (laptop ? "fashion" : "pace") + "-130-140-");
   const names: Record<string, string> = {
     "oss/epzero-at-k": "OSS auto",
     "pro/epzero-at-k": "Pro auto",
@@ -12,36 +21,43 @@
     "common/hnswlib": "hnswlib",
     "common/faiss-hnsw": "FAISS HNSW",
   };
-  type Row = { k: number; name: string; floor: number; builds: number; qps: number; recall: number; seconds: number; range: number[] };
+  type Row = { dataset: string; p99: number; k: number; name: string; floor: number; builds: number; qps: number; recall: number; seconds: number; range: number[] };
   let data = $state<Row[]>([]);
   let failure = $state(false);
   let k = $state(10);
   let floor = $state(0.95);
-  const rows = $derived(data.filter(r => r.k === k && r.floor === floor).sort((a,b) => b.qps - a.qps));
+  const rows = $derived(data.filter(r => r.dataset === dataset && r.k === k && r.floor === floor).sort((a,b) => b.qps - a.qps));
   const fmt = (value: number) => Math.round(value).toLocaleString("en-US");
 
   // This export contains only unquoted identifiers and numeric fields.
+  async function load(group: "pace" | "fashion"): Promise<Row[]> {
+    const server = group === "pace";
+    const response = await fetch("/benchmarks/" + group + "-130-140-summary.csv");
+    if (!response.ok) throw new Error();
+    const [header, ...lines] = (await response.text()).trim().split(/\r?\n/);
+    if (header !== (server ? "dataset," : "") + "k,edition,method,recall_floor,builds,qps0,qps1,qps2,median_qps,median_recall,median_p99_ms,median_build_s" || lines.length !== (server ? 168 : 56)) throw new Error();
+    const keys = new Set<string>();
+    return lines.map(line => {
+      const fields = line.split(",");
+      const id = server ? fields.shift() : "fashion";
+      if (!id || !datasets.some(d => d.id === id) || (server && id === "fashion")) throw new Error();
+      const [depth,edition,method,target,n,q0,q1,q2,median,recall,p99,seconds] = fields;
+      const name = names[edition + "/" + method];
+      const key = [id,depth,name,target].join("/");
+      const range = [q0,q1,q2].map(Number);
+      if (fields.length !== 12 || !name || keys.has(key) || ![10,100].includes(+depth) ||
+          ![0.9,0.95,0.98,0.99].includes(+target) || ![0,1,2,3].includes(+n) ||
+          (+n === 3 && (![...range,+median,+seconds,+p99].every(v => v > 0 && Number.isFinite(v)) ||
+          !(+recall >= +target && +recall <= 1)))) throw new Error();
+      keys.add(key);
+      return { dataset: id, p99: +p99, k: +depth, name, floor: +target, builds: +n, qps: +n === 3 ? +median : 0,
+        recall: +recall, seconds: +seconds, range };
+    });
+  }
+
   onMount(async () => {
     try {
-      const response = await fetch(base + "summary.csv");
-      if (!response.ok) throw new Error();
-      const [header, ...lines] = (await response.text()).trim().split(/\r?\n/);
-      if (header !== "k,edition,method,recall_floor,builds,qps0,qps1,qps2,median_qps,median_recall,median_p99_ms,median_build_s" || lines.length !== 56) throw new Error();
-      const keys = new Set<string>();
-      data = lines.map(line => {
-        const fields = line.split(",");
-        const [depth,edition,method,target,n,q0,q1,q2,median,recall,,seconds] = fields;
-        const name = names[edition + "/" + method];
-        const key = [depth,name,target].join("/");
-        const range = [q0,q1,q2].map(Number);
-        if (fields.length !== 12 || !name || keys.has(key) || ![10,100].includes(+depth) ||
-            ![0.9,0.95,0.98,0.99].includes(+target) || ![0,1,2,3].includes(+n) ||
-            (+n === 3 && (![...range,+median,+seconds].every(v => v > 0 && Number.isFinite(v)) ||
-            !(+recall >= +target && +recall <= 1)))) throw new Error();
-        keys.add(key);
-        return { k: +depth, name, floor: +target, builds: +n, qps: +n === 3 ? +median : 0,
-          recall: +recall, seconds: +seconds, range };
-      });
+      data = (await Promise.all([load("pace"), load("fashion")])).flat();
     } catch {
       failure = true;
     }
@@ -55,10 +71,13 @@
     <p>Compare batch throughput at a minimum recall, then <a href="#lab">test your own vectors</a>.</p>
   </header>
   <section class="container block" id="pro-benchmarks" aria-labelledby="pilot-title">
-    <p class="eyebrow">Maintainer pilot · 12 December 2026</p>
-    <h2 id="pilot-title">Fashion-MNIST on one laptop</h2>
-    <p>60,000 vectors of 784 dimensions · Euclidean distance · first 1,000 test queries · Core i5-13420H · Linux under WSL2</p>
+    <p class="eyebrow">{laptop ? "Laptop pilot · 12 December 2026" : "PACE CPU results · 13 December 2026"} · Maintainer measurements</p>
+    <h2 id="pilot-title">{current.name} on {laptop ? "one laptop" : "Xeon Gold 6226"}</h2>
+    <p>{current.size} · 1,000 queries · {laptop ? "Core i5-13420H under WSL2" : "Linux on Georgia Tech PACE"}</p>
     <div class="controls">
+      <label>Dataset
+        <select bind:value={dataset}>{#each datasets as d}<option value={d.id}>{d.name}</option>{/each}</select>
+      </label>
       <label>Neighbours
         <select bind:value={k}>{#each [10,100] as depth}<option value={depth}>{depth}</option>{/each}</select>
       </label>
@@ -71,11 +90,11 @@
     {:else if !rows.length}
       <p role="status">Loading measurements…</p>
     {:else}
-      <p aria-live="polite">Recall@{k} ≥ {floor.toFixed(2)} · {rows.filter(r => r.builds === 3).length} configurations qualified in all three builds</p>
+      <p aria-live="polite">{current.name} · Recall@{k} ≥ {floor.toFixed(2)} · {rows.filter(r => r.builds === 3).length} configurations qualified in all three builds</p>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users need to scroll the table on narrow screens.) -->
       <div class="scroll card" role="region" aria-label="Benchmark results" tabindex="0">
         <table>
-          <thead><tr><th>Configuration</th><th>Median QPS</th><th>QPS range</th><th>Recall</th><th>Build (s)</th></tr></thead>
+          <thead><tr><th>Configuration</th><th>Median QPS</th><th>QPS range</th><th>Recall</th><th>p99 (ms)</th><th>Build (s)</th></tr></thead>
           <tbody>
             {#each rows as row (row.name)}
               <tr>
@@ -83,9 +102,9 @@
                 {#if row.builds === 3}
                   <td class="rate">{fmt(row.qps)}<span style:width={100 * row.qps / rows[0].qps + "%"}></span></td>
                   <td>{fmt(Math.min(...row.range))}–{fmt(Math.max(...row.range))}</td>
-                  <td>{row.recall.toFixed(4)}</td><td>{row.seconds.toFixed(2)}</td>
+                  <td>{row.recall.toFixed(4)}</td><td>{row.p99.toFixed(3)}</td><td>{row.seconds.toFixed(2)}</td>
                 {:else}
-                  <td colspan="4">Qualified in {row.builds} of 3 builds</td>
+                  <td colspan="5">Qualified in {row.builds} of 3 builds</td>
                 {/if}
               </tr>
             {/each}
@@ -94,9 +113,14 @@
       </div>
     {/if}
     <h3>How to read the table</h3>
-    <p>For each fresh build we chose the fastest measured setting that cleared the floor. The table shows medians across builds and the lowest and highest qualifying throughputs. Each setting used three timed batches on one search thread. Construction used four threads.</p>
-    <p>Check achieved recall before comparing speed. At k = 100 and a 0.95 floor, the external libraries reached about 0.99 while the Epzero configurations reached about 0.95. The settings were selected on these same queries. Validate your choice on separate application traffic.</p>
-    <p><a href={base + "summary.csv"} download>All recall floors (CSV)</a> · <a href={base + "sweeps.csv"} download>All timed samples (CSV)</a> · <a href="https://github.com/Lazeeez/Epzero/blob/main/docs/fashion-cpu-20261212.md">Method and wheel hashes</a></p>
+    <p>We selected the fastest measured setting per build that reached the recall floor. QPS shows batch throughput on one search thread. The range spans three builds. We measured p99 separately using individual queries. Construction used {laptop ? 4 : 24} threads and each setting used {laptop ? 3 : 5} timed batches.</p>
+    {#if laptop}
+      <p>At k = 100 and a 0.95 floor the other libraries reached about 0.99 recall and the Epzero configurations about 0.95.</p>
+    {:else}
+      <p>Epzero could also use a calibrated search width. The methods page shows how a shared grid changes the results. A missing score means at least one build missed the floor. The downloads cover all three server datasets.</p>
+    {/if}
+    <p>Compare achieved recall, especially when speeds are close. We selected the settings on the same queries used for timing. Validate your choice on separate application traffic.</p>
+    <p><a href={base + "summary.csv"} download>All recall floors (CSV)</a> · <a href={base + "sweeps.csv"} download>All timed samples (CSV)</a> · <a href={"https://github.com/Lazeeez/Epzero/blob/main/docs/" + (laptop ? "fashion-cpu-20261212" : "pace-cpu-20261213") + ".md"}>Method and hashes</a></p>
   </section>
   <section class="container block" id="lab" aria-labelledby="lab-title">
     <p class="eyebrow">Run it yourself</p>

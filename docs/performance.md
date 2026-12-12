@@ -1,6 +1,6 @@
 # Measuring search performance
 
-[OSS 1.3.0 and Pro 1.4.0 on Fashion-MNIST](fashion-cpu-20261212.md) is the current validated comparison. [Explore the results](https://epzero.dev/benchmarks) or download the CSV files from the methods page.
+See [PACE server results](pace-cpu-20261213.md) and the [Fashion-MNIST laptop pilot](fashion-cpu-20261212.md) for OSS 1.3.0 and Pro 1.4.0. [Explore the results](https://epzero.dev/benchmarks) or download the CSV files from the methods page.
 
 ## Selecting an operating point
 
