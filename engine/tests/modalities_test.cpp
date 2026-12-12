@@ -380,12 +380,32 @@ TEST(AutoSpeedup, FlatHighDimPicksFourBitAtModerateRecall) {
   std::vector<float> flat(n * dim);
   for (float& x : flat) x = normal(rng);
 
+  // Walking every dimension at moderate recall, both widths are timed on the one graph: 4 bits are kept only
+  // where they reach the target faster.
   const AutoPlan p95 = plan_auto(flat.data(), n, dim, AutoOptions{.recall = 0.95f});
   EXPECT_EQ(p95.params.nav_dim, 0u);
-  EXPECT_EQ(p95.code_bits, 4u);
+  EXPECT_TRUE(p95.measure_code_bits);
+  EXPECT_EQ(p95.code_bits, 8u);
 
   const AutoPlan p99 = plan_auto(flat.data(), n, dim, AutoOptions{.recall = 0.99f});
+  EXPECT_FALSE(p99.measure_code_bits);
   EXPECT_EQ(p99.code_bits, 8u);
+
+  // The fast preset still fixes 4 bits without measuring.
+  const AutoPlan fast = plan_auto(flat.data(), n, dim, AutoOptions{.recall = 0.95f, .preset = BuildPreset::Fast});
+  EXPECT_EQ(fast.code_bits, 4u);
+  EXPECT_FALSE(fast.measure_code_bits);
+
+  const auto built = build_auto(flat.data(), nullptr, n, dim, AutoOptions{.recall = 0.95f});
+  const std::string why = built->profile().notes.empty() ? "" : [&] {
+    for (const auto& [setting, text] : built->profile().notes) {
+      if (setting == "code_bits") return text;
+    }
+    return std::string();
+  }();
+  ASSERT_FALSE(why.empty());
+  EXPECT_TRUE(why[0] == '4' || why[0] == '8') << why;
+  EXPECT_EQ(built->params().code_bits, why[0] == '4' ? 4u : 8u) << why;
 }
 
 TEST(GpuBackend, AvailableOrCleanStub) {
