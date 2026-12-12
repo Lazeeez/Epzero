@@ -46,6 +46,8 @@ from . import (
 from .ir import _write_json_atomically
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# POST /collections/{name}/{action} routes, each with its own latency histogram in /metrics.
+_ROUTES = ("upsert", "delete", "search", "facets", "stats", "checkpoint", "compact")
 _DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB
 _DEFAULT_REQUEST_TIMEOUT = 30.0
 
@@ -57,24 +59,35 @@ class _CollectionNotFound(KeyError):
 class _ServerMetrics:
     """Thread-safe Prometheus metrics counters for epzero-serve."""
 
+    # Latency histogram bucket bounds (seconds), Prometheus style: p50/p95/p99 per route from the scrape.
+    BUCKETS = (0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.requests_total = 0
         self.errors_total = 0
         self.duration_seconds_sum = 0.0
+        self._routes: dict[str, list] = {}  # route -> [bucket counts..., count, sum]
 
-    def record(self, status: int, elapsed: float) -> None:
+    def record(self, status: int, elapsed: float, route: str = "other") -> None:
         with self._lock:
             self.requests_total += 1
             if status >= 400:
                 self.errors_total += 1
             self.duration_seconds_sum += elapsed
+            row = self._routes.setdefault(route, [0] * len(self.BUCKETS) + [0, 0.0])
+            for i, bound in enumerate(self.BUCKETS):
+                if elapsed <= bound:
+                    row[i] += 1
+            row[-2] += 1
+            row[-1] += elapsed
 
     def render(self, registry: CollectionRegistry) -> str:
         with self._lock:
             req = self.requests_total
             err = self.errors_total
             dur = self.duration_seconds_sum
+            routes = {name: list(row) for name, row in self._routes.items()}
         cols = registry.list_all()
         lines = [
             "# HELP epzero_http_requests_total Total HTTP requests served.",
@@ -86,6 +99,17 @@ class _ServerMetrics:
             "# HELP epzero_http_request_duration_seconds_sum Total HTTP request handling seconds.",
             "# TYPE epzero_http_request_duration_seconds_sum counter",
             f"epzero_http_request_duration_seconds_sum {dur:.6f}",
+            "# HELP epzero_http_route_duration_seconds HTTP request handling seconds by route.",
+            "# TYPE epzero_http_route_duration_seconds histogram",
+        ]
+        for name in sorted(routes):
+            row = routes[name]
+            for bound, count in zip(self.BUCKETS, row):
+                lines.append(f'epzero_http_route_duration_seconds_bucket{{route="{name}",le="{bound}"}} {count}')
+            lines.append(f'epzero_http_route_duration_seconds_bucket{{route="{name}",le="+Inf"}} {row[-2]}')
+            lines.append(f'epzero_http_route_duration_seconds_count{{route="{name}"}} {row[-2]}')
+            lines.append(f'epzero_http_route_duration_seconds_sum{{route="{name}"}} {row[-1]:.6f}')
+        lines += [
             "# HELP epzero_collections Number of loaded collections.",
             "# TYPE epzero_collections gauge",
             f"epzero_collections {len(cols)}",
@@ -251,6 +275,18 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+        def _route(self) -> str:
+            parts = urlparse(self.path).path.rstrip("/").split("/")
+            if self.command == "POST" and len(parts) == 4 and parts[1] == "collections":
+                return parts[3] if parts[3] in _ROUTES else "other"
+            if self.command == "POST" and parts == ["", "collections"]:
+                return "create"
+            return {"GET": "read", "DELETE": "drop"}.get(self.command, "other")
+
+        def _elapsed(self, t0: float | None) -> float:
+            start = t0 if t0 is not None else getattr(self, "_started", None)
+            return 0.0 if start is None else time.perf_counter() - start
+
         def _send_json(self, status: int, payload: Any, *, _t0: float | None = None) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
@@ -258,7 +294,7 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
-            metrics.record(int(status), 0.0 if _t0 is None else (time.perf_counter() - _t0))
+            metrics.record(int(status), self._elapsed(_t0), self._route())
 
         def _send_text(self, status: int, text: str, content_type: str, *, _t0: float | None = None) -> None:
             raw = text.encode("utf-8")
@@ -267,7 +303,7 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
-            metrics.record(int(status), 0.0 if _t0 is None else (time.perf_counter() - _t0))
+            metrics.record(int(status), self._elapsed(_t0), self._route())
 
         def _check_auth(self, _t0: float | None = None) -> bool:
             if not api_key:
@@ -298,7 +334,7 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
             return obj
 
         def do_GET(self) -> None:  # noqa: N802
-            t0 = time.perf_counter()
+            t0 = self._started = time.perf_counter()
             path = urlparse(self.path).path.rstrip("/") or "/"
             if path == "/healthz":
                 self._send_json(HTTPStatus.OK, {
@@ -339,7 +375,7 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, _t0=t0)
 
         def do_DELETE(self) -> None:  # noqa: N802
-            t0 = time.perf_counter()
+            t0 = self._started = time.perf_counter()
             if not self._check_auth(t0):
                 return
             path = urlparse(self.path).path.rstrip("/")
@@ -354,7 +390,7 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"}, _t0=t0)
 
         def do_POST(self) -> None:  # noqa: N802
-            t0 = time.perf_counter()
+            t0 = self._started = time.perf_counter()
             if not self._check_auth(t0):
                 return
             path = urlparse(self.path).path.rstrip("/")
