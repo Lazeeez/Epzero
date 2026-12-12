@@ -6,7 +6,15 @@ A graph search visits a small fraction of a collection. Each visit brings a list
 
 ## Count bytes before timing
 
-A 784-dimensional vector with 32-bit components occupies 3,136 bytes. Storing one byte per component brings that payload to 784 bytes. Four bits per component bring it to 392 bytes. These are arithmetic sizes for the payload alone. Add graph links, labels, alignment, quantizer parameters and any full vectors retained for reranking before estimating the process footprint.
+For a vector with 784 components, multiply the component count by the number of bits per component, then divide by eight. These are calculated payload sizes.
+
+| Representation | Result | Calculation |
+| --- | ---: | --- |
+| 32-bit float | 3,136 bytes | 784 × 32 ÷ 8 |
+| 8-bit code | 784 bytes | 784 × 8 ÷ 8 |
+| 4-bit code | 392 bytes | 784 × 4 ÷ 8 |
+
+Add graph links, labels, alignment, quantizer parameters and any full vectors retained for reranking before estimating the process footprint.
 
 ## Compare results at the depth you need
 

@@ -56,6 +56,7 @@ test("phone: explainer stepper, expandable search sheet and blog table cards", a
   await card.scrollIntoViewIfNeeded();
   await expect(page.locator(".table-wrap.stack thead")).toBeHidden();
   await expect(card.locator("td").nth(1)).toHaveAttribute("data-label", "Result");
+  await expect(card.locator("td").nth(1)).toHaveText("3,136 bytes");
   const cardBox = (await card.boundingBox())!;
   expect(cardBox.width).toBeGreaterThan(300);
   expect(await fits(page)).toBe(true);
