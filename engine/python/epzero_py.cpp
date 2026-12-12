@@ -326,7 +326,7 @@ class Index {
 
   // Grows the capacity when the rows don't fit (at least doubling, so a stream of small adds stays
   // cheap): the nodes are copied, the graph kept.
-  void add(const FloatArray& data, const py::object& labels, std::size_t threads) {
+  void add(const FloatArray& data, const py::object& labels, std::size_t threads, bool recalibrate) {
     const std::size_t dim = index_->params().dim;
     std::size_t n;
     const float* rows = rows_of(data, dim, n);
@@ -336,6 +336,42 @@ class Index {
     }();
     const auto ids = labels_of(labels, n, first);
     py::gil_scoped_release release;
+    // Growth recalibration (epzero::recalibration_due): a spread of the new rows is held back, the rest added,
+    // the beam recalibrated on the held rows (not yet in the graph), then they are added too.
+    std::vector<std::size_t> held;
+    if (recalibrate) {
+      std::shared_lock lock(sync_->lock);
+      if (epzero::recalibration_due(*index_, n)) {
+        const std::size_t count = epzero::growth_holdout(n);
+        for (std::size_t i = 0; i < count; ++i) held.push_back(i * (n / count));
+      }
+    }
+    if (held.empty()) {
+      insert(rows, ids, n, threads);
+      return;
+    }
+    std::vector<char> is_held(n, 0);
+    for (const std::size_t i : held) is_held[i] = 1;
+    std::vector<std::size_t> rest;
+    rest.reserve(n - held.size());
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!is_held[i]) rest.push_back(i);
+    }
+    insert(rows, ids, n, threads, &rest);
+    std::vector<float> queries(held.size() * dim);
+    for (std::size_t j = 0; j < held.size(); ++j) std::copy_n(rows + held[j] * dim, dim, queries.data() + j * dim);
+    {
+      std::unique_lock exclusive(sync_->lock);
+      epzero::recalibrate_for_growth(*index_, queries.data(), held.size(), threads);
+    }
+    insert(rows, ids, n, threads, &held);
+  }
+
+  // Adds rows[i] as ids[i] for i in `which` (null: all n), growing the capacity first when they don't fit.
+  void insert(const float* rows, const std::vector<std::uint64_t>& ids, std::size_t n, std::size_t threads,
+              const std::vector<std::size_t>* which = nullptr) {
+    const std::size_t dim = index_->params().dim;
+    if (which != nullptr) n = which->size();
     struct InflightGuard {
       std::atomic<std::size_t>& counter;
       std::size_t count;
@@ -356,7 +392,10 @@ class Index {
       }
       reading.lock();
     }
-    epzero::parallel_for(0, n, threads, [&](std::size_t i) { index_->add(ids[i], rows + i * dim); });
+    epzero::parallel_for(0, n, threads, [&](std::size_t j) {
+      const std::size_t i = which != nullptr ? (*which)[j] : j;
+      index_->add(ids[i], rows + i * dim);
+    });
   }
 
   void reserve(std::size_t capacity) {
@@ -2025,7 +2064,10 @@ PYBIND11_MODULE(_core, m) {
       .def("train", &Index::train, py::arg("data"), py::arg("threads") = 0,
            "SQ8: learn per-dimension ranges before the first add().")
       .def("add", &Index::add, py::arg("data"), py::arg("labels") = py::none(), py::arg("threads") = 0,
-           "Insert rows of `data`; labels default to consecutive ids starting at the number of slots used.")
+           py::arg("recalibrate") = true,
+           "Insert rows of `data`; labels default to consecutive ids starting at the number of slots used. With "
+           "recalibrate (the default), a batch that takes an automatically calibrated index past twice its "
+           "calibrated size recalibrates the beam width on a few hundred of its rows before adding them.")
       .def("remove", &Index::remove, py::arg("label"), "Tombstone a label; returns False if it is absent.")
       .def("reserve", &Index::reserve, py::arg("capacity"),
            "Grows the capacity to `capacity` vectors, copying the nodes and keeping the graph. add() does this\n"
