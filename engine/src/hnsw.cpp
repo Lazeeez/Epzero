@@ -2990,7 +2990,7 @@ std::size_t HnswIndex::refine_links(std::size_t threads, std::size_t ef, bool ex
   return ids.size();
 }
 
-std::size_t HnswIndex::refine_growth(double threshold, std::size_t threads) {
+std::size_t HnswIndex::growth_tail(double threshold) const {
   if (!std::isfinite(threshold) || threshold < 0) {
     throw std::invalid_argument("growth_threshold must be finite and non-negative");
   }
@@ -2999,7 +2999,14 @@ std::size_t HnswIndex::refine_growth(double threshold, std::size_t threads) {
   const auto first = std::max<std::uint64_t>(growth_base(), refined_slots_);
   if (first >= n || (first == 0 && threshold > 0)) return 0;
   if (static_cast<double>(n - first) < threshold * static_cast<double>(first)) return 0;
-  return refine_links(threads, 0, false, static_cast<std::size_t>(first), first > 0);
+  return n - static_cast<std::size_t>(first);
+}
+
+std::size_t HnswIndex::refine_growth(double threshold, std::size_t threads) {
+  const std::size_t tail = growth_tail(threshold);
+  if (tail == 0) return 0;
+  const std::size_t first = size() - tail;
+  return refine_links(threads, 0, false, first, first > 0);
 }
 
 std::size_t HnswIndex::fill_free_links(std::size_t threads) {
