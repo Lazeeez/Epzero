@@ -183,6 +183,49 @@ def _index_plan(index):
     return _from_core(index.params, index.profile, 0.95, 0, index.params["seed"], built=True)
 
 
+def estimate_memory(n, dim, *, metric="l2", quantization="sq8", nav_dim=0, code_bits=8, keep_vectors=True,
+                    half_vectors=False, M=16, capacity=None, gpu_rerank="fp16") -> dict:
+    """Bytes an index of `n` vectors of `dim` floats needs, by component, before you build it.
+
+    The per-slot cost is measured on the engine's own record layout (two small probe indexes with the same
+    settings), so it stays exact as the layout changes; the upper-layer links (1/(M-1) of the nodes on
+    average) and the label map are added per vector. `capacity` (default n) is the slots reserved.
+
+    Returns index_bytes (steady state, at capacity), per_vector_bytes, build_peak_bytes (the index plus your
+    float32 input array, which build() reads), compaction_peak_bytes (compact() holds the old and the new
+    graph), and gpu_bytes for GpuHnswIndex with 8-bit traversal codes plus `gpu_rerank` vectors ("fp16",
+    "fp32" or "none") and its layer-0 links. Allocator overhead and query workspaces are not included.
+    """
+    n, dim, M = int(n), int(dim), int(M)
+    if n < 0 or dim < 1 or M < 2:
+        raise ValueError("need n >= 0, dim >= 1 and M >= 2")
+    capacity = max(int(capacity or n), n, 1)
+    rerank = {"fp16": 2, "fp32": 4, "none": 0}
+    if gpu_rerank not in rerank:
+        raise ValueError("gpu_rerank must be 'fp16', 'fp32' or 'none'")
+
+    def probe(slots: int) -> int:
+        return int(Index(dim=dim, metric=metric, max_elements=slots, M=M, quantization=quantization,
+                         keep_vectors=keep_vectors, nav_dim=nav_dim, half_vectors=half_vectors,
+                         code_bits=code_bits).memory_bytes)
+
+    small, large = probe(1024), probe(2048)
+    per_slot = (large - small) / 1024
+    fixed = small - 1024 * per_slot
+    upper_links = n / (M - 1) * (1 + M) * 4  # links on layers above 0, ids of 4 bytes
+    label_map = n * (8 + 4 + 16)               # label -> node id hash entries
+    nav_basis = int(nav_dim) * dim * 4
+    index_bytes = int(fixed + per_slot * capacity + upper_links + label_map + nav_basis)
+    return {
+        "index_bytes": index_bytes,
+        "per_vector_bytes": float(per_slot + (upper_links + label_map) / max(n, 1)),
+        "capacity": capacity,
+        "build_peak_bytes": index_bytes + n * dim * 4,
+        "compaction_peak_bytes": 2 * index_bytes,
+        "gpu_bytes": int(n * (dim * (1 + rerank[gpu_rerank]) + 2 * M * 4)),
+    }
+
+
 def auto_maintain(
     target,
     *,
