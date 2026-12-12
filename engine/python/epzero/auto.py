@@ -193,6 +193,7 @@ def auto_maintain(
     nav_drop_threshold: float = 0.05,
     code_error_threshold: float = 0.12,
     shrink_capacity: bool = False,
+    dry_run: bool = False,
 ) -> dict:
     """Zero-knob closed-loop maintenance for an Index, Database, or Collection.
 
@@ -203,6 +204,9 @@ def auto_maintain(
     4) optional query-distribution recalibration (`recalibrate`) when `queries` are given.
 
     Returns `{"actions": [...], "health_before": ..., "health_after": ..., "index": ...}`.
+    `dry_run=True` changes nothing and returns `{"actions": [], "planned": [...], ...}`: each planned pass
+    with its size (tombstones to compact, tail nodes to refine), judged on the current state, so that the
+    passes that take the graph's exclusive lock can be scheduled.
     `refined_nodes` counts nodes visited by link refinement, including older neighbors.
     The growth cursor belongs to the open graph and resets on load. For standalone `Index`,
     `compact()` returns a fresh copy stored under `"index"`.
@@ -213,11 +217,35 @@ def auto_maintain(
             target._check_open()
         return _maintain(target.index if is_collection else target, target if is_collection else None,
                          queries, threads, tombstone_ratio, growth_threshold, nav_drop_threshold,
-                         code_error_threshold, shrink_capacity)
+                         code_error_threshold, shrink_capacity, dry_run)
+
+
+def _plan_maintenance(idx, health, shifted, has_queries, tombstone_ratio, growth_threshold, nav_drop_threshold,
+                      code_error_threshold):
+    """The passes _maintain would run on the current state, with their sizes."""
+    planned = []
+    live = int(health.get("live", len(idx)))
+    deleted = int(health.get("deleted", getattr(idx, "deleted_count", 0)))
+    if deleted > 0 and deleted / max(live + deleted, 1) >= tombstone_ratio and hasattr(idx, "compact"):
+        planned.append({"action": "compacted", "tombstones": deleted})
+    params = getattr(idx, "params", {}) if not callable(getattr(idx, "params", None)) else {}
+    params = params if isinstance(params, dict) else {}
+    nav_built, nav_now = float(health.get("nav_variance_built", 0.0)), float(health.get("nav_variance_now", 0.0))
+    sq8, keep = params.get("quantization", "none") == "sq8", bool(params.get("keep_vectors", True))
+    if keep and sq8 and int(params.get("nav_dim", 0)) > 0 and nav_built > 0 and nav_built - nav_now >= nav_drop_threshold:
+        planned.append({"action": "retrained_nav", "variance_built": nav_built, "variance_now": nav_now})
+    elif keep and sq8 and float(health.get("code_error", 0.0)) >= code_error_threshold:
+        planned.append({"action": "requantized", "code_error": float(health.get("code_error", 0.0))})
+    tail = int(idx._growth_tail(growth_threshold)) if hasattr(idx, "_growth_tail") else 0
+    if tail:
+        planned.append({"action": "refined_links", "tail_nodes": tail})
+    if has_queries and (shifted or planned):
+        planned.append({"action": "recalibrated"})
+    return planned
 
 
 def _maintain(idx, collection, queries, threads, tombstone_ratio, growth_threshold, nav_drop_threshold,
-              code_error_threshold, shrink_capacity):
+              code_error_threshold, shrink_capacity, dry_run=False):
     actions: list[str] = []
     if not np.isfinite(growth_threshold) or growth_threshold < 0:
         raise ValueError("growth_threshold must be finite and non-negative")
@@ -232,6 +260,11 @@ def _maintain(idx, collection, queries, threads, tombstone_ratio, growth_thresho
             shifted = bool(idx.check_queries(q_arr, threads=threads).get("shifted", False))
 
     health_before = idx.health(threads=threads) if hasattr(idx, "health") else {}
+    if dry_run:
+        planned = _plan_maintenance(idx, health_before, shifted, q_arr is not None, tombstone_ratio, growth_threshold,
+                                    nav_drop_threshold, code_error_threshold)
+        return {"actions": [], "planned": planned, "refined_nodes": 0, "health_before": health_before,
+                "health_after": health_before, "index": idx}
     live = int(health_before.get("live", len(idx)))
     deleted = int(health_before.get("deleted", getattr(idx, "deleted_count", 0)))
     total_slots = max(live + deleted, 1)
