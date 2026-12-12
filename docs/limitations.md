@@ -33,7 +33,9 @@ When RecallGuard changes its search beam, it starts a fresh sampling window. A r
   benchmarks and on text-to-image search. *Trade-off:* Epzero's default walk uses 8-bit codes on principal directions,
   which reaches high recall cheaply but spends more per step than a 4-bit walk at moderate recall. 4-bit codes
   (`code_bits=4`, or `measure_code_bits=True` to time both) help full-dimension walks: on GooAQ they bring Epzero
-  from 0.65x of Glass's 4-bit walk to 0.92x, on Yahoo from 0.89x to 1.12x (round 17, k = 10, recall 0.95). On
+  from 0.65x of Glass's 4-bit walk to 0.92x, on Yahoo from 0.89x to 1.12x (round 17, k = 10, recall 0.95). Since
+  1.3.0, when the planner walks every dimension (dim >= 256, recall <= 0.96) `build()` times both widths on the one
+  graph and keeps 4 bits only where they are at least 3% faster; 1.2.x fixed 4 bits there without measuring. On
   direction walks 4-bit codes lose ranking accuracy; since 1.1.0 `code_bits=4` rotates the directions, which
   made 4-bit walks 1.03-1.17x faster on the four datasets measured and lets GIST reach 0.97, but there they are still a
   per-dataset choice against the 8-bit default (0.95-1.08x on AG News, arXiv and DBpedia, 0.36x on GIST).
@@ -60,6 +62,9 @@ When RecallGuard changes its search beam, it starts a fresh sampling window. A r
 - **Calibration is an estimate.** `epzero.build` calibrates the beam width on held-out rows or on your queries.
   That estimates average recall on similar queries; it is not a per-query guarantee and says nothing about queries
   unlike the sample.
+- **Growth recalibration needs batches.** Since 1.3.0, `Index.add` recalibrates the beam when a batch takes the
+  index past twice its calibrated size, on rows of that batch held back until measured. A stream of batches under
+  200 rows never triggers it: call `recalibrate(queries)` when `health()` advises it, or `auto_maintain(queries=...)`.
 - **Averages hide who is missed.** In incrementally grown graphs the newest vectors can be found less often than the
   oldest, by about 1-3 points of miss rate in our measurements, while the average recall barely moves. Pass
   `preset="streaming"` (which enables `extra_backlinks=2`) or call `refine_links(first=...)` to mitigate arrival bias
@@ -80,6 +85,10 @@ When RecallGuard changes its search beam, it starts a fresh sampling window. A r
     query when full vectors are in RAM (`SearchStats::shift_fallback`).
   - **Build-time calibration:** for best speed on a known shifted workload, pass sample queries to `epzero.build`
     (`queries=...`) and set `check_walk=True` so the beam width and walk mode are calibrated directly on them.
+- **Without sample queries, cross-modal recall is far below target.** On LAION (300,000 image vectors, k = 10, target
+  0.95) every build calibrated on image rows reached 0.71-0.78 on text queries, and 4-bit walks lost another 7 points
+  against 8-bit. With 1,000 sample text queries passed as `queries=`, the default kept 8 bits and reached 0.939 on
+  held-out text queries. The shift fallback above does not catch this: text queries still lie in the images' subspace.
 
 ## Persistence and concurrency
 
