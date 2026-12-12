@@ -2,6 +2,9 @@
 
 ## Release coverage
 
+The [release wheel pilot](docs/fashion-cpu-20261212.md) covers OSS 1.3.0 and Pro 1.4.0 on
+Fashion-MNIST. Download the full sweep to compare attained recall at each setting.
+
 The [paired CPU results](docs/paired-cpu-20261212.md) cover OSS 1.2.2 and Pro 1.3.1. The
 [release protocol](scripts/pace/paired/README.md) targets OSS 1.3.0 and Pro 1.4.0. Its results
 are pending validation. Use the [VIBE adapter](vibe/README.md) to exercise the public OSS

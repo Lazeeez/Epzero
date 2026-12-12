@@ -88,8 +88,8 @@
         <p class="eyebrow">Benchmarks</p>
         <h1><span class="gradient-text">Epzero performance measurements.</span><br />Methods, results and limitations.</h1>
         <p class="section-lede"><strong>Maintainer-run results.</strong> The comparisons on this page were run by the Epzero project.
-          Reproducible scripts and public datasets make them inspectable; they are not an independent ranking or endorsement.
-          Public benchmark integration is in progress. Results apply to the recorded versions, hardware and settings.</p>
+          See the <a href={router.href("benchmarks", "#pro-benchmarks")}>OSS 1.3.0 and Pro 1.4.0 pilot</a> for the latest release wheels.
+          Other comparisons cover earlier versions. The <a href="https://github.com/vector-index-bench/vibe/pull/24">VIBE submission</a> is open for independent review.</p>
         <p class="section-lede">
           SIFT1M, the standard ANN benchmark: {compare.n.toLocaleString()} × {compare.dim}-D vectors, {compare.queries.toLocaleString()}
           queries, exact ground truth. Every library builds with the same parameters (M = {compare.M}, efConstruction = {compare.ef_construction}) and
@@ -188,7 +188,7 @@
       </details>
     </div>
     <p class="caption" use:reveal>
-      At its shipped default (8-bit codes and nothing else), Epzero SQ8 is the fastest of the eight on GIST1M (1.08× Glass at recall 0.95) and DEEP10M (1.15× Glass). Glass leads on GloVe
+      In this historical comparison, Epzero SQ8 is the fastest of the eight on GIST1M (1.08× Glass at recall 0.95) and DEEP10M (1.15× Glass). Glass leads on GloVe
       (1.18×) and DBpedia's OpenAI embeddings (1.31×); its runs vary by about 10%, as it rebuilds its graph each time. Like Epzero SQ8 and VSAG, it walks the graph on 8-bit codes and re-ranks with the full vectors; it also tunes
       its prefetch distance to the machine before searching. Epzero SQ8 is ahead of hnswlib, FAISS, VSAG and USearch on all four. Building is not Epzero's strength here: hnswlib builds faster on GIST, DBpedia and DEEP10M.
       Uncompressed, it is level with hnswlib on the high-dimensional sets (GIST, DBpedia: within 2%) and ahead on the low-dimensional
@@ -510,7 +510,26 @@
     </p>
   </section>
 
-  <section id="pro-benchmarks" class="container block pro-bench" aria-labelledby="pro-bench-title">
+  <section id="pro-benchmarks" class="container block pro-bench" aria-labelledby="pilot-title">
+    <h2 id="pilot-title" class="block-title" use:reveal>Release wheels on Fashion-MNIST</h2>
+    <p class="caption lead">OSS 1.3.0 and Pro 1.4.0 on a Core i5-13420H under WSL2. This local pilot covers 60,000 base vectors and 1,000 queries. Each method used four build threads and one search thread. We picked the fastest setting reaching 95% recall per build and report medians across three builds.</p>
+    <div class="table-wrap pro-wrap stack"><table class="pro-table">
+      <thead><tr><th scope="col">Method</th><th scope="col">QPS at k=10</th><th scope="col">Recall at k=10</th><th scope="col">QPS at k=100</th><th scope="col">Recall at k=100</th></tr></thead>
+      <tbody>
+        <tr><td data-label="Method">OSS auto</td><td data-label="QPS at k=10">23,969</td><td data-label="Recall at k=10">0.9523</td><td data-label="QPS at k=100">6,834</td><td data-label="Recall at k=100">0.9518</td></tr>
+        <tr><td data-label="Method">Pro auto</td><td data-label="QPS at k=10">23,628</td><td data-label="Recall at k=10">0.9524</td><td data-label="QPS at k=100">6,967</td><td data-label="Recall at k=100">0.9518</td></tr>
+        <tr><td data-label="Method">Pro SAH4-half</td><td data-label="QPS at k=10">44,950</td><td data-label="Recall at k=10">0.9552</td><td data-label="QPS at k=100">11,045</td><td data-label="Recall at k=100">0.9519</td></tr>
+        <tr><td data-label="Method">Glass</td><td data-label="QPS at k=10">48,532</td><td data-label="Recall at k=10">0.9511</td><td data-label="QPS at k=100">9,034</td><td data-label="Recall at k=100">0.9938</td></tr>
+        <tr><td data-label="Method">Glass SQ4</td><td data-label="QPS at k=10">53,711</td><td data-label="Recall at k=10">0.9517</td><td data-label="QPS at k=100">10,553</td><td data-label="Recall at k=100">0.9937</td></tr>
+        <tr><td data-label="Method">hnswlib</td><td data-label="QPS at k=10">15,266</td><td data-label="Recall at k=10">0.9505</td><td data-label="QPS at k=100">3,773</td><td data-label="Recall at k=100">0.9937</td></tr>
+        <tr><td data-label="Method">FAISS HNSW</td><td data-label="QPS at k=10">17,215</td><td data-label="Recall at k=10">0.9689</td><td data-label="QPS at k=100">4,374</td><td data-label="Recall at k=100">0.9932</td></tr>
+      </tbody>
+    </table></div>
+    <p class="caption">At k=100 the external methods reached about 99% recall, while the Epzero settings reached about 95%. These throughputs reflect different accuracy levels. Check the full curves before choosing a configuration.</p>
+    <p class="caption"><a href="/benchmarks/fashion-130-140-sweeps.csv" download>Download all timed settings</a> · <a href="/benchmarks/fashion-130-140-summary.csv" download>Download results by recall floor</a> · <a href="https://github.com/Lazeeez/Epzero/blob/main/docs/fashion-cpu-20261212.md">Methods and limitations</a></p>
+  </section>
+
+  <section class="container block pro-bench" aria-labelledby="pro-bench-title">
     <h2 id="pro-bench-title" class="block-title" use:reveal>Historical CPU comparison · December 2026</h2>
     <p class="caption lead">Maintainer-run PACE comparison of OSS 1.2.2 and Pro 1.3.1. These historical results predate OSS 1.3.0 and Pro 1.4.0. Single-thread search on a Xeon Gold 6226. Each of three independent index builds used 24 build threads. For each build we selected the fastest measured search effort reaching 95% recall and report median QPS across builds. The selected efforts can achieve different recall. External engines were FAISS HNSW, hnswlib, Glass, and Glass SQ4.</p>
     <div class="table-wrap pro-wrap stack"><table class="pro-table">

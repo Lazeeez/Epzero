@@ -5,11 +5,11 @@ Preview maintenance with `collection.maintain(dry_run=True, max_refine_nodes=500
 Back up the closed collection before upgrading, including both retry ledgers when present.
 Performance figures apply to the versions measured.
 
-**Benchmark provenance:** the performance figures below are maintainer-run measurements. They are not an independent public ranking. We are preparing public benchmark integration; results apply to the recorded versions and configurations.
+[Release wheel pilot on Fashion-MNIST](docs/fashion-cpu-20261212.md) · [VIBE submission](https://github.com/vector-index-bench/vibe/pull/24)
 
-**[epzero.dev](https://epzero.dev/)** · **[Reproduce the benchmarks yourself](BENCHMARKS.md)**: regenerate every
-published table in seconds, or rerun the head-to-head against five libraries in two minutes with
-`pip install`.
+The comparisons below are maintainer measurements. Results apply to the versions and configurations measured. Independent rankings are pending.
+
+**[epzero.dev](https://epzero.dev/)** · **[Reproduce the benchmarks yourself](BENCHMARKS.md)**: inspect measured operating points and rerun the public comparison scripts. The paired Pro runs require licensed wheels or private source access.
 
 A vector database built from scratch in C++20: HNSW (Hierarchical Navigable
 Small World) approximate nearest-neighbor search, with hand-written SIMD kernels,
