@@ -293,6 +293,9 @@ class HnswIndex {
                            std::size_t first = 0, bool around = false);  // ef 0: ef_construction
   // Refine a sufficiently grown tail once per open graph. Same exclusive access as refine_links().
   std::size_t refine_growth(double threshold, std::size_t threads = 0);
+  // The nodes refine_growth(threshold) would refine from (before the older neighbours `around` adds), 0 if not
+  // due: what a maintenance dry run reports.
+  std::size_t growth_tail(double threshold) const;
   // The size refine_growth() measures growth from: the calibrated size the graph was built (or loaded) with. A
   // recalibration calls this with the size it replaces before moving calibrated_size forward, so the grown tail is
   // still refined; later recalibrations leave it. Not saved, like the growth cursor.
