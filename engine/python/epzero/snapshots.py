@@ -11,7 +11,8 @@ import stat
 from .collection_ids import unique_object
 
 GENERATION = re.compile(r"generation-[0-9a-f]{32}")
-COMPONENTS = {"vectors.epzero", "text.epzero", "metadata.epzero", "ids.json"}
+COMPONENTS = {"vectors.epzero", "text.epzero", "metadata.epzero", "ids.json",
+              "sparse.epzero", "multivector.epzero", "binary.epzero"}  # every file _save_snapshot writes
 
 
 def _is_link(path):
