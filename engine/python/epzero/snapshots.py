@@ -142,13 +142,19 @@ def check_components(root, committed):
         required.add("batches.json")
     for name in required:
         path = current / name
+        # Preserve the Collection.load exception for a missing document map.
+        if name == "ids.json" and not path.exists() and not _is_link(path):
+            raise FileNotFoundError(path)
         if not path.is_file() or _is_link(path):
             raise ValueError("committed snapshot is incomplete or contains a link")
 
 def _inventory(folder):
     root = Path(folder).resolve(strict=True)
     committed = manifest(root)
-    check_components(root, committed)
+    try:
+        check_components(root, committed)
+    except FileNotFoundError as exc:
+        raise ValueError("committed snapshot is incomplete") from exc
     entries = []
     for path in root.iterdir():
         if not GENERATION.fullmatch(path.name):
