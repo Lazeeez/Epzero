@@ -293,6 +293,12 @@ class HnswIndex {
                            std::size_t first = 0, bool around = false);  // ef 0: ef_construction
   // Refine a sufficiently grown tail once per open graph. Same exclusive access as refine_links().
   std::size_t refine_growth(double threshold, std::size_t threads = 0);
+  // The size refine_growth() measures growth from: the calibrated size the graph was built (or loaded) with. A
+  // recalibration calls this with the size it replaces before moving calibrated_size forward, so the grown tail is
+  // still refined; later recalibrations leave it. Not saved, like the growth cursor.
+  void keep_growth_base(std::uint64_t slots) noexcept {
+    if (growth_base_ == kNoGrowthBase) growth_base_ = slots;
+  }
 
   // HnswParams::extra_backlinks for the insertions from now on. It is not saved with the index, so an
   // index that keeps growing sets it again after load(). Must not run concurrently with add().
@@ -594,6 +600,11 @@ class HnswIndex {
   std::size_t prefetch_lines_ = 1;
   IndexProfile profile_;
   std::size_t refined_slots_ = 0;
+  static constexpr std::uint64_t kNoGrowthBase = std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t growth_base_ = kNoGrowthBase;  // keep_growth_base(); unset: profile_.calibrated_size
+  std::uint64_t growth_base() const noexcept {
+    return growth_base_ != kNoGrowthBase ? growth_base_ : profile_.calibrated_size;
+  }
 
   // Optional payload-aware shortcut edges (CSR format, indexed by internal slot id). Empty when unused.
   std::vector<std::uint32_t> payload_offsets_;
