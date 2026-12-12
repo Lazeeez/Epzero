@@ -360,3 +360,13 @@ def test_maintenance_dry_run_plans_without_changing_anything():
     assert epzero.auto_maintain(idx, threads=1, dry_run=True)["planned"] == plan["planned"]  # still pending
     done = epzero.auto_maintain(idx, threads=1)
     assert "compacted" in done["actions"]
+
+
+def test_recall_guard_reports_its_coverage():
+    data = clustered(3000, 16, 9)
+    index = epzero.build(data[:2800], threads=1)
+    guard = epzero.RecallGuard(index, sample_rate=0.5, min_samples=10**9)
+    guard.search(data[2800:], k=5)
+    guard.drain()
+    cov = guard.coverage()
+    assert cov["observed"] == 200 and 60 <= cov["checked"] + cov["dropped"] <= 140
