@@ -112,6 +112,17 @@ std::unique_ptr<HnswIndex> build_auto(const float* data, const std::uint64_t* la
 std::pair<std::size_t, float> recalibrate(HnswIndex& index, const float* queries, std::size_t count, float recall = 0.0f,
                                           std::size_t threads = 0);
 
+// Growth recalibration. A beam calibrated at one size misses more as the graph grows (CC-News, recall 0.95
+// at k = 10: built at 2,000 rows with ef 18 and grown to 261,000 by insertion, 0.85 on real queries). When
+// adding `incoming` vectors would take the index past twice its size at its last automatic calibration (never
+// when the caller fixed ef), recalibration_due() is true; the caller then holds back growth_holdout() of the
+// new rows, adds the rest, recalibrates on the held rows with recalibrate_for_growth() (they are not in the
+// graph yet, as build_auto's calibration rows are not), and adds them.
+bool recalibration_due(const HnswIndex& index, std::size_t incoming);
+std::size_t growth_holdout(std::size_t incoming);  // 0: too few new rows to calibrate on
+std::pair<std::size_t, float> recalibrate_for_growth(HnswIndex& index, const float* rows, std::size_t count,
+                                                     std::size_t threads = 0);
+
 // What an index needs, if anything, since it was built: a measurement plus advice in plain words.
 struct IndexHealth {
   std::size_t live = 0;
