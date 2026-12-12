@@ -50,6 +50,8 @@ constexpr std::size_t kTuneQueries = 300;
 constexpr std::size_t kTuneEf = 96;
 constexpr std::size_t kMinTuneQueries = 50;
 constexpr std::size_t kMaxEf = 4096;
+// The fewest rows 8-bit code ranges are fitted on when the planner chooses them (see plan_auto).
+constexpr std::size_t kMinCodeRows = 1000;
 // 4-bit codes are tried only from this many codes per node: below it a record's codes are one or two
 // cache lines either way (100 dimensions: 236 bytes with links at 8 bits, 200 at 4, four lines each).
 constexpr std::size_t kCodeBitsMinCodes = 128;
@@ -356,9 +358,15 @@ AutoPlan plan_auto(const float* data, std::size_t n, std::size_t dim, const Auto
   params.keep_vectors = true;
   const std::string yours = "set by you";
 
-  params.quantization = fixed.quantization.value_or(Quantization::SQ8);
+  // Code ranges fitted on a handful of rows clamp the rows added later: built from one vector and grown to 2,000,
+  // a vector's own top hit was found 28% of the time (dim 8). Below kMinCodeRows the vectors stay full precision.
+  const bool few_rows = !fixed.quantization && n < kMinCodeRows;
+  params.quantization = few_rows ? Quantization::None : fixed.quantization.value_or(Quantization::SQ8);
   note(profile, "quantization",
-       fixed.quantization ? yours : "8-bit codes: a quarter of the memory traffic, re-ranked with the full vectors");
+       fixed.quantization ? yours
+       : few_rows ? "off: " + std::to_string(n) + " rows are too few to fit 8-bit code ranges (" +
+                        std::to_string(kMinCodeRows) + " needed); vectors stay full precision"
+                  : "8-bit codes: a quarter of the memory traffic, re-ranked with the full vectors");
 
   std::size_t nav = 0;
   if (fixed.nav_dim) {
@@ -432,12 +440,15 @@ AutoPlan plan_auto(const float* data, std::size_t n, std::size_t dim, const Auto
     note(profile, "code_bits", "8: below " + std::to_string(kCodeBitsMinCodes) +
                                    " codes a node's record takes as many cache lines at 4 bits");
   } else if (!options.measure_code_bits) {
-    if ((nav == 0 || options.preset == BuildPreset::Fast) && dim >= 256 && options.recall <= 0.96f && !fixed.ef) {
+    if (options.preset == BuildPreset::Fast && dim >= 256 && options.recall <= 0.96f && !fixed.ef) {
       plan.code_bits = 4;
-      note(profile, "code_bits",
-           options.preset == BuildPreset::Fast
-               ? "4: fast preset at moderate recall (halves code traffic; set code_bits=8 for 8-bit)"
-               : "4: flat high-dim spectrum at moderate recall (halves code traffic; set code_bits=8 for 8-bit)");
+      note(profile, "code_bits", "4: fast preset at moderate recall (halves code traffic; set code_bits=8 for 8-bit)");
+    } else if (nav == 0 && dim >= 256 && options.recall <= 0.96f && !fixed.ef) {
+      // Walking every dimension, one graph serves both widths, so both are calibrated and timed on it (seconds,
+      // no trial builds) and 4 bits are kept only where faster: 1.06-1.42x on ImageNet-CLIP, Yahoo and GooAQ
+      // (round 17), but a 4-bit walk may not reach the target at all (Glass's never reached 0.90 on LAION).
+      plan.measure_code_bits = true;
+      note(profile, "code_bits", "8 or 4, whichever searches faster at the recall target on this graph (timed when built)");
     } else {
       note(profile, "code_bits", "8: set code_bits=4 to walk on 4-bit codes, or measure_code_bits to time both");
     }
@@ -778,9 +789,48 @@ std::pair<std::size_t, float> recalibrate(HnswIndex& index, const float* queries
   profile.ef = ef;
   profile.recall_target = target;
   profile.recall_measured = reached;
+  index.keep_growth_base(profile.calibrated_size);  // the growth refinement's tail starts where it did
   profile.calibrated_size = index.live_count();
   std::erase_if(profile.notes, [](const auto& note) { return note.first == "ef"; });
   note(profile, "ef", "recalibrated for recall " + std::to_string(target).substr(0, 4) + " on your queries");
+  index.set_profile(std::move(profile));
+  return {ef, reached};
+}
+
+namespace {
+// Growth recalibration: at twice the calibrated size (log2 of the growth recalibrations over a lifetime), on up
+// to kCalibrationQueries of the incoming rows, and only for batches with enough rows to hold some back.
+constexpr double kAutoRecalibrateGrowth = 1.0;
+constexpr std::size_t kGrowthHoldoutMin = 50;
+}  // namespace
+
+bool recalibration_due(const HnswIndex& index, std::size_t incoming) {
+  const IndexProfile& p = index.profile();
+  if (p.recall_target <= 0.0f || p.calibrated_size == 0 || p.k == 0) return false;  // ef fixed or never calibrated
+  const double after = static_cast<double>(index.live_count() + incoming);
+  return after >= static_cast<double>(p.calibrated_size) * (1.0 + kAutoRecalibrateGrowth);
+}
+
+std::size_t growth_holdout(std::size_t incoming) {
+  const std::size_t held = std::min(kCalibrationQueries, incoming / 4);
+  return held >= kGrowthHoldoutMin ? held : 0;
+}
+
+std::pair<std::size_t, float> recalibrate_for_growth(HnswIndex& index, const float* rows, std::size_t count,
+                                                     std::size_t threads) {
+  if (rows == nullptr || count == 0) throw std::invalid_argument("recalibrate_for_growth needs rows");
+  IndexProfile profile = index.profile();
+  const std::uint64_t before = profile.calibrated_size;
+  const float target = profile.recall_target > 0.0f ? profile.recall_target : 0.95f;
+  const auto [ef, reached] = calibrate(index, rows, count, profile, target, threads);
+  profile.ef = ef;
+  profile.recall_measured = reached;
+  index.keep_growth_base(before);  // the growth refinement's tail starts where it did
+  profile.calibrated_size = index.live_count();
+  std::erase_if(profile.notes, [](const auto& note) { return note.first == "ef"; });
+  note(profile, "ef", "recalibrated for recall " + std::to_string(target).substr(0, 4) + " when the index grew from " +
+                          std::to_string(before) + " to " + std::to_string(profile.calibrated_size) +
+                          " vectors, on new rows before they were added");
   index.set_profile(std::move(profile));
   return {ef, reached};
 }
