@@ -344,3 +344,19 @@ def test_recalibration_keeps_the_growth_refinement_tail():
         report = epzero.auto_maintain(idx, threads=1)
         assert "refined_links" in report["actions"] and report["refined_nodes"] >= 1800, (manual, report)
         assert epzero.auto_maintain(idx, threads=1)["refined_nodes"] == 0
+
+
+def test_maintenance_dry_run_plans_without_changing_anything():
+    data = np.random.default_rng(33).normal(size=(1600, 16)).astype(np.float32)
+    idx = epzero.build(data[:400], M=8, ef_construction=40, threads=1, quantization="none")
+    idx.add(data[400:1600], recalibrate=False)
+    for label in range(0, 300):
+        idx.remove(label)
+    plan = epzero.auto_maintain(idx, threads=1, dry_run=True)
+    assert plan["actions"] == [] and len(idx) == 1300 and idx.deleted_count == 300
+    planned = {step["action"]: step for step in plan["planned"]}
+    assert planned["compacted"]["tombstones"] == 300
+    assert planned["refined_links"]["tail_nodes"] == 1200
+    assert epzero.auto_maintain(idx, threads=1, dry_run=True)["planned"] == plan["planned"]  # still pending
+    done = epzero.auto_maintain(idx, threads=1)
+    assert "compacted" in done["actions"]
