@@ -2,16 +2,35 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace epzero {
+
+namespace {
+std::uint64_t splitmix64(std::uint64_t x) noexcept {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+}  // namespace
 
 RecallMonitor::RecallMonitor(const HnswIndex& index, Options options)
     : index_(index),
       options_(options),
-      // Systematic sampling (every n-th query) is lock-free and as unbiased as random sampling
-      // for traffic that doesn't repeat with that period.
-      period_(options.sample_rate <= 0.0 ? 0 : std::max<std::uint64_t>(1, std::llround(1.0 / options.sample_rate))),
+      // Each query is sampled with probability sample_rate by hashing its arrival number: lock-free like
+      // every-n-th sampling, but traffic that repeats with a period (a probe every 100th request) cannot line
+      // up with it and be over- or under-sampled.
+      threshold_(options.sample_rate <= 0.0   ? 0
+                 : options.sample_rate >= 1.0 ? std::numeric_limits<std::uint64_t>::max()
+                                              : static_cast<std::uint64_t>(options.sample_rate * 18446744073709551616.0)),
       worker_([this] { run(); }) {}
+
+bool RecallMonitor::sampled() noexcept {
+  const std::uint64_t n = seen_.fetch_add(1, std::memory_order_relaxed);
+  if (threshold_ == 0) return false;
+  return threshold_ == std::numeric_limits<std::uint64_t>::max() || splitmix64(n) < threshold_;
+}
 
 RecallMonitor::~RecallMonitor() {
   {
@@ -24,7 +43,7 @@ RecallMonitor::~RecallMonitor() {
 
 void RecallMonitor::observe(const float* query, std::size_t k, const std::vector<SearchResult>& results,
                             const SearchFilter* filter, const std::string& segment) {
-  if (period_ == 0 || k == 0 || seen_.fetch_add(1, std::memory_order_relaxed) % period_ != 0) return;
+  if (k == 0 || !sampled()) return;
   auto owned = filter != nullptr ? std::make_shared<const SearchFilter>(*filter) : nullptr;
   Pending pending{std::vector<float>(query, query + index_.params().dim), k, {}, std::move(owned), segment};
   pending.returned.reserve(results.size());
@@ -42,7 +61,7 @@ void RecallMonitor::observe(const float* query, std::size_t k, const std::vector
 
 void RecallMonitor::observe(const float* query, std::size_t k, const std::vector<SearchResult>& results,
                             std::shared_ptr<const SearchFilter> filter, const std::string& segment) {
-  if (period_ == 0 || k == 0 || seen_.fetch_add(1, std::memory_order_relaxed) % period_ != 0) return;
+  if (k == 0 || !sampled()) return;
   Pending pending{std::vector<float>(query, query + index_.params().dim), k, {}, std::move(filter), segment};
   pending.returned.reserve(results.size());
   for (const auto& r : results) pending.returned.push_back(r.label);
