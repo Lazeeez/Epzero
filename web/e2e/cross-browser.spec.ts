@@ -1,23 +1,12 @@
 import { expect, test, type Page } from "@playwright/test";
 
-// Firefox occasionally aborts a cross-origin-isolated navigation (NS_BINDING_ABORTED) if the
-// service worker finishes clients.claim() or tears down WASM workers mid-goto. Wait briefly for
-// any in-flight SW activation to settle and retry once on that transient Gecko abort.
-async function visit(page: Page, url: string) {
-  await page
-    .evaluate(() =>
-      Promise.race([
-        navigator.serviceWorker?.ready ?? Promise.resolve(),
-        new Promise((resolve) => setTimeout(resolve, 1500)),
-      ]),
-    )
-    .catch(() => {});
-  try {
-    await page.goto(url);
-  } catch (err) {
-    if (!/NS_BINDING_ABORTED/.test(String(err))) throw err;
-    await page.goto(url);
-  }
+// Exercise the same router and worker lifetimes as a visitor following the main navigation.
+async function visit(page: Page, name: string, path: string) {
+  const link = page.getByRole("navigation", { name: "Main" }).getByRole("link", { name, exact: true });
+  const destination = new URL(path, page.url()).href;
+  await link.click();
+  await expect(link).toHaveAttribute("aria-current", "page");
+  await page.waitForURL(destination, { timeout: 10_000 });
 }
 
 // The core journeys in Firefox and WebKit (Safari's engine); Chromium runs the full suites.
@@ -31,10 +20,15 @@ test("landing, text search, similar photos, the game and the lab all work", asyn
   await page.setViewportSize({ width: 1280, height: 900 });
 
   await page.goto("./");
+  // Registration can resolve before the first isolation reload has finished.
+  await page.waitForFunction(() => {
+    const state = (window as Window & { epzeroIsolation?: string }).epzeroIsolation;
+    return state === "isolated" || state === "unavailable";
+  });
   await expect(page.getByRole("heading", { level: 1 })).toContainText("A vector database");
   await expect(page.getByRole("button", { name: /Next query/ })).toBeVisible();
 
-  await visit(page, "try");
+  await visit(page, "Try it", "try");
   await page.getByRole("button", { name: /Load photo index/ }).click();
   const panel = page.getByRole("complementary", { name: "Search" });
   await expect(panel.locator(".result")).toHaveCount(12, { timeout: 200_000 });
@@ -49,7 +43,7 @@ test("landing, text search, similar photos, the game and the lab all work", asyn
   await panel.locator(".result").nth(2).click();
   await expect(panel.locator(".results h2")).toContainText("Photos like");
 
-  await visit(page, "play");
+  await visit(page, "Play", "play");
   await page.getByRole("button", { name: "Start navigating" }).click({ timeout: 150_000 });
   await expect(page.locator(".options button").first()).toBeVisible({ timeout: 30_000 });
   for (let hop = 0; hop < 3 && !(await page.locator(".result").isVisible()); hop++) {
@@ -57,8 +51,11 @@ test("landing, text search, similar photos, the game and the lab all work", asyn
     await page.locator(".options button.hinted").click();
   }
 
-  await visit(page, "benchmarks");
+  await visit(page, "Benchmarks", "benchmarks");
   const lab = page.locator("#lab");
+  await expect(lab.getByRole("button", { name: /Open benchmark lab/ })).toBeVisible();
+  // A direct load must also restore the benchmark page after the worker has taken control.
+  await page.reload();
   await lab.getByRole("button", { name: /Open benchmark lab/ }).click();
   await expect(lab.locator(".env")).toContainText("SIMD128", { timeout: 60_000 });
   await lab.locator("label", { hasText: "20k" }).click();

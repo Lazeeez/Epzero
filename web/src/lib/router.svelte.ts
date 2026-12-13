@@ -33,7 +33,9 @@ class Router {
       history.pushState({}, "", url);
       this.apply(route, hash);
     };
-    if (route !== this.route && "startViewTransition" in document && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    // WebKit can crash when snapshotting the interactive photo scene on exit.
+    const animate = route !== this.route && this.route !== "try" && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (animate && "startViewTransition" in document) {
       (document as Document & { startViewTransition(cb: () => void): unknown }).startViewTransition(update);
     } else {
       update();

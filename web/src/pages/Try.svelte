@@ -25,9 +25,14 @@
 
   // Only mount the photo engine and WebGL after the visitor chooses the full demo.
   $effect(() => {
-    void engine.start();
-    void sceneController.attach(stage);
-    sceneController.setMode("explore");
+    // The landing page can leave a live scene behind. Track only the host element.
+    // Reading mode during setup would make teardown and setup trigger each other.
+    const host = stage;
+    untrack(() => {
+      void engine.start();
+      void sceneController.attach(host);
+      sceneController.setMode("explore");
+    });
     return () => sceneController.setMode("hidden");
   });
 
