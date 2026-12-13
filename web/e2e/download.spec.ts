@@ -50,7 +50,7 @@ test("download page: reached from the header, code for every workflow, copyable"
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('python -m pip install "epzero==1.3.1"');
   }
 
-  await expect(page.locator("#editions")).toContainText("1.4.0");
+  await expect(page.locator("#editions")).toContainText("1.4.1");
   await expect(page.locator("#editions")).toContainText("1.3.1");
   await expect(page.getByText(/0\.713|1\.3\.1 benchmark/)).toHaveCount(0);
 
