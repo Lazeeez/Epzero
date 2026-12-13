@@ -1,6 +1,7 @@
 name: cluster
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths: ["engine/**", "cluster/**", "proto/**", ".github/workflows/cluster.yml"]

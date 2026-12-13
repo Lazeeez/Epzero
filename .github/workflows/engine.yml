@@ -1,6 +1,7 @@
 name: engine
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths: ["engine/**", ".github/workflows/engine.yml"]
