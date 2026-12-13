@@ -1,5 +1,7 @@
 # Measuring search performance
 
+[Documentation](README.md) · [Quickstart](quickstart.md) · [Known limitations](limitations.md)
+
 See [Xeon Gold 6226 results](server-cpu-20261213.md) and the [Fashion-MNIST pilot on a private system](fashion-cpu-20261212.md) for OSS 1.3.0 and Pro 1.4.0. [Explore the results](https://epzero.dev/benchmarks) or download the CSV files from the methods page.
 
 ## Selecting an operating point

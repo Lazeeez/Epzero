@@ -1,5 +1,7 @@
 # File formats and compatibility
 
+[Documentation](README.md) · [Quickstart](quickstart.md) · [Known limitations](limitations.md)
+
 Epzero writes eight kinds of native file. Each starts with an 8-byte magic string and, except the text index, a
 version number.
 

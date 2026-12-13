@@ -1,42 +1,39 @@
-# Recall you can see, and keep
+# Monitor recall and diagnose missed results
 
-Approximate nearest-neighbor search is fast because it doesn't compare the query with every
-vector: an HNSW search walks a graph and stops early. Its accuracy, *recall*, is whatever that walk
-happens to find, and it depends on the data, on the queries, on deletes, and on filters. In
-production, nobody measures it. Teams pick a beam width (`ef`) once, from a benchmark, and then
-hope.
+[Documentation](README.md) · [Quickstart](quickstart.md) · [Known limitations](limitations.md)
 
-This is a problem people face now. Retrieval-augmented generation (RAG) puts a vector index in front
-of every LLM answer, so a retrieval miss becomes a wrong or unsupported answer, and nothing reports
-it. Indexes are updated continuously, filters (per tenant, per permission, per category) shrink the
-searchable set, and the queries change as products and embedding models change. Each of these
-moves recall, silently.
+Graph search visits a subset of the index. A fast response can still miss a relevant record. Recall@k measures how many of the true nearest k records the search returned. Updates, selective filters and a change in query mix can all affect it.
 
-Epzero makes recall observable and controllable, with three parts:
+Use the monitor to estimate quality, the guard to adjust search effort and the explainer to investigate one missing label.
 
-| | What it does | API |
+| Tool | What it does | API |
 |---|---|---|
 | **Recall monitor** | Re-answers a small sample of real queries exactly, in the background, and reports live recall@k with a confidence interval, per traffic segment | `RecallMonitor`, `RecallGuard::report()` |
-| **Recall guard** | Holds a recall target by moving the beam width: wider as soon as measured recall falls short, narrower only on confident surplus. Optionally per query: each search stops once its answer settles | `RecallGuard`, `epzero.RecallGuard(per_query=True)` |
+| **Recall guard** | Aims for a recall target by moving the beam width: wider as soon as measured recall falls short, narrower only on confident surplus. Optionally per query: each search stops once its answer settles | `RecallGuard`, `epzero.RecallGuard(per_query=True)` |
 | **Miss explainer** | Answers "why wasn't this document returned?": filtered out, not near enough (the search was right), or missed by the walk, and then which beam width finds it | `HnswIndex::explain()`, `Index.explain()` |
 
 ## Using it
 
+After [installing Epzero](quickstart.md#install), run this example with synthetic data.
+
 ```python
 import epzero
+import numpy as np
 
-index = epzero.Index(dim=768, max_elements=1_000_000)
-index.add(vectors, threads=16)
-
-guard = epzero.RecallGuard(index, target=0.95, sample_rate=0.01)
-labels, distances = guard.search(queries, k=10)          # serves at the current beam width
-guard.report()
-# [{'segment': 'unfiltered', 'ef': 72, 'changes': 3, 'samples': 1000,
-#   'recall': 0.957, 'lower': 0.944, 'upper': 0.968}]
-
-index.explain(query, k=10, label=4217, ef=64)
-# {'cause': 'search-missed', 'exact_rank': 6, 'scored': False, 'ef_needed': 128, ...}
+rng = np.random.default_rng(42)
+vectors = rng.standard_normal((2048, 32)).astype(np.float32)
+queries = rng.standard_normal((100, 32)).astype(np.float32)
+index = epzero.build(vectors, metric="cosine")
+guard = epzero.RecallGuard(index, target=0.95, sample_rate=0.1)
+labels, distances = guard.search(queries, k=10)
+print(labels.shape)
+print(guard.report())
+print(index.explain(queries[0], k=10, label=42, ef=64))
 ```
+
+Expect `(100, 10)` for 100 queries with ten results each. Reports can vary because monitoring runs in the background. Check the sample count and the interval before drawing conclusions. A target of 0.95 does not guarantee every query will reach that recall.
+
+The last line investigates label 42 for the first query. If the cause is `not-near-enough`, compare `exact_rank` with `k` before increasing search effort. A label outside the true top ten is not a missed neighbor.
 
 The C++ API is the same (`include/epzero/recall.h`, `HnswIndex::explain`). Filtered searches are
 monitored and steered separately, in bands of filter selectivity, because a 1% filter and an

@@ -1,5 +1,7 @@
 # Local CPU pilot for OSS 1.3.0 and Pro 1.4.0
 
+[Documentation](README.md) · [Quickstart](quickstart.md) · [Known limitations](limitations.md)
+
 Maintainer measurements from 12 December 2026 on Fashion-MNIST. Each throughput is the median across three fresh builds at the fastest measured setting reaching 95% recall in each build. The recall and build seconds columns are medians across the same builds. QPS measures batch throughput with one search thread.
 
 | Configuration | QPS at k=10 | Recall | Build (s) | QPS at k=100 | Recall | Build (s) |

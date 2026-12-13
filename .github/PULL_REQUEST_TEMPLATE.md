@@ -1,16 +1,17 @@
-## What and why
+## What changes for users?
 
-## Tests
+<!-- Describe the problem, the change and how a reviewer can reproduce it. -->
 
-- [ ] New behaviour is tested, and `ctest` and `pytest` pass
-- [ ] Engine changes pass the address/undefined and thread sanitizers
+## How did you verify it?
 
-## Performance (search or build changes)
+<!-- List the commands, results and any skipped checks. For docs, try the examples and links. -->
 
-Baseline and change run alternately on the same machine, at least two rounds each: recall and queries per
-second at equal recall, before and after. A change that doesn't help goes in `docs/performance.md` under
-"Tried and removed" instead.
+## Checks for affected areas
 
-## File formats
+<!-- Remove items that do not apply. -->
 
-- [ ] Nothing written to disk changed, or `docs/file-format.md` and its rules are followed
+- [ ] New behavior has regression tests. Native and Python tests pass where relevant.
+- [ ] Engine changes pass address, undefined behavior and thread sanitizer checks.
+- [ ] Search or build changes include recall and throughput at matched recall across at least two alternating baseline and candidate runs.
+- [ ] File changes follow the [compatibility rules](https://github.com/Lazeeez/Epzero/blob/main/docs/file-format.md) and include migration and recovery tests.
+- [ ] Examples and logs exclude credentials, proprietary inputs and private records.

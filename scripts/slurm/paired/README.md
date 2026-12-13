@@ -1,6 +1,8 @@
 # Paired CPU retrieval benchmark
 
-The complete paired run requires private Pro access. For public OSS runner verification,
+[Release tables and local verification](../../../BENCHMARKS.md) · [Validate a result](#validating-returned-results) · [Prepare a run](#preparing-a-run)
+
+To verify the published tables, follow the release guide above. The complete paired run requires private Pro access. For public OSS runner verification,
 see the [VIBE adapter](../../../vibe/README.md).
 
 ## Validating returned results

@@ -1,5 +1,7 @@
 # Known limitations and trade-offs
 
+[Documentation](README.md) · [Support matrix](python-1.0-contract.md#tested-distribution-matrix) · [Deployment](collection-deployment.md)
+
 These notes cover OSS 1.3.0. See the [Xeon Gold 6226 comparison](server-cpu-20261213.md) and the [CPU pilot](fashion-cpu-20261212.md) for measured operating points.
 
 ## Document writes and upgrades

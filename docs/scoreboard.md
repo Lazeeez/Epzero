@@ -1,6 +1,12 @@
 # Release comparison
 
-## Release benchmarks
+[Documentation](README.md) · [Quickstart](quickstart.md) · [Known limitations](limitations.md)
+
+## Start with the server comparison
+
+The [Xeon Gold 6226 results](server-cpu-20261213.md) cover COCO, GIST and GooAQ at two search depths. Choose a recall floor and compare qualified methods. Keep the pilot below separate because the hardware and dataset differ.
+
+## Fashion-MNIST pilot
 
 We measured OSS 1.3.0 and Pro 1.4.0 alongside Glass, hnswlib and FAISS on Fashion-MNIST. We used **a private system** with 60,000 vectors, 1,000 queries and one search thread. Each entry is the median across three builds at the fastest measured setting per build reaching at least 0.95 recall.
 

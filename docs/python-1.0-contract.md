@@ -1,6 +1,8 @@
-# Python 1.0 compatibility and support contract
+# Python 1.x compatibility and support contract
 
-This contract defines the intended supported surface of the 1.0 release. The repository's release branch may precede the published package; check the package version and release notes before relying on new APIs.
+[Documentation](README.md) · [Quickstart](quickstart.md) · [Known limitations](limitations.md)
+
+The 1.x compatibility policy applies to the embedded Python library, including OSS 1.3.0. Check `epzero.__version__` and the [release notes](../engine/CHANGELOG.md) before relying on a new feature.
 
 ## Supported surface
 
@@ -26,6 +28,6 @@ Snapshot parsing has bounds checks, allocation limits and fuzz coverage. This re
 
 Recall calibration estimates behavior on sampled queries. It does not guarantee per-query recall, future workload recall or equal retrievability of all arrival cohorts. Maintenance and repair options remain opt-in where documented. Measure the workload before making them a default.
 
-The distributed cluster and browser demo are experimental surfaces outside this Python 1.0 support contract. A stable library does not imply a hosted service, operational SLA, multi-tenant security boundary or certified high availability.
+The distributed cluster and browser demo are experimental surfaces outside this Python 1.x support contract. A stable library does not imply a hosted service, operational SLA, multi-tenant security boundary or certified high availability.
 
 Support is through the repository's issue tracker, with a minimal reproducer, OS/Python/package versions and relevant configuration. No response-time SLA is promised. Do not attach private documents, credentials or production snapshots to public issues. Each release records known issues, migration changes and the validation it actually passed.

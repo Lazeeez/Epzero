@@ -1,5 +1,7 @@
 # Read consistency in the Epzero cluster
 
+[Documentation](README.md) · [Quickstart](quickstart.md) · [Known limitations](limitations.md)
+
 What a search sees after a write, what can go wrong when nodes crash or the network misbehaves,
 and how that is tested. Short version: **`strong` reads are linearizable** under crashes,
 partitions and lossy links (checked with Porcupine on every push); **`eventual` reads** (the

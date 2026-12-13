@@ -13,9 +13,13 @@ samples are available. Builds and searches use one thread.
 
 ## Running it
 
+From the Epzero repository root, use a shell with Git and the [upstream runner prerequisites](https://github.com/vector-index-bench/vibe). Start with an empty destination for the VIBE clone.
+
 ```bash
-git clone https://github.com/vector-index-bench/vibe.git && cd vibe
-cp -r ../Epzero/vibe/epzero vibe/algorithms/epzero
+epzero_root="$PWD"
+git clone https://github.com/vector-index-bench/vibe.git ../vibe-runner
+cd ../vibe-runner
+cp -r "$epzero_root/vibe/epzero" vibe/algorithms/epzero
 ./install.sh --algorithm epzero
 python3 run.py --dataset laion-clip-512-normalized --algorithm epzero
 ./export_results.sh && ./plot.sh --dataset laion-clip-512-normalized
@@ -25,6 +29,8 @@ Track the [upstream submission](https://github.com/vector-index-bench/vibe/pull/
 Runner compatibility tests do not establish an independent performance ranking.
 
 ## On a Slurm cluster
+
+Return to the Epzero root. Review the resources and paths in each batch script for your cluster before submission.
 
 VIBE itself, with its containers, on dedicated Gold 6226 nodes (Cascade Lake, the CPU family of
 VIBE's published results), against hnswlib, Glass, SymphonyQG and the RaBitQ methods, SVS (Vamana,

@@ -2,6 +2,23 @@
 
 Show the localhost production preview of the landing page, benchmarks and blog to the site owner for review before deploying. Keep preview work local until approved.
 
+## Local preview
+
+Use the OSS checkout. Install Node.js 22, npm, Ninja, CMake, Go (see [go.mod](../cluster/go.mod)) and the Emscripten SDK version in the [site workflow](../.github/workflows/site.yml). Activate the SDK and start at the repository root in a Bash shell.
+
+```bash
+scripts/build_wasm.sh
+scripts/build_sim_wasm.sh
+cd web
+npm ci
+npm run build
+npm run preview -- --port 4173 --strictPort
+```
+
+Open the [landing page](http://localhost:4173/), [benchmarks](http://localhost:4173/benchmarks) and [blog](http://localhost:4173/blog). Try a phone-sized viewport, keyboard navigation and a CSV download. Stop the preview with Ctrl+C. For model requests and Worker routes use the [local Worker setup](#running-it-locally-the-way-cloudflare-does).
+
+## Production deployment
+
 The site runs on Cloudflare Workers. Every push to `main` that touches the site builds it, runs
 the end-to-end tests, and deploys ([`.github/workflows/site.yml`](../.github/workflows/site.yml)):
 

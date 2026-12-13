@@ -1,43 +1,71 @@
 # Contributing to Epzero
 
-Thanks for helping. Epzero is a vector search engine where every change is measured, so this guide is
-mostly about how to build, test and measure.
+A useful first contribution can be a clearer example, a failing test for a reported bug or a fix to an integration. Start by [running your first search](docs/quickstart.md).
 
-## Layout
+## Your first pull request
 
-| Directory | What's there |
-|---|---|
-| `engine/` | The C++20 library (`src/`, public headers in `include/epzero/`), its tests, benchmarks, fuzzers, the Python package (`python/`) and the WebAssembly bindings |
-| `bench/` | Comparisons with other libraries (`compete.py`), the scoreboard generator and every measured result |
-| `cluster/` | The Go router for the replicated cluster |
-| `web/` | The site, epzero.dev |
-| `docs/` | The performance log, the scoreboard, guides and design notes |
+1. Pick one problem. For a change to a public API or file format, discuss compatibility in an issue first.
+2. Fork [Epzero](https://github.com/Lazeeez/Epzero), clone your fork and create a branch with `git switch -c improve-quickstart`. Choose a branch name that describes your change.
+3. Reproduce the problem. Make the smallest useful change and run the relevant checks below.
+4. Review `git diff` and `git diff --check`. Stage the intended files by name. Keep local builds, data and credentials out of the commit.
+5. Push the branch to your fork. Open a pull request against `main` with the problem, the result and the commands you ran.
+
+See [how Epzero fits together](docs/architecture.md) for the repository map.
 
 ## Build and test
 
-Linux, macOS or WSL2 with CMake 3.20+ and GCC 13+ or Clang 17+, or Windows with Visual Studio 2022.
+Run commands from the repository root. Documentation-only edits can be checked by following links and running the changed examples in a [fresh environment](docs/quickstart.md#create-an-environment).
 
-```bash
-cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-ctest --test-dir build --output-on-failure
+| Change | First check |
+| --- | --- |
+| Python API or adapter | Install from your checkout and run the Python tests below. |
+| C++ engine or bindings | Run the native tests, sanitizers and affected Python tests. |
+| Search or build performance | Compare against a baseline at equal recall using the [benchmark guide](BENCHMARKS.md). |
+| Storage or migrations | Review [file-format compatibility](docs/file-format.md) and test old snapshots and recovery. |
+| Website | Build the [local preview](web/DEPLOY.md#local-preview) and test the changed routes. |
 
-pip install "./engine[test]"          # the Python package with LangChain, LlamaIndex and Haystack
-pytest -q engine/python/tests
+### Python
+
+Use a clean environment with a supported CPython version, CMake, Ninja and a C++20 compiler. Build the checkout so the tests exercise your changes. A native source change requires reinstalling the package.
+
+```sh
+python -m pip install "./engine[test]"
+python -m pip check
+python -m pytest -q engine/python/tests/test_epzero.py
+python -m pytest -q engine/python/tests
 ```
 
-Before a pull request touching the engine, also run the sanitizers (Clang):
+The first test command checks the core Python API. The second includes adapters and persistence. Report any skipped integrations.
 
-```bash
-cmake -S engine -B build-asan -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DEPZERO_SANITIZE=address,undefined
-cmake -S engine -B build-tsan -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DEPZERO_SANITIZE=thread
+### Native engine
+
+Use CMake 3.20+ and Ninja. On Linux, WSL2 or macOS use GCC 13+ or Clang 17+. On Windows use a Visual Studio 2022 developer shell.
+
+```sh
+cmake -S engine -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/native
+ctest --test-dir build/native --output-on-failure
+```
+
+### Sanitizers
+
+Run the two Clang builds separately on Linux for engine changes.
+
+```sh
+cmake -S engine -B build/asan -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DEPZERO_SANITIZE=address,undefined
+cmake --build build/asan
+ctest --test-dir build/asan --output-on-failure
+
+cmake -S engine -B build/tsan -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DEPZERO_SANITIZE=thread
+cmake --build build/tsan
+ctest --test-dir build/tsan --output-on-failure
 ```
 
 Code that reads files (snapshots, the write-ahead log, metadata, the text index) has libFuzzer targets:
 `-DEPZERO_BUILD_FUZZ=ON`, then `build/fuzz_<target>` for `snapshot`, `graph`, `wal`, `text` or
 `metadata`. A crash it finds goes into `engine/fuzz/regressions/` with the fix.
 
-### Validate a Python source release
+## Validate a Python source release
 
 A successful build from the checkout does not establish that the source distribution contains
 everything a user needs. The wheels workflow separately verifies the source archive, installs
@@ -49,6 +77,7 @@ For a local candidate, use Python 3.11+ for the archive verifier (the library's 
 versions remain those listed in `engine/pyproject.toml`):
 
 ```bash
+python -m pip install build
 python -m build --sdist --outdir dist engine
 python scripts/verify_sdist.py dist/epzero-VERSION.tar.gz build/verified-source --tag vVERSION
 python -m pip install "dist/epzero-VERSION.tar.gz[test]"
@@ -67,13 +96,13 @@ A local Linux check does not replace the supported OS/architecture/Python wheel 
 No release is published by these local commands. Creating a version tag triggers the existing
 publication workflow; its tag must match the source-distribution version exactly.
 
-## Performance changes: measure, and keep only gains
+## Measure performance changes
 
 A change meant to make Epzero faster comes with a measurement, and so does any change to the search or
 build path:
 
 1. Build the baseline and your change side by side, and run them alternately on the same machine (at least
-   two rounds each). `engine/bench/bench_recall` reports recall, queries per second and distances per query
+   two rounds each). `build/native/bench_recall` reports recall, queries per second and distances per query
    at each `ef`; `bench/compete.py` compares against other libraries.
 2. Report recall and speed at equal recall, both before and after. A gain smaller than the spread between
    rounds isn't a gain.

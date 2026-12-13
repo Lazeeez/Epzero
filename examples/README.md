@@ -1,6 +1,20 @@
-# Examples
+# Epzero notebooks
 
-Notebooks that run as they are (executed before they were committed, outputs included):
+[Documentation](../docs/README.md) · [Quickstart without Jupyter](../docs/quickstart.md) · [Python recipes](../docs/python-recipes.md)
+
+## Run your first notebook
+
+1. [Create an environment and install OSS 1.3.0](../docs/quickstart.md). Keep OSS and Pro in separate environments.
+2. From the repository root, run the commands below. For the first notebook alone, you can omit the second install command.
+3. Open `01_quickstart.ipynb`, select the kernel for that environment, then restart the kernel and run all cells. Check `epzero.__version__` if you see unexpected results.
+
+```sh
+python -m pip install jupyterlab
+python -m pip install "epzero[langchain,llamaindex,haystack]==1.3.0" sentence-transformers
+python -m jupyter lab examples/
+```
+
+## Choose an example
 
 | Notebook | What it shows |
 |---|---|
@@ -9,10 +23,4 @@ Notebooks that run as they are (executed before they were committed, outputs inc
 | [`03_llamaindex_and_haystack.ipynb`](03_llamaindex_and_haystack.ipynb) | The same corpus through LlamaIndex (`VectorStoreIndex` with filters) and a Haystack pipeline |
 | [`04_retrieval_evaluation.ipynb`](04_retrieval_evaluation.ipynb) | `epzero.ir` on BEIR SciFact: keyword, dense and hybrid runs scored with nDCG@10, MAP and recall as trec_eval does, per-query comparison, a TREC run file, and a collection that changes |
 
-```bash
-pip install "epzero[langchain,llamaindex,haystack]" sentence-transformers jupyter
-jupyter lab examples/
-```
-
-The second, third and fourth download `all-MiniLM-L6-v2` (about 90 MB) on first use; the fourth also
-downloads SciFact (3 MB) and embeds it, about two minutes on a private system CPU.
+The first notebook uses synthetic vectors. The other three download `all-MiniLM-L6-v2` (about 90 MB) on first use. The evaluation also downloads SciFact (about 3 MB) and embeds the corpus. Allow extra time on CPU. For measured release performance, see the [benchmark tables](../BENCHMARKS.md).

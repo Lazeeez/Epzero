@@ -1,5 +1,7 @@
 # Deploying and upgrading a local Collection
 
+[Documentation](README.md) · [Quickstart](quickstart.md) · [Known limitations](limitations.md)
+
 Epzero supports an embedded document collection, a snapshot CLI and a local REST server. The
 document write and upgrade behavior described here applies to OSS 1.3.0.
 

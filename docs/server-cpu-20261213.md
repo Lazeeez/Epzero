@@ -1,5 +1,7 @@
 # CPU search on Intel Xeon Gold 6226 · 13 December 2026
 
+[Documentation](README.md) · [Quickstart](quickstart.md) · [Known limitations](limitations.md)
+
 We measured OSS 1.3.0 and Pro 1.4.0 on Intel Xeon Gold 6226 with one search thread. Each number is median batch QPS across three builds. Each build had to reach at least 95% recall. A dash means fewer than three builds qualified. Bold marks the highest observed median.
 
 | Dataset | k | OSS auto | Pro auto | Pro SAH4-half | Glass | Glass SQ4 | hnswlib | FAISS HNSW |
