@@ -5,11 +5,13 @@ including out-of-distribution queries (text searching images, for example). `epz
 in its format: the adapter (`module.py`), the parameter grid (`config.yml`) and the container
 (`image.def`, pinned to a released version).
 
-The adapter pins OSS 1.3.0 and builds each index with `epzero.build`. Small datasets below
+The adapter pins OSS 1.3.1 and builds each index with `epzero.build`. Small datasets below
 1,000 rows use full precision. For larger datasets, check the recorded `epzero_plan` for the
 chosen representation. VIBE sweeps the search beam width. For out-of-distribution datasets,
 `fit_ood` samples up to 1,000 learning queries with a fixed seed and enables `check_walk` when
 samples are available. Builds and searches use one thread.
+
+The [release measurements](../BENCHMARKS.md) use the earlier OSS 1.3.0 wheel. Keep new 1.3.1 runs separate when reporting results.
 
 ## Running it
 

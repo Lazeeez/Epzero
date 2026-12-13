@@ -2,6 +2,8 @@
 // previews. One list: the build writes it into every page's static HTML (vite.config.ts), so
 // crawlers see it without running the app, and the app keeps the live document in step with it.
 
+import { OSS_VERSION, PRO_VERSION } from "./releases";
+
 export const SITE = "https://epzero.dev/";
 
 export interface Page {
@@ -34,7 +36,7 @@ export const PAGES = {
     path: "download",
     title: "Download Epzero: pip install epzero",
     description:
-      "Install Epzero OSS 1.3.0 for Python, run your first vector search and compare the embedded CPU library with Epzero Pro 1.4.0.",
+      `Install Epzero OSS ${OSS_VERSION} for Python, run your first vector search and compare the embedded CPU library with Epzero Pro ${PRO_VERSION}.`,
     heading: "pip install epzero, and it configures itself.",
   },
   play: {

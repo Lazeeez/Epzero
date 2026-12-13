@@ -1,4 +1,6 @@
-export const install = 'python -m pip install "epzero==1.3.0" numpy';
+import { OSS_VERSION } from "./releases";
+
+export const install = `python -m pip install "epzero==${OSS_VERSION}"`;
 export const steps = [
   {
     title: "Prepare vectors",

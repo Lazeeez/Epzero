@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { OSS_VERSION } from "../../lib/releases";
   import { reveal } from "../../lib/reveal";
   import { router } from "../../lib/router.svelte";
   import { install, steps, program } from "../../lib/quickstart";
@@ -19,7 +20,7 @@
 
 <section class="section container" id="start" aria-labelledby="product-title">
   <div use:reveal>
-    <p class="eyebrow">04 &nbsp; / &nbsp; Epzero OSS 1.3.0 · MIT</p>
+    <p class="eyebrow">04 &nbsp; / &nbsp; Epzero OSS {OSS_VERSION} · MIT</p>
     <h2 class="section-title" id="product-title">Your first search in Python.</h2>
     <p class="section-lede">Start in a clean Python environment. The embedded CPU library runs in the same process as your application. No account or server setup required.</p>
     <div class="install">

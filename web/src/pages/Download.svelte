@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { OSS_VERSION, PRO_VERSION } from "../lib/releases";
   import { highlight } from "../lib/highlight";
   import { reveal } from "../lib/reveal";
   import { router } from "../lib/router.svelte";
@@ -216,14 +217,18 @@ pipeline.run({"retriever": {"query_embedding": embedding,
     {
       id: "cli",
       name: "Local CLI",
-      since: "1.0",
-      note: "Run in a shell with documents.jsonl and updates.jsonl containing two-dimensional vectors. Use a fresh folder for this example.",
-      code: `epzero-collection build ./documents documents.jsonl --metric cosine
-epzero-collection query ./documents --vector '[1,0]' --k 5
-epzero-collection query ./documents --mode keyword --text 'saving documents' --k 5
-epzero-collection upsert ./documents updates.jsonl
-epzero-collection compact ./documents --shrink-capacity --threads 1
-epzero-collection prune ./documents --keep 2`,
+      since: "1.3",
+      note: "Run in Bash from an empty directory. Check two records before building, then send a query vector through standard input.",
+      code: `epzero-collection --version
+cat > documents.jsonl <<'JSONL'
+{"id":"guide","vector":[1,0],"text":"Getting started"}
+{"id":"backup","vector":[0,1],"text":"Saving your documents"}
+JSONL
+
+epzero-collection validate documents.jsonl --dimensions 2
+epzero-collection build ./documents documents.jsonl --metric cosine
+echo '[1,0]' | epzero-collection query ./documents --vector - --k 1
+epzero-collection query ./documents --mode keyword --text 'saving documents' --k 1`,
     },
   ];
 
@@ -271,11 +276,12 @@ epzero-collection prune ./documents --keep 2`,
     </div>
     {#if copyError === "install"}<p role="status">Select the install command above to copy it manually.</p>{/if}
     <p class="release">
-      <span class="tag next">1.3.0</span> on
+      <span class="tag next">{OSS_VERSION}</span> on
       <a href="https://pypi.org/project/epzero/" target="_blank" rel="noopener noreferrer">PyPI</a>
       and
       <a href="https://github.com/Lazeeez/Epzero" target="_blank" rel="noopener noreferrer">GitHub</a>
-      for Linux, macOS and Windows. The <span class="tag next">1.3</span> tags mark new features. Back up your closed collection before upgrading.
+      for Linux, macOS and Windows. Check your installation with <code>epzero-collection --version</code>.
+      <a href={`https://github.com/Lazeeez/Epzero/blob/v${OSS_VERSION}/docs/quickstart.md`} target="_blank" rel="noopener noreferrer">Installation guide ↗</a>
     </p>
   </header>
 
@@ -336,7 +342,7 @@ epzero-collection prune ./documents --keep 2`,
     </p>
     <div class="editions">
       <article class="card edition" use:reveal use:spotlight>
-        <span class="tag now">Open Source · MIT · 1.3.0</span>
+        <span class="tag now">Open Source · MIT · {OSS_VERSION}</span>
         <h3>Epzero</h3>
         <p>
           Start here for local search, filters and persistent collections. Combine text and vector search,
@@ -350,7 +356,7 @@ epzero-collection prune ./documents --keep 2`,
         <p class="edition-meta"><code>pip install epzero</code> · MIT licensed</p>
       </article>
       <article class="card edition pro" use:reveal={0.08} use:spotlight>
-        <span class="tag next">1.4.0 · Stable CPU library</span>
+        <span class="tag next">{PRO_VERSION} · Stable CPU library</span>
         <h3>Epzero Pro</h3>
         <p>
           Choose Pro if you need to train 4-bit search codes on both queries and records (SAH-SQ4),

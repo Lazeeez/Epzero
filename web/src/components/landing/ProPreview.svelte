@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { PRO_VERSION } from "../../lib/releases";
   import { reveal } from "../../lib/reveal";
   import { router } from "../../lib/router.svelte";
   import PayloadCalculator from "../PayloadCalculator.svelte";
@@ -26,7 +27,7 @@
 <section class="pro section" id="pro" aria-labelledby="pro-title">
   <div class="container">
     <div use:reveal>
-      <p class="eyebrow">05 &nbsp; / &nbsp; Epzero Pro 1.4.0</p>
+      <p class="eyebrow">05 &nbsp; / &nbsp; Epzero Pro {PRO_VERSION}</p>
       <h2 id="pro-title" class="section-title">When your vectors outgrow memory.</h2>
       <p class="section-lede">Start with OSS for local search, filters and persistent collections. Consider the separately licensed Pro edition if you need query-aware 4-bit compression (SAH-SQ4) or want to keep full vectors on disk for reranking.</p>
       {#each pillars as item}

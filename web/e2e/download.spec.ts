@@ -34,16 +34,24 @@ test("download page: reached from the header, code for every workflow, copyable"
   await page.getByRole("tab", { name: /Local CLI/ }).click();
   await expect(page.getByRole("tabpanel")).toContainText("epzero-collection build");
 
+  await expect(page.getByRole("tabpanel")).toContainText("epzero-collection validate documents.jsonl --dimensions 2");
+  await expect(page.getByRole("tabpanel")).toContainText("--vector - --k 1");
+  await expect(page.getByRole("link", { name: /Installation guide/ })).toHaveAttribute("href", /v1\.3\.1\/docs\/quickstart\.md$/);
+  const metadata = await page.locator('script[type="application/ld+json"]').first().textContent();
+  expect(JSON.parse(metadata!)["@graph"]).toContainEqual(
+    expect.objectContaining({ "@type": "WebApplication", softwareVersion: "1.3.1" }),
+  );
+
   // Copying the install command (Chromium grants clipboard access to tests).
   if (browserName === "chromium") {
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
     await page.getByRole("button", { name: "Copy the install command" }).click();
     await expect(page.getByRole("button", { name: "Copy the install command" })).toHaveText("Copied");
-    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('python -m pip install "epzero==1.3.0" numpy');
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('python -m pip install "epzero==1.3.1"');
   }
 
   await expect(page.locator("#editions")).toContainText("1.4.0");
-  await expect(page.locator("#editions")).toContainText("1.3.0");
+  await expect(page.locator("#editions")).toContainText("1.3.1");
   await expect(page.getByText(/0\.713|1\.3\.1 benchmark/)).toHaveCount(0);
 
   // Phones: nothing scrolls sideways, and the menu leads with Download.
