@@ -21,6 +21,20 @@
   import WhyNot from "../components/try/WhyNot.svelte";
   import type { BlendBase } from "../components/try/BlendBox.svelte";
 
+  let { stage }: { stage: HTMLDivElement } = $props();
+
+  // Only mount the photo engine and WebGL after the visitor chooses the full demo.
+  $effect(() => {
+    void engine.start();
+    void sceneController.attach(stage);
+    sceneController.setMode("explore");
+    return () => sceneController.setMode("hidden");
+  });
+
+  $effect(() => {
+    if (sceneController.ready) sceneController.sync();
+  });
+
   const EF_MAX = 512;
   let ef = $state(64);
   let outcome = $state.raw<SearchOutcome | null>(null);
@@ -35,8 +49,14 @@
 
   const params = new URLSearchParams(location.search);
   const initialText = params.get("q") ?? "";
-  const initialPhoto = params.has("photo") ? Number(params.get("photo")) : null;
-  const initialBlend = params.has("plus") ? { words: params.get("plus")!, mix: Math.min(1, Math.max(0, Number(params.get("mix") ?? 0.5) || 0.5)) } : null;
+  const photo = params.get("photo")?.trim();
+  const initialPhoto = photo && Number.isSafeInteger(Number(photo)) ? Number(photo) : null;
+  // Zero is a valid endpoint of the blend slider. Preserve it in shared searches.
+  const mix = Number(params.get("mix")?.trim() || 0.5);
+  const initialBlend = params.has("plus") ? {
+    words: params.get("plus")!,
+    mix: Number.isFinite(mix) ? Math.min(1, Math.max(0, mix)) : 0.5,
+  } : null;
 
   let searchError = $state("");
 
@@ -119,7 +139,7 @@
         (vector) => search({ kind: "vector", source: "text", text: initialText, vector }),
         () => surprise(),
       );
-    else if (engine.last && engine.last.query.kind === "vector") search(engine.last.query); // back from another page
+    else if (engine.last?.query.kind === "vector" && !engine.last.query.preview) search(engine.last.query); // local image URLs expire on navigation
     else surprise();
   });
 
@@ -235,7 +255,7 @@
     if (freeLook.on) tuneOpen = false;
   });
   $effect(() => () => void (freeLook.on = false)); // leaving the page ends it
-  // The category filter belongs to this page: other pages (the live hero, the game) search everything.
+  // The category filter belongs to this page: the game searches everything.
   $effect(() => () => {
     if (engine.filter) engine.setFilter([]).catch(() => {});
   });

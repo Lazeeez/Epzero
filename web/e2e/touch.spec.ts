@@ -13,6 +13,7 @@ test("touch: tap a star for its photo card, search from it, hide and show the pa
   page.on("pageerror", (error) => errors.push(error.message));
 
   await page.goto("try");
+  await page.getByRole("button", { name: /Load photo index/ }).click();
   const panel = page.getByRole("complementary", { name: "Search" });
   await expect(panel.locator(".result")).toHaveCount(12, { timeout: 150_000 });
 

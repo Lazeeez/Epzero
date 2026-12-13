@@ -2,8 +2,8 @@ import { expect, test } from "@playwright/test";
 
 const shots = process.env.SCREENSHOT_DIR;
 
-test("landing page: live hero, and the HNSW explainer runs real searches", async ({ page }) => {
-  test.setTimeout(300_000); // builds the 29,825-photo index twice with screenshots on
+test("landing page: interactive graph, and the HNSW explainer runs real searches", async ({ page }) => {
+  test.setTimeout(300_000);
   const errors: string[] = [];
   // A photo since deleted from Flickr 404s, and so does the deliberate visit to a page that doesn't
   // exist (production answers it with a real 404 status); the browser logs both.
@@ -18,17 +18,19 @@ test("landing page: live hero, and the HNSW explainer runs real searches", async
   await expect(page.getByRole("heading", { level: 1 })).toContainText("A vector database");
   await expect(page).toHaveTitle(/Epzero/);
 
-  // The engine builds behind the hero and starts answering live queries.
-  await expect(page.locator(".telemetry")).toContainText(/Index (ready|built)/, { timeout: 150_000 });
-  await expect(page.getByRole("complementary", { name: "Live query" })).toBeVisible({ timeout: 15_000 });
+  const live = page.getByRole("complementary", {name:"Live query"});
+  await expect(live).toContainText("match an exact scan", { timeout: 90_000 });
+  await page.getByRole("button", { name: /Pause demo/ }).click();
+  const previous = await live.locator(".tag").innerText();
+  await page.getByRole("button", { name: /Next query/ }).click();
+  await expect(live.locator(".tag")).not.toHaveText(previous);
+  await page.getByRole("button", {name:/Resume demo/}).click();
   if (shots) {
     await page.waitForTimeout(2500);
     await page.screenshot({ path: `${shots}/home-hero.png` });
   }
 
-  // The live comparison in "The problem" uses a measured query.
-  await page.locator("#problem").scrollIntoViewIfNeeded();
-  await expect(page.locator("#problem .facts")).toContainText("Faster");
+  await page.getByRole("button", { name: /Start walkthrough/ }).click();
 
   // Scrollytelling: each step morphs the toy index; the last step takes clicks.
   const how = page.locator("#how");
@@ -37,6 +39,9 @@ test("landing page: live hero, and the HNSW explainer runs real searches", async
   await expect(readout).toContainText("layers", { timeout: 20_000 });
   const steps = how.locator(".step");
   await expect(steps).toHaveCount(6);
+  await expect(how.locator(".trace-note")).toHaveCount(6);
+  await expect(how.locator(".trace-note").first()).toContainText("29,825 photos");
+  await expect(how.locator(".trace-note").last()).toContainText("distinct photos");
   for (let i = 0; i < 5; i++) {
     await steps.nth(i).evaluate((el) => el.scrollIntoView({ block: "center" }));
     await expect(steps.nth(i)).toHaveClass(/active/);
@@ -77,7 +82,7 @@ test("landing page: live hero, and the HNSW explainer runs real searches", async
   await expect(page).toHaveTitle(/Page not found/);
   await page.getByRole("link", { name: "Go to the home page" }).click();
   await expect(page.getByRole("heading", { level: 1 })).toContainText("A vector database");
-  await expect(page.locator(".telemetry")).toContainText(/Index (ready|built)/, { timeout: 150_000 });
+  await expect(page.getByRole("button", { name: /Next query/ })).toBeVisible();
 
   // Navigating by the nav bar is client-side (the engine survives).
   await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Benchmarks" }).click();
@@ -86,16 +91,31 @@ test("landing page: live hero, and the HNSW explainer runs real searches", async
 
   if (shots) {
     await page.goto("./");
-    await expect(page.locator(".telemetry")).toContainText(/Index (ready|built)/, { timeout: 150_000 });
+    await expect(page.getByRole("button", { name: /Next query/ })).toBeVisible();
     await page.getByRole("button", { name: "Switch to light theme" }).click();
     await page.waitForTimeout(3000);
     await page.screenshot({ path: `${shots}/home-light.png` });
     await page.setViewportSize({ width: 390, height: 844 });
     await page.waitForTimeout(1200);
     await page.screenshot({ path: `${shots}/home-mobile.png` });
+    await page.getByRole("button", { name: /Start walkthrough/ }).click();
     await page.locator("#how .step").nth(3).evaluate((el) => el.scrollIntoView({ block: "end" }));
     await page.waitForTimeout(2500);
     await page.screenshot({ path: `${shots}/home-how-mobile.png` });
   }
   expect(errors).toEqual([]);
+});
+
+test("the live graph pauses on request and offscreen", async ({ page }) => {
+  await page.goto("./");
+  const controls = page.locator(".demo-controls");
+  await expect(controls).toHaveAttribute("data-running", "true");
+  await page.getByRole("button", { name: /Pause demo/ }).click();
+  await expect(controls).toHaveAttribute("data-running", "false");
+  await page.getByRole("button", { name: /Resume demo/ }).click();
+  await expect(controls).toHaveAttribute("data-running", "true");
+  await page.locator("#how").scrollIntoViewIfNeeded();
+  await expect(controls).toHaveAttribute("data-running", "false");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await expect(controls).toHaveAttribute("data-running", "true");
 });

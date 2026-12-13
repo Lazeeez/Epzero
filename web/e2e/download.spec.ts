@@ -39,7 +39,7 @@ test("download page: reached from the header, code for every workflow, copyable"
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
     await page.getByRole("button", { name: "Copy the install command" }).click();
     await expect(page.getByRole("button", { name: "Copy the install command" })).toHaveText("Copied");
-    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("pip install epzero");
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('python -m pip install "epzero==1.3.0" numpy');
   }
 
   await expect(page.locator("#editions")).toContainText("1.4.0");
@@ -52,4 +52,17 @@ test("download page: reached from the header, code for every workflow, copyable"
   await page.getByRole("button", { name: "Open the menu" }).click();
   await expect(page.locator(".menu .menu-cta")).toContainText("Download Epzero");
   expect(errors).toEqual([]);
+});
+
+test("the first search is self-contained and copy failures have a fallback", async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, "clipboard", { value: undefined }));
+  await page.goto("download#code-title");
+  const panel = page.getByRole("tabpanel");
+  await expect(panel).toBeInViewport();
+  await expect(panel).toContainText("queries = rng.standard_normal");
+  await expect(panel).toContainText("print(labels[0])");
+  await panel.getByRole("button", { name: "Copy this example" }).click();
+  await expect(panel.getByRole("status")).toContainText("copy it manually");
+  await page.getByRole("tab", { name: /Keep it accurate/ }).click();
+  await expect(panel).toContainText('report["actions"]');
 });

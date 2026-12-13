@@ -34,7 +34,7 @@ export const PAGES = {
     path: "download",
     title: "Download Epzero: pip install epzero",
     description:
-      "Install Epzero from Python: it configures itself, keeps itself accurate as data changes, filters metadata, and plugs into LangChain, LlamaIndex and Haystack.",
+      "Install Epzero OSS 1.3.0 for Python, run your first vector search and compare the embedded CPU library with Epzero Pro 1.4.0.",
     heading: "pip install epzero, and it configures itself.",
   },
   play: {
@@ -62,7 +62,7 @@ export const PAGES = {
     path: "blog",
     title: "Vector search is a memory problem · Epzero",
     description:
-      "How to compare memory and search effort for vector indexes using current CPU measurements.",
+      "Estimate vector storage, explore how throughput varies across index builds and reproduce Epzero’s CPU benchmark summaries from the raw measurements.",
     heading: "Vector search is a memory problem",
   },
   notfound: {

@@ -17,6 +17,7 @@ test("searches 29,825 photos by text, photo and camera, with the debugger and ra
 
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("try");
+  await page.getByRole("button", { name: /Load photo index/ }).click();
   const panel = page.getByRole("complementary", { name: "Search" });
   const results = panel.locator(".result");
 
@@ -33,9 +34,10 @@ test("searches 29,825 photos by text, photo and camera, with the debugger and ra
 
   // Text search: the in-browser CLIP text encoder lands in the same space as the photo embeddings.
   const input = panel.getByRole("searchbox", { name: "Describe a photo to search for" });
-  await expect(input).toHaveAttribute("data-model", "ready", { timeout: 120_000 });
+  await expect(input).toHaveAttribute("data-model", "idle");
   await input.fill("a red apple");
   await input.press("Enter");
+  await expect(input).toHaveAttribute("data-model", "ready", { timeout: 120_000 });
   await expect(panel.locator(".results h2")).toContainText("a red apple");
   const captions = await panel.locator(".caption > span:first-child").allTextContents();
   expect(captions.filter((c) => /apple/i.test(c)).length).toBeGreaterThanOrEqual(4);
@@ -259,4 +261,12 @@ test("searches 29,825 photos by text, photo and camera, with the debugger and ra
     await page.screenshot({ path: `${shots}/try-mobile.png` });
   }
   expect(errors).toEqual([]);
+});
+
+test("a shared photo-only blend keeps its zero word weight", async ({ page }) => {
+  await page.goto("try?photo=24&plus=in+the+snow&mix=0.00");
+  await page.getByRole("button", { name: /Load photo index/ }).click();
+  await expect(page.getByRole("slider", { name: /Balance between the photo and the words/ })).toHaveValue("0");
+  await expect(page.locator(".results h2")).toContainText("in the snow", { timeout: 90_000 });
+  expect(new URL(page.url()).searchParams.get("mix")).toBe("0.00");
 });

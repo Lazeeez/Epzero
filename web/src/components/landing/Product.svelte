@@ -1,193 +1,74 @@
 <script lang="ts">
-  import { router } from "../../lib/router.svelte";
   import { reveal } from "../../lib/reveal";
-  import { spotlight } from "../../lib/spotlight";
-
-  const tiles = [
-    {
-      kicker: "Configures & heals itself",
-      since: "1.3.0",
-      title: "Presets, auto-tuning & auto_maintain()",
-      text: "epzero.build picks SQ8, rotated/auto 4-bit or compressed 4-bit RaBitQ with fast / streaming / high_recall presets, rescues shifted queries online (auto_shift_fallback), and repairs drift or churn via epzero.auto_maintain().",
-      figure: "Inspect the saved plan and validate on held-out queries",
-    },
-    {
-      kicker: "Multi-modal & GPU",
-      since: "1.3.0",
-      title: "Dense, sparse, ColBERT, binary & CUDA",
-      text: "Native SparseIndex (Block-Max WAND), MultiVectorIndex (ColBERT MaxSim), 32× BinaryIndex, TextIndex v2 (Unicode/CJK/phrases/fuzzy), Metadata v2 + payload links, plus CUDA GpuIndex, SQ8 + on-GPU rerank GpuHnswIndex & MultiGpuHnswIndex.",
-      figure: "One C++20 engine for dense, hybrid, late-interaction & GPU",
-    },
-    {
-      kicker: "Plugs in & serves",
-      since: "1.3.0",
-      title: "WAL collections, cluster & frameworks",
-      text: "Crash-safe multi-modal Collection.open() with WAL group commit, epzero-serve HTTP/REST (OpenAPI 3.0), TLS/quorum-replicated cluster (dense + sidecars), epzero.ir TREC evaluation, and LangChain, LlamaIndex and Haystack stores.",
-      figure: "Evaluate ranked results with your own relevance judgments",
-    },
-  ];
+  import { router } from "../../lib/router.svelte";
+  import { install, steps, program } from "../../lib/quickstart";
+  let active = $state(0);
+  let copied = $state("");
+  let manual = $state("");
+  async function copy(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = text;
+      manual = "";
+    } catch {
+      manual = text;
+      copied = "";
+    }
+  }
 </script>
 
-<section class="product section" aria-labelledby="product-title">
-  <div class="container">
-    <header use:reveal>
-      <p class="eyebrow">Built to be used</p>
-      <h2 id="product-title" class="section-title">Fast is the start. It also runs itself.</h2>
-      <p class="section-lede">
-        The same engine is a Python package: it configures itself for your data and machine, keeps itself accurate as the data changes, and
-        drops into the frameworks you already use.
-      </p>
-    </header>
-
-    <div class="grid">
-      {#each tiles as tile, i (tile.kicker)}
-        <article class="card tile" use:reveal={i * 0.08} use:spotlight>
-          <span class="kicker">{tile.kicker} <em class:next={tile.since.startsWith("1.3")}>{tile.since}</em></span>
-          <h3>{tile.title}</h3>
-          <p>{tile.text}</p>
-          <p class="figure num">{tile.figure}</p>
-        </article>
-      {/each}
-      <article class="card tile install" use:reveal={0.24} use:spotlight>
-        <div>
-          <span class="kicker">Open Source (MIT) · Linux · macOS · Windows · Python 3.10–3.13</span>
-          <code><span aria-hidden="true">$ </span>pip install epzero</code>
-          <p class="pro-note">Need <strong>SAH-SQ4</strong>, disk-tiered <code>v7 mmap</code> + crash-safe <code>MmapOverlay</code> (embedded &amp; cluster), or GPU SAH-SQ4? <a href="#pro">Explore Epzero Pro 1.4.0 →</a></p>
-        </div>
-        <a class="btn btn-primary" href={router.href("download")}>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 19h14" /></svg>
-          Download and examples
-        </a>
-      </article>
+<section class="section container" id="start" aria-labelledby="product-title">
+  <div use:reveal>
+    <p class="eyebrow">04 &nbsp; / &nbsp; Epzero OSS 1.3.0 · MIT</p>
+    <h2 class="section-title" id="product-title">Your first search in Python.</h2>
+    <p class="section-lede">Start in a clean Python environment. The embedded CPU library runs in the same process as your application. No account or server setup required.</p>
+    <div class="install">
+      <code>{install}</code>
+      <button onclick={() => copy(install)}>{copied === install ? "Copied ✓" : "Copy install"}</button>
     </div>
+    <div class="steps" role="group" aria-label="Python example">
+      {#each steps as step,i}
+        <button aria-pressed={active === i} onclick={() => active = i}>
+          <span>0{i+1}</span>{step.title}
+        </button>
+        {#if active === i}<p>{step.text}</p>{/if}
+      {/each}
+    </div>
+    <a href={router.href("download", "#code-title")}>See more examples and installation options →</a>
   </div>
+  <div class="editor card">
+    <header>search.py <button onclick={() => copy(program)}>{copied === program ? "Copied ✓" : "Copy Python"}</button></header>
+    <pre aria-label="Python sample"><code>{#each steps as step,i}<span class:active={active === i}>{step.code}</span>{/each}</code></pre>
+    <footer>Output &nbsp; / &nbsp; Ten neighbour IDs for the first query</footer>
+  </div>
+  {#if manual}
+    <label>Copy the selected text<textarea readonly value={manual} onfocus={e => e.currentTarget.select()}></textarea></label>
+  {/if}
 </section>
 
 <style>
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 16px;
-    margin-top: 56px;
-  }
-  .tile {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    padding: 26px;
-    background: color-mix(in srgb, var(--surface-solid) 72%, transparent);
-    transition: border-color 0.3s;
-  }
-  .tile:hover {
-    border-color: var(--border-strong);
-  }
-  .kicker {
-    color: var(--accent-strong);
-    font: 600 12px var(--mono);
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-  }
-  .kicker em {
-    margin-left: 6px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    font-style: normal;
-    color: var(--text-2);
-    background: color-mix(in srgb, var(--text-2) 12%, transparent);
-  }
-  .kicker em.next {
-    color: var(--accent-strong);
-    background: color-mix(in srgb, var(--accent) 16%, transparent);
-  }
-  h3 {
-    font-size: 22px;
-    line-height: 1.2;
-  }
-  .tile p {
-    margin: 0;
-    color: var(--text-2);
-    font-size: 14.5px;
-    line-height: 1.65;
-  }
-  .tile .figure {
-    margin-top: auto;
-    padding-top: 12px;
-    border-top: 1px solid var(--border);
-    color: var(--text);
-    font: 500 12.5px/1.5 var(--mono);
-  }
-  .install {
-    grid-column: 1 / -1;
-    flex-direction: row;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 18px 28px;
-  }
-  .install div {
-    display: grid;
-    gap: 8px;
-    flex: 1 1 360px;
-    min-width: 0;
-  }
-  .install code {
-    padding: 0;
-    border: 0;
-    background: none;
-    color: var(--text);
-    font: 500 clamp(20px, 2.4vw, 26px) var(--mono);
-  }
-  .install code span {
-    margin-right: 0.4ch;
-    color: var(--muted);
-  }
-  .pro-note {
-    margin: 2px 0 0;
-    color: var(--text-2);
-    font-size: 13.5px;
-    line-height: 1.5;
-  }
-  .pro-note a {
-    color: var(--accent-strong);
-    font-weight: 500;
-  }
-  .pro-note a:hover {
-    text-decoration: underline;
-  }
-  .install .btn {
-    flex: 0 0 auto;
-  }
-  .install .btn svg {
-    width: 17px;
-    height: 17px;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 2.2;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-  }
-  @media (max-width: 1020px) {
-    .grid {
-      gap: 14px;
-      margin-top: 36px;
-    }
-    .tile {
-      padding: 20px;
-    }
-  }
-  @media (max-width: 860px) {
-    .grid {
-      grid-template-columns: 1fr;
-    }
-    .install {
-      flex-direction: column;
-      align-items: stretch;
-    }
-    .install div {
-      flex: none;
-    }
-    .install .btn {
-      width: 100%;
-    }
-  }
+  pre code { padding: 0; border: 0; background: transparent; }
+  section { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.05fr); gap: clamp(28px,5vw,72px); align-items: center; }
+  .section-title { max-width: 14ch; }
+  .install,header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .install { margin: 25px 0; background: var(--surface-solid); padding: 12px 16px; border: 1px solid var(--border-strong); border-radius: 12px; }
+  .install code { overflow-wrap: anywhere; font-size: 13px; }
+  button,a { color: var(--accent-strong); font: 520 14px var(--font); }
+  button { border: none; background: transparent; cursor: pointer; padding: 6px 0; }
+  header button:hover,.install button:hover,a:hover { text-decoration: underline; text-underline-offset: 4px; }
+  .steps { margin-bottom: 22px; }
+  .steps button { border-top: 1px solid var(--border-strong); width: 100%; display: flex; gap: 14px; align-items: center; padding: 14px 0; font-size: 19px; text-align: left; color: var(--text-2); }
+  .steps button[aria-pressed="true"],.steps button:hover { color: var(--text); }
+  .steps span { color: var(--accent-strong); font: 13px var(--mono); }
+  .steps p { margin: 0 0 18px 30px; font-size: 15px; color: var(--text-2); }
+  .editor { background: var(--surface-solid); overflow: hidden; box-shadow: var(--shadow); }
+  header,footer { background: var(--surface-2); padding: 12px 20px; font: 13px/1.5 var(--mono); color: var(--text-2); }
+  pre { margin: 0; padding: 15px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre code { font: 14px/1.7 var(--mono); }
+  pre span { display: block; padding: 10px 20px; color: var(--text-2); border-left: 2px solid transparent; transition: background .25s, color .25s; }
+  pre span.active { color: var(--accent-strong); background: var(--accent-wash); border-color: var(--accent); }
+  label { grid-column: 1/-1; }
+  textarea { width: 100%; min-height: 100px; }
+  @media(max-width: 960px) { section { grid-template-columns: minmax(0,1fr); } .section-title { max-width: 100%; } }
+  @media(max-width: 530px) { pre code { font-size: 12px; } pre span { padding-inline: 10px; } }
 </style>

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { imageEncoder, textEncoder } from "../../lib/engine/encoders.svelte";
   import { engine } from "../../lib/engine/engine.svelte";
   import examples from "../../lib/engine/example-queries.json";
@@ -34,6 +34,8 @@
   // Camera
   let video: HTMLVideoElement | undefined = $state();
   let stream = $state.raw<MediaStream | null>(null);
+  let cameraRequest = 0;
+  let disposed = false;
   let cameraOn = $state(false);
   let hasFrame = $state(false); // the preview is showing frames: until then there is nothing to capture
   let starting = $state(false);
@@ -66,14 +68,6 @@
   }
 
 
-  // Models load once the index is ready: searching needs the index anyway, and loading a 67-89 MB
-  // model at the same time would slow the index's own download on the critical path.
-  $effect(() => {
-    if (engine.status !== "ready") return;
-    if (mode === "text" || mode === "blend") textEncoder.start();
-    else imageEncoder.start();
-  });
-
   // "/" focuses the search box from anywhere on the page.
   $effect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -96,12 +90,12 @@
   });
 
   async function run(task: () => Promise<Query | null>, live = false) {
-    if (busy) return;
+    if (busy || disabled) return;
     busy = true;
     error = "";
     try {
       const query = await task();
-      if (query) await onsearch(query, { live });
+      if (query && !disposed) await onsearch(query, { live });
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -112,12 +106,12 @@
   // Re-runs the current description, if there is one, so the switch shows its effect at once.
   function toggleHybrid(on: boolean) {
     engine.setHybrid(on);
-    if (text.trim() && textEncoder.status === "ready" && !busy) searchText();
+    if (text.trim() && (textEncoder.status === "ready" || examples.includes(text.trim())) && !busy) searchText();
   }
 
   function searchText(value = text) {
     const trimmed = value.trim();
-    if (!trimmed) return;
+    if (!trimmed || busy || disabled) return;
     text = trimmed;
     saveRecent([trimmed, ...recent.filter((r) => r !== trimmed)].slice(0, 6));
     run(async () => ({ kind: "vector", source: "text", text: trimmed, vector: await textEncoder.encode(trimmed) }));
@@ -126,8 +120,14 @@
   // Camera frames: live mode makes one every few hundred milliseconds. Release old ones, but only
   // once they can no longer be on screen (the results header shows the latest query's frame).
   const frameUrls: string[] = [];
+  onDestroy(() => {
+    disposed = true;
+    if (preview) URL.revokeObjectURL(preview);
+    for (const url of frameUrls) URL.revokeObjectURL(url);
+  });
 
   function searchImage(blob: Blob, source: "photo" | "camera", liveFrame = false) {
+    if (disposed || disabled || busy) return;
     const url = URL.createObjectURL(blob);
     if (source === "photo") {
       if (preview) URL.revokeObjectURL(preview);
@@ -188,6 +188,7 @@
       error = "This browser can't use a camera on this page.";
       return;
     }
+    const request = ++cameraRequest;
     starting = true;
     releaseStream();
     try {
@@ -195,7 +196,7 @@
         audio: false,
         video: { facingMode: { ideal: want }, width: { ideal: 640 }, height: { ideal: 480 } },
       });
-      if (mode !== "camera") {
+      if (disposed || request !== cameraRequest || mode !== "camera") {
         next.getTracks().forEach((t) => t.stop()); // the viewer left the tab while it was starting
         return;
       }
@@ -211,12 +212,13 @@
       });
       stream = next;
       cameraOn = true;
+      imageEncoder.start();
       // Device labels and counts are only available once permission is granted.
       cameraCount = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput").length;
     } catch (e) {
-      error = cameraError(e);
+      if (request === cameraRequest) error = cameraError(e);
     } finally {
-      starting = false;
+      if (request === cameraRequest) starting = false;
     }
   }
 
@@ -237,6 +239,8 @@
   }
 
   function stopCamera() {
+    cameraRequest++;
+    starting = false;
     live = false;
     liveGeneration++;
     clearTimeout(liveTimer);
@@ -259,7 +263,7 @@
 
   async function capture(liveFrame = false) {
     const blob = await grabFrame();
-    if (blob) searchImage(blob, "camera", liveFrame);
+    if (blob && cameraOn && (!liveFrame || live)) searchImage(blob, "camera", liveFrame);
   }
 
   // Live mode: search the camera feed continuously (as fast as the encoder allows). Each start gets
@@ -321,6 +325,9 @@
 
   <div class="panel" id="search-panel" role="tabpanel" aria-labelledby="search-tab-{mode}">
 
+  {#if (mode === "photo" || mode === "camera") && imageEncoder.status === "idle"}
+    <p class="note">Choosing a photo or enabling the camera loads an 89 MB model. Images stay on this device.</p>
+  {/if}
   {#if mode === "text"}
     <form class="field" onsubmit={(e) => (e.preventDefault(), searchText())}>
       <svg class="lead" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
@@ -336,17 +343,20 @@
         autocomplete="off"
         spellcheck="false"
       />
-      {#if busy}<span class="spinner" aria-hidden="true"></span>{:else}<kbd aria-hidden="true">/</kbd>{/if}
+      {#if busy}<span class="spinner" aria-hidden="true"></span>{:else if text.trim()}
+        <button class="submit" type="submit" aria-label="Search description" {disabled}>→</button>
+      {:else}<kbd aria-hidden="true">/</kbd>{/if}
     </form>
     {#if textEncoder.status === "loading"}
-      <!-- Typing works while the model downloads: a search waits for it, and the examples need none. -->
       <div class="model" id="text-model-status" role="status">
         <span class="bar" style:--p={textEncoder.progress}></span>
         <span>
-          {busy ? "Searching as soon as the text model is ready" : "Text model loading: type now, or tap an example"}
+          Searching as soon as the text model is ready
           · {pct(textEncoder.progress)}
         </span>
       </div>
+    {:else if textEncoder.status === "idle"}
+      <p class="note">Examples are ready. Custom text loads a 65 MB model on first search.</p>
     {/if}
     {#if recent.length}
       <div class="chips recent" role="group" aria-label="Recent searches">
@@ -359,7 +369,7 @@
     {/if}
     <div class="chips" role="group" aria-label="Example searches">
       {#each examples as example (example)}
-        <button onclick={() => searchText(example)} disabled={disabled || (textEncoder.status !== "ready" && !textEncoder.presets.has(example))}>{example}</button>
+        <button onclick={() => searchText(example)} disabled={disabled || busy}>{example}</button>
       {/each}
     </div>
     {#if engine.source !== "mine"}
@@ -541,6 +551,15 @@
     border-radius: 14px;
     background: var(--surface-solid);
     transition: border-color 0.2s, box-shadow 0.2s;
+  }
+  .submit {
+    color: var(--page);
+    background: var(--text);
+    border: 0;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    cursor: pointer;
   }
   .field:focus-within {
     border-color: var(--accent);

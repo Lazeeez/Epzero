@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { engine } from "../../lib/engine/engine.svelte";
+  import { agreement, touched } from "../../lib/engine/trace-analysis";
   import type { Trace } from "../../lib/engine/protocol";
   import { reveal } from "../../lib/reveal";
   import { UNSUPPORTED_BROWSER, wasmSimdSupported } from "../../lib/support";
@@ -16,6 +18,29 @@
     { title: "Widen the search at the bottom", stage: { tilt: 1, links: 0.6, focus: null, play: "all", interactive: false } },
     { title: "Your turn", stage: { tilt: 1, links: 0.6, focus: null, play: "all", interactive: true } },
   ];
+
+  // Keep this comparison tied to a single real query, even if the visitor
+  // scrolls back to the hero and the automatic demo resumes.
+  function photoExample() {
+    const { last, source, graph, count, dim } = engine;
+    if (source !== "demo" || last?.query.kind !== "id" || !graph) return null;
+    const t = last.trace;
+    const bottom = t.layer.reduce((n, layer) => n + Number(layer === 0), 0);
+    const upper = t.layer.length - bottom;
+    const topSize = graph.levels.reduce((n, level) => n + Number(level === graph.maxLevel), 0);
+    return {
+      id: last.query.id,
+      notes: [
+        `The live index represents each of its ${count.toLocaleString()} photos with ${dim} numbers. This smaller map uses two.`,
+        `The photo index uses M = ${graph.M}. This map uses M = 6 so you can see the individual links.`,
+        `The photo graph has ${graph.maxLevel + 1} layers. Just ${topSize} of its ${count.toLocaleString()} photos reach the highest layer.`,
+        `The recorded search entered at layer ${t.entryLayer} and made ${upper.toLocaleString()} comparisons above layer zero.`,
+        `On layer zero, the search used a beam width of ${last.ef} and recorded ${bottom.toLocaleString()} comparisons.`,
+        `The search visited ${touched(t).length.toLocaleString()} distinct photos. It returned ${agreement(t)} of the exact top ${t.results.length}. How close can you get on this map?`,
+      ],
+    };
+  }
+  const photo = photoExample();
 
   let active = $state(0);
   let canvas: HTMLCanvasElement | undefined = $state();
@@ -45,19 +70,22 @@
   });
   const currentLayer = $derived(trace && revealed > 0 ? trace.layer[revealed - 1] : (trace?.entryLayer ?? 0));
 
-  // Build the toy index (real engine, a few ms) once the section is near the viewport.
+  // This route is loaded only when the visitor opens the walkthrough.
   $effect(() => {
-    if (!section) return;
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (!entry.isIntersecting) return;
-        observer.disconnect();
-        buildToy().then((g) => (graph = g), () => (failed = true));
-      },
-      { rootMargin: "600px 0px" },
-    );
-    observer.observe(section);
-    return () => observer.disconnect();
+    if (!wasmSimdSupported()) {
+      failed = true;
+      return;
+    }
+    let disposed = false;
+    let owned: ToyGraph | undefined;
+    buildToy().then(g => {
+      if (disposed) g.index.delete();
+      else graph = owned = g;
+    }, () => (failed = true));
+    return () => {
+      disposed = true;
+      owned?.index.delete();
+    };
   });
 
   $effect(() => {
@@ -205,15 +233,21 @@
   }
 </script>
 
-<section class="how section" id="how" bind:this={section} aria-labelledby="how-title">
+<section class="how section" bind:this={section} aria-labelledby="how-title">
+  {#snippet comparison(i: number)}
+    {#if photo}
+      <aside class="trace-note" aria-label={"Photo example, step " + (i + 1)}>
+        <span>Photo search · ID {photo.id}</span>
+        {photo.notes[i]}
+      </aside>
+    {/if}
+  {/snippet}
   <div class="container">
     <header class="intro" use:reveal>
       <p class="eyebrow">How it works</p>
-      <h2 id="how-title" class="section-title">Finding the needle without searching the haystack.</h2>
+      <h2 id="how-title" class="section-title">Follow a search, hop by hop.</h2>
       <p class="section-lede">
-        Epzero implements HNSW, the graph index behind most production vector databases. Follow the steps to build one, then watch a real
-        search run through it. This isn't an animation of the algorithm: it's the Epzero engine, in WebAssembly, indexing
-        {count} points and recording every decision it makes.
+        Build an HNSW graph with {count} points. Epzero runs in WebAssembly and records each comparison so you can see how the search narrows down the candidates.
       </p>
     </header>
 
@@ -230,6 +264,7 @@
             Search means: given a query, find the nearest points. Comparing against every point is exact but linear, and at a
             billion vectors that's a billion distance computations per query.
           </p>
+          {@render comparison(0)}
         </article>
 
         <article class="step" class:active={active === 1} bind:this={stepEls[1]} inert={compact && active !== 1}>
@@ -243,6 +278,7 @@
             Epzero picks links with the paper's diversity heuristic: a neighbour is skipped if an already-linked one is closer to
             it, which keeps bridges between clusters so greedy routing doesn't get stuck.
           </p>
+          {@render comparison(1)}
         </article>
 
         <article class="step" class:active={active === 2} bind:this={stepEls[2]} inert={compact && active !== 2}>
@@ -257,6 +293,7 @@
               <span><i style:--c="var(--layer-{layer})"></i>Layer {layer}: {n} {n === 1 ? "point" : "points"}</span>
             {/each}
           </p>
+          {@render comparison(2)}
         </article>
 
         <article class="step" class:active={active === 3} bind:this={stepEls[3]} inert={compact && active !== 3}>
@@ -271,6 +308,7 @@
           <p class="name-note">
             That path is where the name comes from: <strong>e</strong>ntry <strong>p</strong>oint to layer <strong>zero</strong>.
           </p>
+          {@render comparison(3)}
         </article>
 
         <article class="step" class:active={active === 4} bind:this={stepEls[4]} inert={compact && active !== 4}>
@@ -284,6 +322,7 @@
             <span class="swatch good"></span>Green rings are the answer. <span class="swatch warn"></span>A dashed amber ring is
             a true neighbour it missed. That's the recall trade-off: a wider beam finds more, at the cost of more work.
           </p>
+          {@render comparison(4)}
         </article>
 
         <article class="step last" class:active={active === 5} bind:this={stepEls[5]} inert={compact && active !== 5}>
@@ -311,6 +350,7 @@
               <button class:on={flat} onclick={() => (flat = true)}>Flat</button>
             </div>
           </div>
+          {@render comparison(5)}
         </article>
       </div>
 
@@ -333,6 +373,7 @@
 
       <figure class="figure">
         <div class="frame card">
+          <div class="progress" aria-hidden="true">{#each steps as step,i (step.title)}<i class:filled={i <= active}></i>{/each}</div>
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
           <canvas
             bind:this={canvas}
@@ -372,6 +413,13 @@
 </section>
 
 <style>
+  .progress { position: absolute; inset: 0 0 auto; display: flex; gap: 4px; pointer-events: none; }
+  .progress i { flex: 1; height: 4px; background: var(--border-strong); transition: background .3s; }
+  .progress i.filled { background: var(--accent); }
+  .trace-note { margin-top: 20px; padding: 14px 18px; background: var(--accent-wash); border-left: 2px solid var(--accent); color: var(--text); font-size: 14px; line-height: 1.6; }
+  .trace-note span { display: block; margin-bottom: 6px; font: 500 12px var(--mono); color: var(--accent-strong); }
+  .step:not(.active) .trace-note { border-color: var(--border-strong); background: transparent; color: var(--text-2); }
+
   .how {
     --layer-0: var(--text-2);
     --layer-1: var(--series-1);
@@ -515,7 +563,7 @@
   }
   .figure {
     position: sticky;
-    top: calc(var(--nav-h) + max(16px, (100vh - var(--nav-h) - min(76vh, 680px)) / 2));
+    top: calc(var(--nav-h) + max(58px, (100vh - var(--nav-h) - min(76vh, 680px)) / 2));
     height: min(76vh, 680px);
     margin: 0;
   }

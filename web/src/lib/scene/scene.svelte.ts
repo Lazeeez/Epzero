@@ -37,9 +37,9 @@ class SceneController {
   /** Creates the WebGL scene in `host` (lazily loads three.js). */
   attach(host: HTMLElement): Promise<void> {
     this.creating ??= (async () => {
-      const { GraphScene } = await import("./graph-scene");
       let scene: GraphScene;
       try {
+        const { GraphScene } = await import("./graph-scene");
         scene = new GraphScene(host);
       } catch (error) {
         console.warn("3D view unavailable:", error);
@@ -53,6 +53,7 @@ class SceneController {
       scene.onPlayhead((event, total, playing) => (this.playhead = { event, total, playing }));
       onThemeChange(() => scene.themeChanged());
       this.scene = scene;
+      document.addEventListener("visibilitychange", () => this.updateRendering());
       this.apply();
       this.ready = true;
     })();
@@ -100,7 +101,7 @@ class SceneController {
   setVisible(visible: boolean) {
     if (visible === this.visible) return;
     this.visible = visible;
-    this.apply();
+    this.updateRendering();
   }
 
   /** Keeps the scene in step with the engine's dataset, build progress and graph. */
@@ -135,13 +136,18 @@ class SceneController {
     }
   }
 
+  private updateRendering() {
+    this.scene?.setActive(!document.hidden && (this.mode === "explore" || (this.mode === "hero" && this.visible)));
+  }
+
   private apply() {
     const scene = this.scene;
     if (!scene) return;
-    scene.setActive(this.mode !== "hidden" && (this.visible || this.mode !== "hero"));
+    this.updateRendering();
     scene.setInteractive(this.mode === "explore");
     this.autoRotate = true; // setInteractive restarts the drift
     if (this.mode !== "explore") {
+      this.cancelClick();
       this.hover = null;
       this.selected = null;
       scene.clearMarker();

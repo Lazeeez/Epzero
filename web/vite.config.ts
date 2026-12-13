@@ -165,11 +165,6 @@ function dropBundledOrt(): Plugin {
   };
 }
 
-// The shell precached at install: pages, code, styles and Latin fonts. The encoder workers and
-// other font subsets are cached on first use instead, so installing stays small.
-const precached = (name: string) =>
-  !/worker|\.wasm$/.test(name) && (!name.endsWith(".woff2") || /-latin-wght/.test(name));
-
 // Emits sw.js from src/sw/sw-template.js with this build's precache list and version, so every
 // deploy gets a fresh shell cache while large data/model caches survive.
 function serviceWorker(): Plugin {
@@ -178,7 +173,21 @@ function serviceWorker(): Plugin {
     apply: "build",
     async generateBundle(_, bundle) {
       const files = Object.keys(bundle).filter((name) => !name.endsWith(".map") && name !== "sw.js");
-      const precache = ["", "index.html", ...files.filter((name) => name !== "index.html" && precached(name))];
+      // Follow only static imports. Collecting every emitted script would also download
+      // Three, the lab, route chunks and the explainer before the first interaction.
+      const shell = new Set(["index.html", "sw-register.js", ...files.filter(name => /-latin-wght[^/]*\.woff2$/.test(name))]);
+      function include(name: string) {
+        if (shell.has(name)) return;
+        shell.add(name);
+        const part = bundle[name];
+        if (part?.type !== "chunk") return;
+        part.imports.forEach(include);
+        part.viteMetadata?.importedCss.forEach(include);
+      }
+      for (const part of Object.values(bundle)) {
+        if (part.type === "chunk" && part.isEntry && part.name === "index") include(part.fileName);
+      }
+      const precache = [...shell];
       // The version covers the bundle's (hashed) names and the engine's WebAssembly files, whose
       // names never change: a C++-only change must still replace the cached engine.
       const hash = createHash("sha256").update(files.sort().join("\n"));
@@ -191,6 +200,8 @@ function serviceWorker(): Plugin {
           }
         }
       }
+      hash.update(JSON.stringify(precache));
+      hash.update(await readFile(new URL("./public/sw-register.js", import.meta.url)));
       const build = hash.digest("hex").slice(0, 12);
       const template = await readFile(new URL("./src/sw/sw-template.js", import.meta.url), "utf8");
       this.emitFile({

@@ -41,6 +41,7 @@ test("indexes the visitor's own photos in the browser, searches them, keeps and 
 
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("try");
+  await page.getByRole("button", { name: /Load photo index/ }).click();
   const panel = page.getByRole("complementary", { name: "Search" });
   await expect(panel.locator(".result")).toHaveCount(12, { timeout: 150_000 }); // the demo is up first
 
@@ -65,9 +66,10 @@ test("indexes the visitor's own photos in the browser, searches them, keeps and 
 
   // Text search across their own photos: the red ones come first.
   const input = panel.getByRole("searchbox", { name: "Describe a photo to search for" });
-  await expect(input).toHaveAttribute("data-model", "ready", { timeout: 120_000 });
+  await expect(input).toHaveAttribute("data-model", "idle");
   await input.fill("a red picture");
   await input.press("Enter");
+  await expect(input).toHaveAttribute("data-model", "ready", { timeout: 120_000 });
   await expect(panel.locator(".results h2")).toContainText("a red picture");
   const top = await panel.locator(".caption > span:first-child").allTextContents();
   expect(top.slice(0, 4).every((name) => name.startsWith("red-")), top.join(", ")).toBe(true);
@@ -75,6 +77,7 @@ test("indexes the visitor's own photos in the browser, searches them, keeps and 
 
   // Kept in this browser: a reload offers them again without re-embedding.
   await page.reload();
+  await page.getByRole("button", { name: /Load photo index/ }).click();
   await expect(panel.locator(".result")).toHaveCount(12, { timeout: 150_000 });
   await expect(source.getByRole("radio", { name: /Your photos 12/ })).toBeVisible();
   await source.getByRole("radio", { name: /Your photos/ }).click();
@@ -88,6 +91,7 @@ test("indexes the visitor's own photos in the browser, searches them, keeps and 
   await panel.getByRole("button", { name: "Forget them" }).click();
   await expect(panel.locator("h1")).toHaveText("Search 29,825 photos, locally.", { timeout: 60_000 });
   await page.reload();
+  await page.getByRole("button", { name: /Load photo index/ }).click();
   await expect(panel.locator(".result")).toHaveCount(12, { timeout: 150_000 });
   await expect(source.getByRole("radio", { name: /Your photos/ })).not.toContainText("12");
 

@@ -61,7 +61,6 @@
     ["kernel", "SIMD kernel check"],
   ]);
 
-  let root: HTMLElement | undefined = $state();
   let worker = $state.raw<Worker | null>(null);
   let info = $state<EngineInfo | null>(null);
   let error = $state("");
@@ -75,29 +74,17 @@
   let kernels = $state<KernelRow[]>([]);
   let plan = $state<AutoPlan | null>(null);
 
-  // Start the engine worker when the lab scrolls near the viewport, not on page load.
+  // The parent only mounts this component after the visitor opens the lab.
   $effect(() => {
-    if (!root) return;
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (!entry.isIntersecting) return;
-        observer.disconnect();
-        if (!wasmSimdSupported()) {
-          error = UNSUPPORTED_BROWSER; // don't download an engine this browser can't run
-          return;
-        }
-        worker = new Worker(new URL("../../lib/lab/lab.worker.ts", import.meta.url), { type: "module" });
-        worker.onmessage = (event: MessageEvent<FromWorker>) => handle(event.data);
-        worker.onerror = (event) => handle({ type: "error", message: event.message || "The engine worker failed to start." });
-      },
-      { rootMargin: "400px 0px" },
-    );
-    observer.observe(root);
-    return () => {
-      observer.disconnect();
-      worker?.terminate();
-      worker = null;
-    };
+    if (!wasmSimdSupported()) {
+      error = UNSUPPORTED_BROWSER;
+      return;
+    }
+    const instance = new Worker(new URL("../../lib/lab/lab.worker.ts", import.meta.url), { type: "module" });
+    instance.onmessage = (event: MessageEvent<FromWorker>) => handle(event.data);
+    instance.onerror = event => handle({ type: "error", message: event.message || "The engine worker failed to start." });
+    worker = instance;
+    return () => instance.terminate();
   });
 
   function run() {
@@ -207,7 +194,7 @@
   const fmtMs = (ms: number) => (ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms.toFixed(0)} ms`);
 </script>
 
-<div class="lab" bind:this={root}>
+<div class="lab">
   <div class="setup card">
     <ul class="env" aria-label="Runtime">
       {#if info}

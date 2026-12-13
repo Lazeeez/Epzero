@@ -51,6 +51,7 @@ export class ToyRenderer {
   private dpr = 1;
   private colors!: Colors;
   private frame = 0;
+  private visible = false;
   private last = 0;
   private reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -85,6 +86,16 @@ export class ToyRenderer {
       if (!pending) pending = requestAnimationFrame(() => ((pending = 0), this.resize()));
     });
     resize.observe(canvas);
+    const visibility = new IntersectionObserver(([entry]) => {
+      this.visible = entry.isIntersecting;
+      if (this.visible) this.invalidate();
+      else {
+        cancelAnimationFrame(this.frame);
+        this.frame = 0;
+      }
+    });
+    visibility.observe(canvas);
+    this.cleanups.push(() => visibility.disconnect());
     this.cleanups.push(() => (resize.disconnect(), cancelAnimationFrame(pending)));
     this.cleanups.push(onThemeChange(() => (this.readColors(), this.invalidate())));
 
@@ -164,7 +175,7 @@ export class ToyRenderer {
   }
 
   invalidate() {
-    if (this.frame) return;
+    if (!this.visible || this.frame) return;
     this.last = 0;
     this.frame = requestAnimationFrame((now) => this.tick(now));
   }
@@ -201,7 +212,7 @@ export class ToyRenderer {
     } else if (this.playhead > cap) {
       this.playhead = cap;
     }
-    if (this.stage.focus !== null) {
+    if (!this.reducedMotion && this.stage.focus !== null) {
       this.pulse = (this.pulse + dt / 1400) % 1;
       animating = true;
     }

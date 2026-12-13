@@ -1,5 +1,6 @@
 // CLIP encoders that turn a description or an image into a query vector. Each runs in its own
 // worker and only downloads its model on first use.
+import examples from "./example-queries.json";
 import type { FromImage } from "./image.worker";
 import type { FromText } from "./text.worker";
 
@@ -74,9 +75,6 @@ class TextEncoder {
   progress = $state(0);
   error = $state("");
   lastMs = $state(0);
-  /** The example searches, embedded at build time (scripts/example-vectors.mjs): they need no model. */
-  presets = $state<Map<string, Float32Array>>(new Map());
-
   private worker: Worker | null = null;
   private seq = 0;
   private pending = new Map<number, { resolve: (v: Float32Array) => void; reject: (e: Error) => void }>();
@@ -85,13 +83,6 @@ class TextEncoder {
   start() {
     if (this.worker) return;
     this.status = "loading";
-    import("./example-vectors.json").then(({ default: vectors }) => {
-      const presets = new Map<string, Float32Array>();
-      for (const [text, base64] of Object.entries(vectors as Record<string, string>)) {
-        presets.set(text, new Float32Array(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)).buffer));
-      }
-      this.presets = presets;
-    });
     this.worker = new Worker(new URL("./text.worker.ts", import.meta.url), { type: "module" });
     this.worker.onerror = (event) => this.fail(event.message || "The encoder worker failed to start.");
     this.worker.onmessage = (event: MessageEvent<FromText>) => {
@@ -130,13 +121,15 @@ class TextEncoder {
     this.pending.clear();
   }
 
-  encode(text: string): Promise<Float32Array> {
-    this.start();
-    const preset = this.presets.get(text);
-    if (preset) {
+  async encode(text: string): Promise<Float32Array> {
+    // Precomputed examples also work offline and never start an encoder worker.
+    if (examples.includes(text)) {
+      const { default: vectors } = await import("./example-vectors.json");
+      const encoded = vectors[text as keyof typeof vectors];
       this.lastMs = 0;
-      return Promise.resolve(preset.slice());
+      return new Float32Array(Uint8Array.from(atob(encoded), c => c.charCodeAt(0)).buffer);
     }
+    this.start();
     if (this.status === "error") return Promise.reject(new Error(this.error));
     const seq = ++this.seq;
     return new Promise((resolve, reject) => {
@@ -147,28 +140,3 @@ class TextEncoder {
 }
 
 export const textEncoder = new TextEncoder();
-
-/**
- * Starts the CLIP encoders in the background once the page is idle, so a first text (and, on
- * capable desktops, photo or webcam) search doesn't wait for a model download. Skipped when the
- * visitor asked to save data or is on a slow connection.
- */
-export function warmUpEncoders() {
-  const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
-  if (connection?.saveData || /(^|-)(2g|3g)$/.test(connection?.effectiveType ?? "")) return;
-  const idle = (task: () => void) =>
-    "requestIdleCallback" in window ? requestIdleCallback(task, { timeout: 5000 }) : setTimeout(task, 2000);
-  idle(() => {
-    textEncoder.start();
-    // The image model (89 MB, heavy to initialize) only warms up on capable desktops: on phones,
-    // or on machines with few cores, it would compete with the 3D view and make it stutter.
-    const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8;
-    if (matchMedia("(pointer: coarse)").matches || (navigator.hardwareConcurrency || 4) < 8 || memory < 8) return;
-    // The image model after the text one, so the two downloads don't compete.
-    const waitForText = () => {
-      if (textEncoder.status === "ready" || textEncoder.status === "error") idle(() => imageEncoder.start());
-      else setTimeout(waitForText, 1000);
-    };
-    waitForText();
-  });
-}

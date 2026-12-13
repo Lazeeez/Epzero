@@ -1,5 +1,7 @@
 # Deploying epzero.dev
 
+Show the localhost production preview of the landing page, benchmarks and blog to the site owner for review before deploying. Keep preview work local until approved.
+
 The site runs on Cloudflare Workers. Every push to `main` that touches the site builds it, runs
 the end-to-end tests, and deploys ([`.github/workflows/site.yml`](../.github/workflows/site.yml)):
 
@@ -46,6 +48,44 @@ E2E_BASE_URL=http://localhost:8787/ npx playwright test --project=chromium
 ```
 
 `npx wrangler deploy --dry-run` checks the configuration without deploying.
+
+## Performance and offline checks
+
+Run these commands in `web/` with the normal WebAssembly and site assets in place.
+
+```sh
+npm run build
+npx playwright test e2e/performance.spec.ts --project=chromium
+npm run preview -- --port 4173 --strictPort
+```
+
+While the preview is running, use `node scripts/measure-home.mjs` in another terminal.
+It reports three fresh Chromium contexts per profile and their medians. The mobile
+profile uses a 390 × 844 viewport, 4× CPU slowdown, 120 ms latency and 4 Mbps
+download throughput. Throttling applies to the page. Worker traffic can behave
+differently. The script samples layout shifts and long tasks through 2.5 seconds
+after the heading and fonts are ready. Local timings exclude production delivery
+latency. Use field data to evaluate real visitor experience.
+
+The site workflow runs the Playwright checks on every web build. The data-saver homepage
+budget is 500,000 bytes including 150,000 bytes of JavaScript. The test counts
+unique local files, using gzip for text and original sizes for compressed fonts and
+images. Wire totals will vary with caching, headers and server compression. The
+network checks include service worker activity. Keep the precache limited to the
+shell, leave the walkthrough and lab behind their buttons, and verify that visiting
+the playground and changing tabs never start encoder downloads. Offline use
+requires loading the desired feature online first.
+
+The homepage uses the live WebAssembly photo index and the shared WebGL scene.
+A normal visit downloads the photo index (about 20 MB). Reduced-motion and
+data-saver visitors, and browsers reporting 3G or slower, start with an explicit opt-in. The scene and automatic searches
+pause offscreen, on hidden tabs and on request. The CLIP encoders stay on demand.
+The six-step walkthrough runs the actual WebAssembly index. The playground
+preview ranks 24 curated CLIP photo vectors with a cosine scan. It is a teaching
+sample and must stay separate from performance and recall evidence. Rebuild the
+sample with `python scripts/preview-sample.py` (NumPy required) when changing
+the collection or example vectors. Check in the updated
+`src/lib/engine/preview-sample.json` with those inputs.
 
 ## Search engines
 

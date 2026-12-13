@@ -1,12 +1,21 @@
 <script lang="ts">
+  import ResearchNote from "../components/ResearchNote.svelte";
+  import PayloadCalculator from "../components/PayloadCalculator.svelte";
   import article from "virtual:article";
   import { router } from "../lib/router.svelte";
 
   // The engineering write-up, from docs/blog (converted at build time: see scripts/article.ts).
+  const parts = article.html.split("<!-- payload-calculator -->");
   const minutes = Math.max(1, Math.round(article.words / 230));
 </script>
 
 <article class="article container" aria-labelledby="article-title">
+  <nav aria-label="Engineering library">
+    <a href="#article-title">Memory and recall</a>
+    <a href="#build-variation">Build variation</a>
+    <a href="#reproduce">Reproduce results</a>
+    <a href={router.href("home","#contribute")}>Contribute ↗</a>
+  </nav>
   <header>
     <p class="eyebrow">Engineering notes</p>
     <h1 id="article-title">{article.title}</h1>
@@ -18,31 +27,41 @@
         Source on GitHub <span aria-hidden="true">↗</span>
       </a>
       <span aria-hidden="true">·</span>
-      <a href="https://github.com/Lazeeez/Epzero/blob/main/docs/performance.md" target="_blank" rel="noopener noreferrer">
-        Benchmark log <span aria-hidden="true">↗</span>
+      <a href={router.href("benchmarks")}>
+        CPU benchmarks <span aria-hidden="true">→</span>
       </a>
     </p>
   </header>
 
   <div class="prose">
     <!-- Converted from the repository's Markdown at build time; no user input reaches it. -->
-    {@html article.html}
+    {@html parts[0]}
+    {#if parts.length === 2}
+      <PayloadCalculator />
+      {@html parts[1]}
+    {/if}
   </div>
+
+  <ResearchNote />
 
   <aside class="next card" aria-label="Try it">
     <div>
       <strong>See the engine run</strong>
-      <p>The same C++ engine, compiled to WebAssembly: search 29,825 photos or your own, inspect the source, or benchmark your own embeddings.</p>
+      <p>Search the photo collection in your browser, inspect the source, or benchmark your own embeddings.</p>
     </div>
     <div class="actions">
       <a class="btn btn-primary" href={router.href("try")}>Search photos</a>
       <a class="btn btn-ghost" href={router.href("benchmarks", "#lab")}>Benchmark your data</a>
       <a class="btn btn-ghost" href="https://github.com/Lazeeez/Epzero" target="_blank" rel="noopener noreferrer">GitHub source ↗</a>
+      <a class="btn btn-ghost" href={router.href("home","#contribute")}>Contribute to OSS</a>
     </div>
   </aside>
 </article>
 
 <style>
+  nav { display: flex; flex-wrap: wrap; gap: 12px 20px; margin-bottom: 38px; border-bottom: 1px solid var(--border-strong); padding-bottom: 18px; }
+  nav a { color: var(--accent-strong); font-size: 14px; font-weight: 540; }
+  nav a:hover { text-decoration: underline; text-underline-offset: 4px; }
   .article {
     max-width: 760px;
     padding-top: calc(var(--nav-h) + 72px);

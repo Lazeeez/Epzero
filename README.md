@@ -146,7 +146,7 @@ allowed = meta.select({"$and": [
     {"title": {"$contains": "epzero", "$icase": True}},
 ]})
 hits, _ = index.search(queries, k=10, filter=index.filter(allowed))
-index.build_payload_links({"en": en_labels, "de": de_labels})  # shortcut edges for selective filters
+index.build_payload_links([en_labels, de_labels])  # shortcut edges for selective filters
 
 # Multi-modal: Sparse (SPLADE/BGE-M3), ColBERT MaxSim, Binary HNSW, direct int8
 sparse = epzero.SparseIndex()
@@ -162,16 +162,16 @@ binary.add_float(vectors)                       # 32x sign-bit packed Hamming HN
 b_labels, b_dists = binary.search_float(queries, k=10)
 
 # Optional native CUDA GPU backend (when built with CUDA)
-if epzero.cuda_available():
-    gpu = index.to_gpu()                        # or epzero.GpuIndex(dim=128, metric="cosine", fp16=True)
+if epzero.gpu_available():
+    gpu = index.to_gpu()                        # or epzero.GpuIndex(dim=128, metric="cosine", use_fp16=True)
     g_labels, g_dists = gpu.search(queries, k=10, ef=64)
 
 # Crash-safe WAL-backed collection (vectors + text + metadata) & zero-dependency REST server
-col = epzero.Collection.open("./my_collection", dim=128, text=True)
-col.upsert(["doc-1"], vectors[:1], texts=["hello world"], metadata=[{"lang": "en"}])
-col.checkpoint()
-# Launch REST + OpenAPI 3.0 server from CLI:
-# epzero-serve --data-dir ./my_collection --port 8080 --auth-token "$TOKEN"
+with epzero.Collection.open("./my_collection", dim=128, text=True) as col:
+    col.add(["doc-1"], vectors[:1], texts=["hello world"], metadatas=[{"lang": "en"}])
+    col.checkpoint()
+# The REST server manages its own collection directories. Create collections through its API.
+# epzero-serve --data-dir ./server-data --port 8080 --auth-token "$TOKEN"
 
 # Retrieval experiments, scored as trec_eval scores them
 from epzero import ir

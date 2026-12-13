@@ -11,9 +11,10 @@ test("without WebGL: search still works, and the missing 3D view is explained", 
   expect(await page.evaluate(() => !!document.createElement("canvas").getContext("webgl2"))).toBe(false);
 
   await page.goto("./");
-  await expect(page.locator(".telemetry")).toContainText(/Index (ready|built)/, { timeout: 150_000 });
+  await expect(page.getByRole("button", { name: /Next query/ })).toBeVisible();
 
   await page.goto("try");
+  await page.getByRole("button", { name: /Load photo index/ }).click();
   const panel = page.getByRole("complementary", { name: "Search" });
   await expect(panel.locator(".result")).toHaveCount(12, { timeout: 150_000 });
   await expect(page.getByRole("note")).toContainText("3D view unavailable");

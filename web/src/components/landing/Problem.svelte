@@ -4,10 +4,27 @@
   import { reveal } from "../../lib/reveal";
 
   // Measured on this device by the hero's live queries: HNSW and an exact scan, same query.
-  const trace = $derived(engine.last?.trace ?? null);
+  const trace = $derived(engine.source === "demo" && engine.last?.query.kind === "id" ? engine.last.trace : null);
   const speedup = $derived(trace ? trace.exactMicros / Math.max(trace.micros, 1) : 0);
   const share = $derived(trace && engine.count ? trace.distanceComputations / engine.count : 0);
   let shown = $state(false);
+  let busy = $state(false);
+  let error = $state(false);
+  async function compare() {
+    busy = true;
+    error = false;
+    try {
+      if (engine.status === "error" && engine.source === "demo") await engine.retry();
+      else await engine.useDemo();
+      if (engine.status === "ready" && engine.source === "demo") {
+        await engine.search({kind: "id", id: engine.randomId()}, 64, 12);
+      }
+    } catch {
+      error = true;
+    } finally {
+      busy = false;
+    }
+  }
 
   const time = (us: number) => (us >= 1000 ? `${(us / 1000).toFixed(1)} ms` : `${Math.round(us)} µs`);
 </script>
@@ -15,13 +32,12 @@
 <section class="problem section" id="problem" aria-labelledby="problem-title">
   <div class="container grid">
     <div use:reveal>
-      <p class="eyebrow">The problem</p>
-      <h2 id="problem-title" class="section-title">Search by meaning is a nearest-neighbour problem.</h2>
+      <p class="eyebrow">02 &nbsp; / &nbsp; How it works</p>
+      <h2 id="problem-title" class="section-title">Find the closest matches with fewer comparisons.</h2>
       <p class="section-lede">
-        Modern search, recommendations and RAG all work the same way: embed everything as vectors, then find the vectors
-        closest to the query's. The exact answer means comparing against every vector. At scale, that's too slow, so every
-        vector database answers approximately, and the engineering is in how close and how fast.
+        An exact scan checks every vector. Epzero’s HNSW graph connects nearby vectors in layers. The top layers make long jumps. The bottom layer searches the local neighbourhood.
       </p>
+      <p class="section-lede">Compare a photo search with an exact scan on this device. Then build a smaller graph in six steps and change how widely it searches.</p>
     </div>
 
     <div class="race card" use:reveal={0.12} {@attach (node: HTMLElement) => {
@@ -30,41 +46,48 @@
       return () => observer.disconnect();
     }}>
       <header>
-        <span>Measured just now, in this tab</span>
+        <span>{trace ? "One query on this device" : "On-device comparison"}</span>
         <span class="muted num">{engine.count ? engine.count.toLocaleString() : "29,825"} × 512-D</span>
       </header>
       {#if trace}
         <div class="row">
           <div class="label"><strong>Exact scan</strong><span class="num">{engine.count.toLocaleString()} comparisons</span></div>
-          <div class="bar"><i class="exact" style:width={shown ? "100%" : "0%"}></i></div>
+          <div class="bar"><i class="exact" style:width={shown ? 100 * trace.exactMicros / Math.max(1, trace.micros, trace.exactMicros) + "%" : "0%"}></i></div>
           <span class="value num">{time(trace.exactMicros)}</span>
         </div>
         <div class="row">
           <div class="label">
             <strong class="accent">Epzero HNSW</strong><span class="num">{trace.distanceComputations.toLocaleString()} comparisons</span>
           </div>
-          <div class="bar"><i class="hnsw" style:width={shown ? `${Math.max((100 * trace.micros) / trace.exactMicros, 0.6)}%` : "0%"}></i></div>
+          <div class="bar"><i class="hnsw" style:width={shown ? `${100 * trace.micros / Math.max(1, trace.micros, trace.exactMicros)}%` : "0%"}></i></div>
           <span class="value num">{time(trace.micros)}</span>
         </div>
         <dl class="facts num">
-          <div><dt>Faster</dt><dd>{speedup.toFixed(0)}×</dd></div>
-          <div><dt>Vectors compared</dt><dd>{(share * 100).toFixed(1)}%</dd></div>
+          <div><dt>Speed ratio</dt><dd>{speedup.toFixed(1)}×</dd></div>
+          <div><dt>Work vs scan</dt><dd>{(share * 100).toFixed(1)}%</dd></div>
           <div><dt>Same top {trace.results.length}</dt><dd>{agreement(trace)}/{trace.results.length}</dd></div>
         </dl>
       {:else}
         <p class="waiting">
-          {engine.status === "error" ? engine.error : `${engine.stage || "Starting the engine"}… the comparison appears once the index is built.`}
+          {engine.status === "error" ? engine.error : busy ? engine.stage || "Preparing a photo search…" : "Search the same 29,825 photos twice and compare the time and the neighbours each method returns."}
         </p>
       {/if}
-      <footer>
-        The exact scan checks every vector. Compare the two times and the neighbours they return on this device.
-      </footer>
+      {#if !engine.unsupported}
+        <button class="btn btn-ghost" disabled={busy} onclick={compare}>
+          {busy ? "Running…" : trace ? "Compare another query →" : engine.status === "ready" ? "Run comparison →" : "Run comparison (~20 MB) →"}
+        </button>
+      {/if}
+      {#if error}<p role="alert">Couldn’t finish this query. Check the connection and try again.</p>{/if}
+      {#if trace}
+        <footer>The ratio divides exact time by graph time. Work compares the number of distances calculated. A single query can vary by device.</footer>
+      {/if}
     </div>
   </div>
 </section>
 
 <style>
   .problem {
+    padding-bottom: clamp(30px, 4vw, 60px);
     background: linear-gradient(180deg, transparent, color-mix(in srgb, var(--surface-2) 40%, transparent) 50%, transparent);
   }
   .grid {

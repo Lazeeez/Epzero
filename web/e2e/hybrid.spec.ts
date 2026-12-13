@@ -9,14 +9,16 @@ test("hybrid search finds captions' words that the image search misses", async (
   page.on("pageerror", (error) => errors.push(error.message));
 
   await page.goto("try");
+  await page.getByRole("button", { name: /Load photo index/ }).click();
   const panel = page.getByRole("complementary", { name: "Search" });
   const input = panel.getByRole("searchbox", { name: "Describe a photo to search for" });
-  await expect(input).toHaveAttribute("data-model", "ready", { timeout: 300_000 });
+  await expect(input).toHaveAttribute("data-model", "idle");
   const toggle = panel.getByRole("switch", { name: /Match words in captions too/ });
   await expect(toggle).toBeChecked(); // on by default
 
   await input.fill("tagine");
   await input.press("Enter");
+  await expect(input).toHaveAttribute("data-model", "ready", { timeout: 300_000 });
   await expect(panel.locator(".results h2")).toContainText("tagine");
   const tagine = panel.locator(".result", { hasText: "Tunisian Tagine Malsouka" });
   await expect(tagine).toHaveCount(1);
@@ -33,6 +35,7 @@ test("hybrid search finds captions' words that the image search misses", async (
 
   // The choice is remembered.
   await page.reload();
+  await page.getByRole("button", { name: /Load photo index/ }).click();
   await expect(panel.getByRole("switch", { name: /Match words in captions too/ })).not.toBeChecked({ timeout: 300_000 });
   expect(errors).toEqual([]);
 });

@@ -148,9 +148,9 @@
     <form class="field" onsubmit={(e) => (e.preventDefault(), setWords())}>
       <input
         bind:value={words}
-        placeholder={textEncoder.status === "ready" ? "add words, e.g. at night" : "Loading the text model…"}
+        placeholder={textEncoder.status === "loading" ? "Loading the text model…" : "add words, e.g. at night"}
         aria-label="Words to blend with the photo"
-        disabled={disabled || textEncoder.status !== "ready"}
+        disabled={disabled || busy}
         autocomplete="off"
         spellcheck="false"
       />
@@ -158,9 +158,10 @@
     </form>
   </div>
 
+  {#if textEncoder.status === "idle"}<small>Adding words loads the text model (~65 MB).</small>{/if}
   <div class="chips" role="group" aria-label="Blend ideas">
     {#each suggestions as s (s)}
-      <button onclick={() => setWords(s)} disabled={disabled || textEncoder.status !== "ready"}>{s}</button>
+      <button onclick={() => setWords(s)} disabled={disabled || busy}>{s}</button>
     {/each}
   </div>
 

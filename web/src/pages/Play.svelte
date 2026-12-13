@@ -51,8 +51,12 @@
   // Progress from where you started to the target's nearest neighbour.
   const progress = $derived(Math.max(0, Math.min(1, (similarity - startSimilarity) / Math.max(finalSimilarity - startSimilarity, 1e-6))));
 
+  let requested = $state(false);
   $effect(() => {
-    engine.start();
+    if (requested && engine.source === "demo" && engine.status === "ready") {
+      requested = false;
+      void newRound();
+    }
   });
 
   function readBest(): number | null {
@@ -186,10 +190,11 @@
         <li><b>Reach any of the target's 10 nearest photos</b> within {MAX_HOPS} hops.</li>
       </ol>
       <div class="start">
-        {#if engine.status === "ready"}
-          <button class="btn btn-primary" onclick={newRound} disabled={phase === "loading"}>
+        {#if engine.status === "idle" || engine.source === "mine" || engine.status === "ready"}
+          <button class="btn btn-primary" onclick={() => { requested = true; void engine.useDemo(); }} disabled={phase === "loading"}>
             {phase === "loading" ? "Charting a course…" : "Start navigating"}
           </button>
+          {#if engine.status === "idle"}<span class="best">Loads the photo index (~20 MB).</span>{/if}
           {#if best !== null}<span class="best num">Your best: {best} hops</span>{/if}
         {:else if engine.status === "error"}
           <p class="warn">{engine.error}</p>

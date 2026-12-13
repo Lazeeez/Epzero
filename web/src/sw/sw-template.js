@@ -4,7 +4,7 @@
  *    on pages served with COOP/COEP headers. Cloudflare sends them in production; on a host that
  *    can't, this worker adds them to every same-origin response.
  * 2. Offline: the app shell is precached at install; the engine, dataset and models are cached the
- *    first time they are used. After one visit the whole demo works without a network.
+ *    first time they are used. Offline access is limited to previously loaded features and thumbnails.
  */
 const BUILD = "__BUILD__";
 const PRECACHE = __PRECACHE__;

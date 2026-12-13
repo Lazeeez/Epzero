@@ -39,16 +39,19 @@ for (const theme of ["dark", "light"]) {
     // The inlined theme bootstrap ran before the app (the CSP allows it by hash): the saved theme is
     // already on the page, with nothing blocked.
     expect(await page.evaluate(() => document.documentElement.dataset.theme ?? "dark")).toBe(theme);
-    await expect(page.locator(".telemetry")).toContainText(/Index (ready|built)/, { timeout: 150_000 });
+    await expect(page.getByRole("button", { name: /Next query/ })).toBeVisible();
     expect(violations).toEqual([]);
     // Reveal every section (they fade in on scroll) so they're all checked at full opacity.
     await page.evaluate(() => document.querySelectorAll("[data-reveal]").forEach((el) => el.classList.add("revealed")));
+    await page.getByRole("button", { name: /Start walkthrough/ }).click();
     await page.locator("#how").scrollIntoViewIfNeeded();
     await expect(page.locator("#how .readout")).toContainText("layers", { timeout: 20_000 });
     await page.waitForTimeout(1200); // transitions settle before contrast is measured
     await scan(page, "home");
 
     await page.goto("try");
+    await scan(page, "sample");
+    await page.getByRole("button", { name: /Load photo index/ }).click();
     await expect(page.locator(".result")).toHaveCount(12, { timeout: 150_000 });
     await page.waitForTimeout(1500);
     await scan(page, "try");
@@ -63,7 +66,7 @@ for (const theme of ["dark", "light"]) {
     await expect(page.getByRole("heading", { level: 1 })).toContainText("Epzero performance measurements");
     await page.evaluate(() => document.querySelectorAll("[data-reveal]").forEach((el) => el.classList.add("revealed")));
     const lab = page.locator("#lab");
-    await lab.scrollIntoViewIfNeeded();
+    await lab.getByRole("button", { name: /Open benchmark lab/ }).click();
     await lab.locator("label", { hasText: "20k" }).click();
     await lab.getByRole("button", { name: "Run on this device" }).click({ timeout: 60_000 });
     await expect(lab.locator('.stages li[data-state="done"]')).toHaveCount(6, { timeout: 150_000 });

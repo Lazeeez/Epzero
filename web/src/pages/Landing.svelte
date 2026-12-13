@@ -2,22 +2,45 @@
   import Architecture from "../components/landing/Architecture.svelte";
   import Engineering from "../components/landing/Engineering.svelte";
   import Hero from "../components/landing/Hero.svelte";
-  import HowItWorks from "../components/landing/HowItWorks.svelte";
+  import Chapters from "../components/landing/Chapters.svelte";
+  import UseCases from "../components/landing/UseCases.svelte";
+  import Contribute from "../components/landing/Contribute.svelte";
   import Problem from "../components/landing/Problem.svelte";
   import Product from "../components/landing/Product.svelte";
   import ProPreview from "../components/landing/ProPreview.svelte";
   import { engine } from "../lib/engine/engine.svelte";
   import { reveal } from "../lib/reveal";
   import { router } from "../lib/router.svelte";
+  let walkthrough = $state(false);
 </script>
 
 <Hero />
-<Problem />
-<HowItWorks />
+<Chapters />
+<UseCases />
+<div id="how">
+  <Problem />
+  {#if walkthrough}
+    {#await import("../components/landing/HowItWorks.svelte")}
+      <p class="container" role="status">Loading walkthrough…</p>
+    {:then { default: HowItWorks }}
+      <HowItWorks />
+    {:catch}
+      <p class="container" role="alert">Couldn’t load the walkthrough. Check your connection and reload.</p>
+    {/await}
+  {:else}
+    <section class="container guide">
+      <div class="actions">
+        <button class="btn btn-primary" onclick={() => walkthrough = true}>Start walkthrough →</button>
+        <a class="btn btn-ghost" href={router.href("benchmarks", "#lab")}>Benchmark your own vectors</a>
+      </div>
+    </section>
+  {/if}
+</div>
 <Engineering />
 <Product />
 <ProPreview />
 <Architecture />
+<Contribute />
 
 <section class="cta section" aria-labelledby="cta-title">
   <div class="glow" aria-hidden="true"></div>
@@ -36,6 +59,14 @@
 </section>
 
 <style>
+  :global(main > nav[aria-label="Product tour"] ~ .section), #how {
+    scroll-margin-top: calc(var(--nav-h) + 50px);
+    padding-block: clamp(44px, 6vw, 88px);
+  }
+  #how { padding: 0; }
+  #how :global(.problem) { padding-top: clamp(44px, 6vw, 88px); }
+  .guide { padding-bottom: clamp(42px,6vw,84px); }
+  .guide .actions { margin: 0; }
   .cta {
     overflow: hidden;
     text-align: center;

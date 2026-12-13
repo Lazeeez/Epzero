@@ -23,8 +23,12 @@ class Router {
   }
 
   go(route: Route, hash = "") {
-    const url = this.href(route, hash);
-    if (url === location.pathname + location.hash) return;
+    const url = this.href(route, (route === this.route ? location.search : "") + hash);
+    if (url === location.pathname + location.search + location.hash) {
+      if (hash) this.apply(route, hash);
+      else window.scrollTo(0, 0);
+      return;
+    }
     const update = () => {
       history.pushState({}, "", url);
       this.apply(route, hash);
@@ -36,17 +40,35 @@ class Router {
     }
   }
 
+  private pendingAnchor?: MutationObserver;
+
   private apply(route: Route, hash: string) {
     const changed = route !== this.route;
     this.route = route;
     queueMicrotask(() => {
+      // A route chunk can arrive after this microtask. Wait for the actual anchor
+      // before scrolling and stop watching on the next navigation.
+      this.pendingAnchor?.disconnect();
       let target: Element | null = null;
       try {
-        target = hash ? document.querySelector(decodeURIComponent(hash)) : null;
+        const id = decodeURIComponent(hash.slice(1));
+        target = id ? document.getElementById(id) : null;
+        if (id && !target) {
+          const observer = new MutationObserver(() => {
+            const anchor = document.getElementById(id);
+            if (anchor) {
+              observer.disconnect();
+              anchor.scrollIntoView({ behavior: "instant" });
+            }
+          });
+          this.pendingAnchor = observer;
+          observer.observe(document.getElementById("main")!, { childList: true, subtree: true });
+          setTimeout(() => observer.disconnect(), 5000);
+        }
       } catch {
         target = null; // not a valid selector (e.g. a stray #fragment)
       }
-      if (target) target.scrollIntoView({ behavior: changed ? "instant" : "smooth", block: "start" });
+      if (target) target.scrollIntoView({ behavior: changed || matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "start" });
       else if (changed) window.scrollTo({ top: 0, behavior: "instant" });
       // Screen readers: move focus to the new page's content, as a full page load would.
       if (changed) document.getElementById("main")?.focus({ preventScroll: true });
@@ -55,12 +77,13 @@ class Router {
 
   /** Intercepts same-site link clicks and history navigation. Call once. */
   start() {
+    if (location.hash) this.apply(this.route, location.hash);
     addEventListener("popstate", () => this.apply(parse(location.pathname).route, location.hash));
     document.addEventListener("click", (event) => {
       if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       const anchor = (event.target as Element).closest("a");
       if (!anchor || anchor.target || anchor.hasAttribute("download") || anchor.origin !== location.origin) return;
-      if (!anchor.pathname.startsWith(BASE)) return;
+      if (!anchor.pathname.startsWith(BASE) || anchor.search) return;
       event.preventDefault();
       const next = parse(anchor.pathname);
       this.go(next.route, anchor.hash);

@@ -3,6 +3,7 @@
 import type { Trace } from "../engine/protocol";
 
 export interface ToyIndex {
+  delete(): void;
   build(points: Float32Array, dim: number, M: number, efConstruction: number, seed: number): void;
   levels(): Uint8Array;
   edges(layer: number): Uint32Array;

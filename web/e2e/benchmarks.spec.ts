@@ -39,7 +39,7 @@ test("benchmarks page: interactive charts, and the lab runs on this device", asy
   await expect(pilot.locator("a[download]")).toHaveCount(2);
 
   const lab = page.locator("#lab");
-  await lab.scrollIntoViewIfNeeded();
+  await lab.getByRole("button", { name: /Open benchmark lab/ }).click();
   await expect(lab.locator(".env")).toContainText("SIMD128", { timeout: 30_000 });
   await expect(lab.locator(".env")).toContainText("threads");
   await lab.locator("label", { hasText: "20k" }).click();

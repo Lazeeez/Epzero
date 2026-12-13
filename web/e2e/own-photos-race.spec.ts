@@ -46,6 +46,7 @@ test("indexing your own photos before the idle keyword build raises no error", a
   });
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("try");
+  await page.getByRole("button", { name: /Load photo index/ }).click();
   const panel = page.getByRole("complementary", { name: "Search" });
   await expect(panel.locator(".result")).toHaveCount(12, { timeout: 150_000 });
   await panel.getByRole("radiogroup", { name: "Photos to search" }).getByRole("radio", { name: /Your photos/ }).click();

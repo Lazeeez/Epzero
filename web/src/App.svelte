@@ -2,65 +2,25 @@
   import Ambient from "./components/Ambient.svelte";
   import Footer from "./components/Footer.svelte";
   import Nav from "./components/Nav.svelte";
-  import { engine } from "./lib/engine/engine.svelte";
-  import { warmUpEncoders } from "./lib/engine/encoders.svelte";
+  import Preview from "./components/try/Preview.svelte";
   import { PAGES, SITE } from "./lib/pages";
   import { router } from "./lib/router.svelte";
-  import { sceneController, type SceneMode } from "./lib/scene/scene.svelte";
   import Landing from "./pages/Landing.svelte";
 
-  let stage: HTMLDivElement;
+  let stage = $state<HTMLDivElement>();
 
-  const modes: Record<string, SceneMode> = { home: "hero", try: "explore", download: "hidden", play: "hidden", cluster: "hidden", benchmarks: "hidden", blog: "hidden", notfound: "hidden" };
-  // Route-level code splitting: only the landing page ships in the initial bundle; every other
-  // page loads on demand and caches its module promise so repeat visits are instantaneous.
-  const cached = <T,>(loader: () => Promise<T>) => {
-    let promise: Promise<T> | null = null;
-    return () => (promise ??= loader());
+  let optedIn = $state(false);
+  const exploring = $derived(router.route === "try" && optedIn);
+
+  const loadTry = () => import("./pages/Try.svelte");
+  const pages = {
+    download: () => import("./pages/Download.svelte"),
+    play: () => import("./pages/Play.svelte"),
+    cluster: () => import("./pages/Cluster.svelte"),
+    benchmarks: () => import("./pages/Benchmarks.svelte"),
+    blog: () => import("./pages/Article.svelte"),
+    notfound: () => import("./pages/NotFound.svelte"),
   };
-  const loadTry = cached(() => import("./pages/Try.svelte"));
-  const loadDownload = cached(() => import("./pages/Download.svelte"));
-  const loadPlay = cached(() => import("./pages/Play.svelte"));
-  const loadCluster = cached(() => import("./pages/Cluster.svelte"));
-  const loadBenchmarks = cached(() => import("./pages/Benchmarks.svelte"));
-  const loadArticle = cached(() => import("./pages/Article.svelte"));
-  const loadNotFound = cached(() => import("./pages/NotFound.svelte"));
-
-  // Pages that show the graph start the engine and the scene; the benchmarks page needs neither.
-  $effect(() => {
-    const mode = modes[router.route];
-    sceneController.setMode(mode);
-    if (mode !== "hidden") {
-      engine.start();
-      sceneController.attach(stage);
-    }
-    if (router.route === "play") engine.start(); // the game needs the index, not the 3D scene
-  });
-
-  // The landing hero and the game are built around the demo photos: they switch back to it (the
-  // playground returns to the visitor's own photos when it's opened again).
-  $effect(() => {
-    if ((router.route === "home" || router.route === "play") && engine.source === "mine") void engine.useDemo();
-  });
-
-  // Once the index is ready, warm the CLIP models in the background (not on the benchmarks page,
-  // which doesn't use them): the first text or photo search then answers without a download.
-  let warmed = false;
-  $effect(() => {
-    if (warmed || engine.status !== "ready" || router.route === "benchmarks" || router.route === "cluster" || router.route === "blog" || router.route === "download") return;
-    warmed = true;
-    warmUpEncoders();
-  });
-
-  // Nodes appear in the scene as the index is built.
-  $effect(() => {
-    void engine.layout;
-    void engine.built;
-    void engine.graph;
-    void engine.filter;
-    void sceneController.ready;
-    sceneController.sync();
-  });
 
   // Per-page title, description, link-preview tags and canonical URL, kept in step with the
   // static HTML the build wrote for each page (src/lib/pages.ts), as the visitor moves between
@@ -80,62 +40,40 @@
   });
 </script>
 
-<div
-  class="stage"
-  class:hidden={modes[router.route] === "hidden"}
-  class:hero={router.route === "home"}
-  bind:this={stage}
-  aria-hidden={router.route !== "try"}
-></div>
-
-{#if modes[router.route] === "hidden"}<Ambient />{/if}
+<div class="stage" class:hidden={!exploring && router.route !== "home"} class:hero={router.route === "home"} bind:this={stage} aria-hidden={!exploring}></div>
+{#if !exploring && router.route !== "home"}<Ambient />{/if}
 
 <Nav />
 
-<main id="main" tabindex="-1" class:passthrough={router.route === "try"}>
+{#snippet unavailable()}
+  <div class="container page-pending" role="alert">
+    <h1>This page couldn't load.</h1>
+    <p>Check your connection and try again.</p>
+    <button class="btn btn-primary" onclick={() => location.reload()}>Reload page</button>
+    <a href={router.href("home")}>Back to Epzero</a>
+  </div>
+{/snippet}
+
+<main id="main" tabindex="-1" class:passthrough={exploring}>
   {#if router.route === "home"}
     <Landing />
+  {:else if router.route === "try" && !optedIn}
+    <Preview launch={() => { optedIn = true; window.scrollTo(0, 0); }} />
   {:else if router.route === "try"}
     {#await loadTry()}
-      <div class="page-pending"></div>
+      <div class="page-pending" role="status">Opening the playground…</div>
     {:then { default: Try }}
-      <Try />
-    {/await}
-  {:else if router.route === "download"}
-    {#await loadDownload()}
-      <div class="page-pending"></div>
-    {:then { default: Download }}
-      <Download />
-    {/await}
-  {:else if router.route === "play"}
-    {#await loadPlay()}
-      <div class="page-pending"></div>
-    {:then { default: Play }}
-      <Play />
-    {/await}
-  {:else if router.route === "cluster"}
-    {#await loadCluster()}
-      <div class="page-pending"></div>
-    {:then { default: Cluster }}
-      <Cluster />
-    {/await}
-  {:else if router.route === "benchmarks"}
-    {#await loadBenchmarks()}
-      <div class="page-pending"></div>
-    {:then { default: Benchmarks }}
-      <Benchmarks />
-    {/await}
-  {:else if router.route === "blog"}
-    {#await loadArticle()}
-      <div class="page-pending"></div>
-    {:then { default: Article }}
-      <Article />
+      {#if stage}<Try {stage} />{/if}
+    {:catch}
+      {@render unavailable()}
     {/await}
   {:else}
-    {#await loadNotFound()}
-      <div class="page-pending"></div>
-    {:then { default: NotFound }}
-      <NotFound />
+    {#await pages[router.route]()}
+      <div class="page-pending" role="status">Loading page…</div>
+    {:then { default: Page }}
+      <Page />
+    {:catch}
+      {@render unavailable()}
     {/await}
   {/if}
 </main>
@@ -148,7 +86,11 @@
   /* Holds the footer below the fold while a lazily loaded page arrives. */
   .page-pending {
     min-height: 100vh;
+    padding-top: 30vh;
+    text-align: center;
+    pointer-events: auto;
   }
+  .page-pending a { margin-inline: 1rem; }
   .stage {
     position: fixed;
     inset: 0;
@@ -169,6 +111,12 @@
     bottom: auto;
     height: 100vh;
     height: 100lvh;
+  }
+  @media (min-width: 1000px) {
+    .stage.hero {
+      transform: translateX(min(13vw, 220px));
+      mask-image: linear-gradient(90deg, transparent, black 30%);
+    }
   }
   .stage :global(canvas) {
     display: block;

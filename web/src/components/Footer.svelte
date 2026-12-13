@@ -7,7 +7,7 @@
   <div class="container inner">
     <div class="about">
       <a class="brand" href={router.href("home")}><Logo size={20} /><span>Epzero</span></a>
-      <p>An HNSW vector database written from scratch in C++20, compiled to WebAssembly for this site. Searches run on your device; result photos load from Flickr, and the site uses Cloudflare's page analytics.</p>
+      <p>An HNSW vector database written from scratch in C++20, compiled to WebAssembly for this site. Searches run on your device. Flickr serves the photos and Cloudflare provides page analytics.</p>
     </div>
     <nav class="cols" aria-label="Footer">
       <div class="col">
@@ -22,14 +22,16 @@
         <a href={router.href("download")}>Download</a>
         <a href={router.href("benchmarks")}>Benchmarks</a>
         <a href={router.href("blog")}>Blog</a>
+        <a href={router.href("benchmarks", "#advisor")}>Workload advisor</a>
         <a href={router.href("home", "#pro")}>Epzero Pro</a>
       </div>
       <div class="col">
         <span class="heading">Source</span>
+        <a href={router.href("home", "#contribute")}>Contribute to OSS</a>
         <a href="https://github.com/Lazeeez/Epzero" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
         <a href="https://pypi.org/project/epzero/" target="_blank" rel="noopener noreferrer">PyPI ↗</a>
         <a href="https://github.com/Lazeeez/Epzero/blob/main/docs/performance.md" target="_blank" rel="noopener noreferrer">Benchmark log ↗</a>
-        <a href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20Early%20Access">Early access</a>
+        <a href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20License">Pro licensing</a>
       </div>
     </nav>
     <p class="credits">

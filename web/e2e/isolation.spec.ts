@@ -15,7 +15,7 @@ test("the service worker makes the page multithreaded, even after a hard refresh
   await expect.poll(() => isolated(page), { timeout: 30_000 }).toBe(true);
 
   const lab = page.locator("#lab");
-  await lab.scrollIntoViewIfNeeded();
+  await lab.getByRole("button", { name: /Open benchmark lab/ }).click();
   await expect(lab.locator(".env")).toContainText("threads", { timeout: 30_000 });
   await expect(lab.locator(".env")).not.toContainText("1 thread");
 
@@ -23,11 +23,12 @@ test("the service worker makes the page multithreaded, even after a hard refresh
   const session = await page.context().newCDPSession(page);
   await session.send("Page.reload", { ignoreCache: true });
   await expect.poll(() => isolated(page), { timeout: 30_000 }).toBe(true);
-  await page.locator("#lab").scrollIntoViewIfNeeded();
+  await page.locator("#lab").getByRole("button", { name: /Open benchmark lab/ }).click();
   await expect(page.locator("#lab .env")).toContainText("threads", { timeout: 30_000 });
 
   // The index loads multithreaded too, and a search works.
   await page.goto("try");
+  await page.getByRole("button", { name: /Load photo index/ }).click();
   await expect(page.locator(".result")).toHaveCount(12, { timeout: 150_000 });
   expect(await isolated(page)).toBe(true);
   expect(errors).toEqual([]);
@@ -43,7 +44,7 @@ test("when isolation is impossible, it says so and stays usable, without reload 
   page.on("load", () => loads++);
   await page.goto("benchmarks");
   const lab = page.locator("#lab");
-  await lab.scrollIntoViewIfNeeded();
+  await lab.getByRole("button", { name: /Open benchmark lab/ }).click();
   await expect(lab.locator(".env")).toContainText("1 thread", { timeout: 30_000 });
   await expect(lab.getByRole("button", { name: /Reload to use all \d+ cores/ })).toBeVisible();
   await page.waitForTimeout(3000);
@@ -53,6 +54,7 @@ test("when isolation is impossible, it says so and stays usable, without reload 
 test("after one visit, the playground works offline", async ({ page, context }) => {
   test.setTimeout(300_000);
   await page.goto("try");
+  await page.getByRole("button", { name: /Load photo index/ }).click();
   const panel = page.getByRole("complementary", { name: "Search" });
   await expect(panel.locator(".result")).toHaveCount(12, { timeout: 150_000 });
   await expect.poll(() => isolated(page), { timeout: 30_000 }).toBe(true);
@@ -60,6 +62,7 @@ test("after one visit, the playground works offline", async ({ page, context }) 
 
   await context.setOffline(true);
   await page.reload();
+  await page.getByRole("button", { name: /Load photo index/ }).click();
   await expect(panel.locator(".result")).toHaveCount(12, { timeout: 60_000 });
   await panel.locator(".result").nth(1).click();
   await expect(panel.locator(".results h2")).toContainText("Photos like");

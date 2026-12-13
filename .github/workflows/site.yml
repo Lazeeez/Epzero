@@ -20,7 +20,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Verify release measurements before building
-        run: python3 scripts/pace/tests/test_release_pilot.py
+        run: |
+          python3 scripts/pace/tests/test_release_pilot.py
+          python3 scripts/pace/tests/test_release_server.py
       - uses: mymindstorm/setup-emsdk@v14
         with:
           version: 6.0.10
@@ -174,9 +176,15 @@ jobs:
         id: smoke
         if: steps.creds.outputs.ok == 'true'
         run: |
-          for path in / /try /benchmarks /models/clip-vit-base-patch32/config.json; do
+          for path in / /try /download /play /cluster /benchmarks /blog /models/clip-vit-base-patch32/config.json; do
             status=$(curl -s -o /dev/null -w "%{http_code}" "https://epzero.dev$path")
             echo "$path -> $status"
             [ "$status" = "200" ]
+          done
+          for study in fashion pace; do
+            for table in summary sweeps; do
+              file="benchmarks/$study-130-140-$table.csv"
+              curl -fsS "https://epzero.dev/$file" | cmp - "web/dist/$file"
+            done
           done
           curl -sI https://epzero.dev/ | grep -i "cross-origin-embedder-policy: require-corp"

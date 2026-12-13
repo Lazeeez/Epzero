@@ -31,6 +31,9 @@ test("every page's raw HTML is ready for search engines", async ({ request, base
     descriptions.add(description);
     expect(html, path).toContain(`<link rel="canonical" href="https://epzero.dev/${path}" />`);
     expect(html, path).toContain(`<meta property="og:url" content="https://epzero.dev/${path}" />`);
+    expect(html, path).toContain(`<meta property="og:description" content="${description}" />`);
+    expect(html, path).toContain(`<meta name="twitter:description" content="${description}" />`);
+    expect(html, path).toContain('<meta property="og:image" content="https://epzero.dev/og.jpg" />');
     expect(html, path).toMatch(/<noscript><main[^>]*><h1>[^<]+<\/h1>/);
     const ld = JSON.parse(html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/)![1]);
     expect(ld["@graph"].map((node: { "@type": string }) => node["@type"])).toEqual(["WebSite", "Person", "WebApplication"]);
@@ -43,6 +46,10 @@ test("every page's raw HTML is ready for search engines", async ({ request, base
   expect(article).toContain("Count bytes before timing");
   expect(article).toContain('"@type":"BlogPosting"');
   expect(article).toContain("https://github.com/Lazeeez/Epzero");
+
+  const preview = await request.get("og.jpg");
+  expect(preview.status()).toBe(200);
+  expect(preview.headers()["content-type"]).toContain("image/jpeg");
 
   const sitemap = await (await request.get("sitemap.xml")).text();
   for (const { path } of pages) expect(sitemap).toContain(`<loc>https://epzero.dev/${path}</loc>`);

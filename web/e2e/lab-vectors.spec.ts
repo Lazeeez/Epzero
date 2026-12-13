@@ -42,7 +42,7 @@ test("the lab benchmarks the visitor's own vectors: .npy and CSV, with a readabl
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("benchmarks");
   const lab = page.locator("#lab");
-  await lab.scrollIntoViewIfNeeded();
+  await lab.getByRole("button", { name: /Open benchmark lab/ }).click();
   await expect(lab.locator(".env")).toContainText("SIMD128", { timeout: 30_000 });
   await lab.getByRole("radio", { name: /Your vectors/ }).click();
   const run = lab.getByRole("button", { name: "Run on this device" });

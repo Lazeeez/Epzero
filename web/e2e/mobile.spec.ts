@@ -11,6 +11,7 @@ test("phone: explainer stepper, expandable search sheet and blog table cards", a
 
   // The explainer steps with buttons, without scrolling the page; only the current step is reachable.
   await page.goto("./");
+  await page.getByRole("button", { name: /Start walkthrough/ }).click();
   const stepper = page.getByRole("navigation", { name: "Explanation steps" });
   await stepper.scrollIntoViewIfNeeded();
   const steps = page.locator("#how .step");
@@ -27,7 +28,9 @@ test("phone: explainer stepper, expandable search sheet and blog table cards", a
   await expect(steps.nth(0)).toHaveClass(/active/);
   const pro = page.locator("#pro");
   await pro.scrollIntoViewIfNeeded();
-  await expect(pro.getByRole("heading", { level: 2 })).toContainText("SAH-SQ4");
+  await expect(pro.getByRole("heading", { name: "When your vectors outgrow memory." })).toBeVisible();
+  await expect(pro).toContainText("Pro 1.4.0");
+  await expect(pro).toContainText("SAH-SQ4");
   expect(await fits(page)).toBe(true);
 
   // Tablet portrait (768px): navigation switches cleanly to the drawer and nothing overflows sideways.
@@ -38,6 +41,7 @@ test("phone: explainer stepper, expandable search sheet and blog table cards", a
 
   // The search sheet expands for the results and shrinks back to show the graph.
   await page.goto("try");
+  await page.getByRole("button", { name: /Load photo index/ }).click();
   const panel = page.getByRole("complementary", { name: "Search" });
   await expect(panel.locator(".result").first()).toBeVisible({ timeout: 150_000 });
   const half = (await panel.boundingBox())!.height;

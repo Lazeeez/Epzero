@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount, untrack } from "svelte";
   import { engine, type SearchOutcome } from "../../lib/engine/engine.svelte";
   import { agreement } from "../../lib/engine/trace-analysis";
   import { router } from "../../lib/router.svelte";
@@ -7,31 +8,74 @@
 
   let live = $state.raw<SearchOutcome | null>(null);
   let queries = $state(0);
-  let visible = $state(true);
+  let visible = $state(false);
   let hero: HTMLElement | undefined = $state();
+  let enabled = $state(false);
+  let started = $state(false);
+  let paused = $state(false);
+  let inTab = $state(!document.hidden);
+  let busy = $state(false);
+  let mounted = false;
+  const running = $derived(enabled && visible && inTab && !paused);
 
-  // Live demo: a real query every few seconds, on the real index, while the hero is on screen.
-  $effect(() => {
-    if (engine.status !== "ready" || !visible) return;
-    let timer = 0;
-    let cancelled = false;
-    const tick = async () => {
-      try {
-        const outcome = await engine.search({ kind: "id", id: engine.randomId() }, 64, 12);
-        if (cancelled) return;
-        live = outcome;
-        queries++;
-        sceneController.scene?.play(outcome.trace, { flyTo: false, durationScale: 0.7 });
-      } catch {
-        /* the next tick retries */
-      }
-      if (!cancelled) timer = window.setTimeout(tick, 5200);
-    };
-    timer = window.setTimeout(tick, queries ? 1500 : 400);
+  onMount(() => {
+    mounted = true;
+    const motion = matchMedia("(prefers-reduced-motion: reduce)");
+    const connection = (navigator as Navigator & {connection?: {saveData?: boolean; effectiveType?: string}}).connection;
+    // The search index is ~20 MB. Leave it opt-in on constrained connections.
+    const slow = ["slow-2g", "2g", "3g"].includes(connection?.effectiveType ?? "");
+    enabled = !motion.matches && !connection?.saveData && !slow;
+    const visibility = () => inTab = !document.hidden;
+    const reduce = () => { if (motion.matches) paused = true; };
+    motion.addEventListener("change", reduce);
+    document.addEventListener("visibilitychange", visibility);
     return () => {
-      cancelled = true;
-      clearTimeout(timer);
+      mounted = false;
+      motion.removeEventListener("change", reduce);
+      document.removeEventListener("visibilitychange", visibility);
     };
+  });
+
+  $effect(() => {
+    // Direct chapter links should not download the photo index or WebGL bundle.
+    if (!running || started) return;
+    const timer = setTimeout(() => started = true, 150);
+    return () => clearTimeout(timer);
+  });
+  $effect(() => {
+    if (!started) return;
+    const stage = document.querySelector<HTMLDivElement>(".stage");
+    if (!stage) return;
+    untrack(() => {
+      void engine.useDemo();
+      sceneController.setMode("hero");
+      void sceneController.attach(stage);
+    });
+    return () => sceneController.setMode("hidden");
+  });
+  $effect(() => {
+    if (started && sceneController.ready) sceneController.sync();
+  });
+  $effect(() => sceneController.setVisible(running));
+  async function next() {
+    if (busy || engine.status !== "ready" || engine.source !== "demo") return;
+    busy = true;
+    try {
+      const outcome = await engine.search({ kind: "id", id: engine.randomId() }, 64, 12);
+      if (!mounted) return;
+      live = outcome;
+      queries++;
+      if (running) sceneController.scene?.play(outcome.trace, { flyTo: false, durationScale: 0.7 });
+    } catch {
+      // The next query retries after an index change.
+    } finally {
+      busy = false;
+    }
+  }
+  $effect(() => {
+    if (!started || !running || engine.status !== "ready" || busy) return;
+    const timer = setTimeout(next, live ? 5200 : 400);
+    return () => clearTimeout(timer);
   });
 
   // The 3D backdrop fades as the story scrolls past the hero; the demo pauses off screen.
@@ -56,7 +100,6 @@
     const observer = new IntersectionObserver(
       ([entry]) => {
         visible = entry.isIntersecting;
-        sceneController.setVisible(visible);
       },
       { threshold: 0 },
     );
@@ -73,30 +116,37 @@
   const time = (us: number) => (us >= 1000 ? `${(us / 1000).toFixed(1)} ms` : `${Math.round(us)} µs`);
 </script>
 
-<section class="hero" bind:this={hero} aria-labelledby="hero-title">
+<section class="hero" id="intro" bind:this={hero} aria-labelledby="hero-title">
   <div class="shade" aria-hidden="true"></div>
   <div class="container content">
-    <p class="eyebrow"><span class="pulse" aria-hidden="true"></span> Running live in this tab</p>
+    <p class="eyebrow">
+      {#if running}<span class="pulse" aria-hidden="true"></span>{/if}
+      {enabled ? paused ? "Live demo paused" : engine.status === "ready" ? "Running live in this tab" : "In-browser demo" : "Epzero · C++20 and WebAssembly"}
+    </p>
     <h1 id="hero-title"><span class="gradient-text">A vector database,</span><br />built from scratch.</h1>
     <p class="lede">
-      Epzero is an HNSW search engine I wrote in C++20: hand-tuned SIMD, lock-free reads, 8-bit quantization, a crash-safe
-      write-ahead log and replication. Behind this text, it's searching <strong>{(engine.count || 29825).toLocaleString()} photos</strong>
-      on your CPU, compiled to WebAssembly.
+      Run vector search inside your app. Epzero’s open-source engine finds related products, documents and images without a separate server.
+      {#if enabled}
+        Watch it search <strong>29,825 photos</strong> right here in your browser.
+      {:else}
+        Start a live search across <strong>29,825 photos</strong> on your device, or explore the CPU benchmarks.
+      {/if}
     </p>
     <div class="actions">
       <a class="btn btn-primary" href={router.href("try")}>Search it yourself <span aria-hidden="true">→</span></a>
-      <a class="btn btn-ghost" href="#how">How it works</a>
+      <a class="btn btn-ghost" href="#uses">Explore use cases</a>
     </div>
 
     <div class="telemetry num" aria-live="polite">
-      {#if engine.status === "ready" && engine.graph}
+      {#if !enabled}
+        <button class="retry" onclick={() => { paused = false; enabled = true; }}>Start live demo (~20 MB)</button>
+      {:else if engine.status === "ready" && engine.graph}
         {#if engine.graph.prebuilt}
           <span><i class="ok"></i>Index ready in {Math.max(1, Math.round(engine.buildMs))} ms · prebuilt graph</span>
         {:else}
           <span><i class="ok"></i>Index built in {(engine.buildMs / 1000).toFixed(1)} s on {engine.graph.threads} {engine.graph.threads === 1 ? "thread" : "threads"}</span>
         {/if}
         <span>{engine.graph.maxLevel + 1} layers</span>
-        <span>WebAssembly SIMD128</span>
       {:else if engine.status === "error"}
         <span class="failed">The in-browser engine couldn't start: {engine.error}</span>
         {#if !engine.unsupported}<button class="retry" onclick={() => engine.retry()}>Try again</button>{/if}
@@ -105,6 +155,13 @@
         <span class="bar"><b style:width="{(engine.progress * 100).toFixed(1)}%"></b></span>
       {/if}
     </div>
+    <div class="demo-controls" data-running={running}>
+      {#if enabled}
+        <button onclick={() => paused = !paused}>{paused ? "▶ Resume demo" : "Ⅱ Pause demo"}</button>
+        <button disabled={engine.status !== "ready" || busy} onclick={next}>Next query →</button>
+      {/if}
+      <a href={router.href("benchmarks")}>CPU benchmarks →</a>
+    </div>
   </div>
 
   {#if live}
@@ -112,7 +169,7 @@
     {#key queries}
       <aside class="live card" aria-label="Live query">
         <header>
-          <span class="tag">Live query</span>
+          <span class="tag">Live query #{queries}</span>
           <span class="num">{time(trace.micros)}</span>
         </header>
         <div class="strip">
@@ -123,14 +180,16 @@
           {/each}
         </div>
         <p class="num">
-          Scanned {((trace.distanceComputations / engine.count) * 100).toFixed(1)}% of the photos ·
-          {agreement(trace)}/{trace.results.length} match an exact scan · {Math.round(trace.exactMicros / Math.max(trace.micros, 1))}× faster
+          {trace.distanceComputations.toLocaleString()} distances ·
+          {agreement(trace)}/{trace.results.length} match an exact scan
         </p>
       </aside>
     {/key}
+  {:else if enabled && engine.status !== "error"}
+    <div class="placeholder" aria-hidden="true"></div>
   {/if}
 
-  <a class="scroll" href="#problem" aria-label="Scroll to the story">
+  <a class="scroll" href="#uses" aria-label="Scroll to the story">
     <span></span>
   </a>
 </section>
@@ -147,7 +206,7 @@
     position: absolute;
     inset: 0;
     background:
-      radial-gradient(ellipse 70% 60% at 18% 45%, color-mix(in srgb, var(--page) 88%, transparent), transparent 70%),
+      radial-gradient(ellipse 76% 72% at 20% 48%, var(--page), color-mix(in srgb, var(--page) 74%, transparent) 36%, transparent 68%),
       linear-gradient(180deg, transparent 70%, var(--page));
     pointer-events: none;
   }
@@ -192,12 +251,36 @@
     padding: 0 24px;
     font-size: 15.5px;
   }
+  .demo-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    margin-top: 8px;
+    gap: 0 18px;
+    font: 500 13px var(--font);
+    color: var(--text-2);
+  }
+  .demo-controls button, .demo-controls a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 40px;
+    background: transparent;
+    border: 0;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    padding: 0;
+  }
+  .demo-controls a { color: var(--accent-strong); }
+  .demo-controls button:disabled { opacity: .55; cursor: wait; }
+  .demo-controls :is(a,button):hover { text-decoration: underline; text-underline-offset: 4px; }
   .telemetry {
+    min-height: 22px;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 8px 22px;
-    margin-top: 40px;
+    margin-top: 28px;
     color: var(--muted);
     font: 12.5px var(--mono);
   }
@@ -245,6 +328,7 @@
     background: linear-gradient(90deg, var(--accent), var(--accent-2));
     transition: width 0.25s var(--ease);
   }
+  .placeholder { display: none; }
   .live {
     position: absolute;
     right: max(24px, calc((100% - var(--content)) / 2));
@@ -347,6 +431,7 @@
       align-content: center;
       gap: 28px;
     }
+    .placeholder { display: block; height: 128px; }
     .live {
       position: relative;
       right: auto;
@@ -362,8 +447,11 @@
   }
   @media (max-width: 900px) {
     .live {
-      display: none;
+      width: min(350px, calc(100% - 40px));
+      margin-inline: auto;
     }
+    .strip :global(.thumb) { width: clamp(32px, 11vw, 48px); height: clamp(32px, 11vw, 48px); }
+    .live p { font-size: 11px; }
     /* On narrow screens the text sits over the graph: veil it more. */
     .shade {
       background: linear-gradient(180deg, color-mix(in srgb, var(--page) 52%, transparent), color-mix(in srgb, var(--page) 84%, transparent) 55%, var(--page));

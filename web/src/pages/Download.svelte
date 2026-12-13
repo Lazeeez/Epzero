@@ -4,6 +4,8 @@
   import { router } from "../lib/router.svelte";
   import { spotlight } from "../lib/spotlight";
 
+  import { install, program, steps } from "../lib/quickstart";
+
   const NEW = "1.3";
   const features = [
     {
@@ -25,154 +27,22 @@
       figure: "Optional fingerprint validation on open",
     },
     {
-      title: "Native CUDA GPU & Multi-GPU",
-      since: "1.2",
-      text: "Optional C++ CUDA backend (EPZERO_BUILD_CUDA=AUTO|ON): GpuIndex FP32/FP16 Tensor-Core GEMM exact search, GpuHnswIndex with 4× SQ8 + on-GPU FP16/FP32 exact rerank, MultiGpuHnswIndex sharding, zero-rebuild Index.to_gpu(), and cuBLAS PCA/exact-kNN offload.",
-      figure: "Single-GPU & Multi-GPU HNSW with on-GPU exact top-K rerank",
-    },
-    {
-      title: "Self-healing upkeep & presets",
-      since: "1.2",
-      text: "BuildPreset (fast, streaming, high_recall), online auto_shift_fallback with search_stats() telemetry for out-of-distribution queries, and zero-knob epzero.auto_maintain() / Collection.maintain() closing the health() → repair loop in place.",
-      figure: "Presets + online shift rescue + one-call self-healing",
-    },
-    {
-      title: "Sparse, ColBERT, Binary & Text v2",
-      since: "1.2",
-      text: "Native SparseIndex (Block-Max WAND for SPLADE/BGE-M3/BM42), MultiVectorIndex (ColBERT/ColPali MaxSim in FP32 or 4× SQ8), BinaryIndex (32× POPCNT HNSW), TextIndex v2 (Unicode folding, CJK bigrams, phrases, prefix, fuzzy), and Index.add_int8().",
-      figure: "Dense + BM25 v2 + Sparse + ColBERT + Binary in one engine",
-    },
-    {
-      title: "Metadata v2 & payload links",
-      since: "1.2",
-      text: "Array fields ($contains_any/$contains_all), GeoPoint ($geo_radius Haversine with latitude bands), opt-in 3-gram $contains index, compound $and/$or/$not, in-place patch(), facets()/stats(), and Qdrant-style build_payload_links().",
-      figure: "Sublinear prefix, geo, trigram & selective-filter search",
-    },
-    {
-      title: "4-bit RaBitQ & auto-4bit",
-      since: "1.2",
-      text: "Extended 4-bit RaBitQ (keep_vectors=False) with 4-way SIMD integer scoring, rotated 4-bit principal directions (1.1), and smart auto-4bit on flat high-dimensional spaces (nav_dim=0, dim>=256, recall<=0.96).",
-      figure: "Set keep_vectors=False to omit full vectors",
-    },
-    {
-      title: "Multi-modal WAL & REST server",
-      since: "1.2",
-      text: "Crash-safe multi-modal Collection.open() (Database CRC32C WAL with batched group commit + docs.wal + Sparse/ColBERT/Binary persistence) plus the zero-dependency epzero-serve / EpzeroServer HTTP/REST server with OpenAPI 3.0 and Bearer auth.",
-      figure: "epzero-serve --data-dir ./col --port 8080 --auth-token …",
-    },
-    {
-      title: "ARMv8.2 SDOT & hardened cluster",
-      since: "1.2",
-      text: "Runtime-dispatched ARMv8.2 SDOT (vdotq_s32) SQ8/SQ4 kernels plus end-to-end TLS & Bearer auth between epzero-router and epzero-node, quorum writes (-min-isr, -strict-failover), and replicated Dense, Sparse, MultiVector & Binary sidecars.",
-      figure: "AVX-512 · AVX2/VNNI · NEON/SDOT · CUDA · WASM SIMD128",
-    },
-    {
-      title: "Atomic collections & CLI",
+      title: "Combine keywords and meaning",
       since: "1.0",
-      text: "epzero.ir.Collection saves vectors, text and IDs as atomic generation snapshots with live-only v2 metadata, compaction (--shrink-capacity) and the epzero-collection CLI.",
-      figure: "epzero-collection build · upsert · query · compact · prune",
+      text: "Match a product code with BM25 and a description with vector search. Fuse both rankings and apply metadata filters to narrow the results.",
+      figure: "TextIndex · hybrid_search · Metadata",
     },
     {
-      title: "Faster search & 4-way SIMD",
-      since: "1.0",
-      text: "4-way unrolled AVX2/VNNI/AVX-512/F16C kernels, zero-branch search dispatch, an 8-byte branchless Beam, transposed outlier projection and sliding-window rerank prefetch.",
-      figure: "CPU kernels are selected at runtime",
+      title: "Store several kinds of embeddings",
+      since: "1.2",
+      text: "Use sparse weights for terms, token vectors for passage retrieval or binary fingerprints for similarity search.",
+      figure: "SparseIndex · MultiVectorIndex · BinaryIndex",
     },
     {
-      title: "Filtered hybrid & live guard",
-      since: "1.0",
-      text: "Native C++ filters on TextIndex.search and hybrid_search, live add()/reserve() while RecallGuard is attached, striped writer locks and contiguous TombstoneBeam.",
-      figure: "Zero post-filter over-fetching in BM25 and hybrid",
-    },
-    {
-      title: "Lean framework adapters",
-      since: "1.0",
-      text: "LangChain, LlamaIndex and Haystack stores read vectors straight from the engine (no duplicate Python vector arrays) and load native index.epzero directly.",
-      figure: "Direct native persistence, no load-time graph rebuild",
-    },
-    {
-      title: "Maintain incoming links",
-      since: "0.6",
-      text: "Measure retrieval separately by insertion cohort. extra_backlinks and refine_links(first=…) let you trade insertion and maintenance work for more graph connections.",
-      figure: "Check recall separately for newly inserted vectors",
-    },
-    {
-      title: "Searches deeper at k = 100",
-      since: "0.6",
-      text: "With a walk on principal directions, the re-rank with full vectors now scores as many candidates as the beam holds, so wide searches find their last neighbours.",
-      figure: "Tune the search effort at your actual retrieval depth",
-    },
-    {
-      title: "4-bit codes",
-      since: "0.6",
-      text: "code_bits=4 walks the same graph on half the bytes per node, with kernels for AVX2, AVX-512, VNNI and NEON. Opt-in: it pays on some embeddings and not others.",
-      figure: "Four bits per code component",
-    },
-    {
-      title: "The right walk for unlike queries",
-      since: "0.6",
-      text: "check_walk=True, with your queries: when they don't look like the data, the build times walking on the data's directions against not, and keeps the faster. Opt-in.",
-      figure: "Test the walk against representative queries",
-    },
-    {
-      title: "Clear errors",
-      since: "0.6",
-      text: "NaN and infinite vectors are refused with their row; other libraries' metric names and pathlib paths are accepted; a negative k says so.",
-      figure: "ValueError: row 42 contains NaN (column 5)",
-    },
-    {
-      title: "Configures itself",
-      since: "0.4",
-      text: "epzero.build chooses 8-bit codes, principal directions, build passes, the re-rank and the beam width for your recall target, and times prefetching on your CPU.",
-      figure: "Inspect the plan stored with the index",
-    },
-    {
-      title: "Keeps itself accurate",
-      since: "0.5",
-      text: "health() says when an index needs recalibrating, requantizing, compacting or rebuilding, and each fix runs in place.",
-      figure: "Monitor recall before and after maintenance",
-    },
-    {
-      title: "Spots unlike queries",
-      since: "0.5",
-      text: "check_queries() measures whether queries look like the data. Text searching images doesn't, and recall calibrated on the data then overstates theirs.",
-      figure: "Use a separate query sample for recalibration",
-    },
-    {
-      title: "Grows in place",
-      since: "0.5",
-      text: "add() past capacity copies the nodes into larger blocks and keeps the graph, so stores no longer rebuild themselves as they fill.",
-      figure: "Add new batches to the existing index",
-    },
-    {
-      title: "Metadata in the engine",
-      since: "0.5",
-      text: "Typed fields per label with an inverted index; equality, set and range filters compile into the search's own filter.",
-      figure: "{\"year\": {\"$gte\": 2022}, \"lang\": [\"en\", \"de\"]}",
-    },
-    {
-      title: "LangChain, LlamaIndex, Haystack",
-      since: "0.5",
-      text: "A vector store for each, with filters run in the engine.",
-      figure: "Each passes its framework's own test suite",
-    },
-    {
-      title: "Retrieval evaluation",
-      since: "0.5",
-      text: "epzero.ir: documents under string ids, dense, keyword and hybrid runs, TREC run files, and nDCG, MAP, recall and MRR scored exactly as trec_eval does.",
-      figure: "Measure nDCG and recall against relevance judgments",
-    },
-    {
-      title: "Stemmed keyword search",
-      since: "0.5",
-      text: "BM25 reduces English words to their Porter stems, so “connections” finds “connected”; the same algorithm Lucene uses.",
-      figure: "Evaluate stemming on your corpus",
-    },
-    {
-      title: "Linux, macOS and Windows",
-      since: "0.5",
-      text: "Wheels for x86-64 and ARM64 Linux, Apple silicon and Intel Macs, and Windows, for Python 3.10–3.13. 16-bit full vectors halve memory, opt-in.",
-      figure: "One C++ engine, built with GCC, Clang and MSVC",
+      title: "Check search quality as you grow",
+      since: "1.2",
+      text: "Inspect index health after a batch. Use representative queries to recalibrate search effort and measure recall on a separate sample.",
+      figure: "health · recalibrate · auto_maintain",
     },
   ];
 
@@ -180,134 +50,118 @@
     {
       id: "build",
       name: "Build and search",
-      note: "No settings needed. The plan lists every choice and the reason for it, and is saved inside the index.",
-      code: `import numpy as np
-import epzero
-
-vectors = np.load("embeddings.npy")                  # (n, dim) float32
-index = epzero.build(vectors, metric="cosine")       # configured for this data and this machine
-labels, distances = index.search(queries, k=10)      # at the effort calibrated for recall 0.95
-print(index.plan)                                    # every choice, and why
-
-index = epzero.build(vectors, metric="cosine", recall=0.99)          # another target
-index = epzero.build(vectors, metric="cosine", preset="streaming")   # fast | streaming | high_recall
-index = epzero.build(vectors, metric="cosine", queries=my_queries)   # calibrate on real queries
-index.save("my.epz")                                 # the settings travel with the index
-index = epzero.Index.load("my.epz")`,
+      note: "Run this as a Python script after installing Epzero. It prints ten row IDs for the first query. Replace the generated vectors and queries with your own embeddings when you’re ready.",
+      code: program,
     },
     {
       id: "upkeep",
       name: "Keep it accurate",
       since: "1.2",
-      note: "An index keeps changing after the build. health() reports drift or churn, search_stats() tracks online shift fallbacks, and auto_maintain() runs only the repairs needed in place.",
-      code: `print(index.health())                                # growth, deletes, code drift, fit of the directions, advice
-labels, dists, stats = index.search_stats(queries, k=10)
-print(stats["shift_fallback_rate"])                  # online OOD shift rescue rate (auto_shift_fallback=True)
-report = epzero.auto_maintain(index, queries=queries)  # zero-knob closed-loop upkeep (compact / retrain / recalibrate)
-print(report.actions_taken)
-index.add(new_vectors)                               # grows in place past its capacity`,
+      note: "Inspect the index after adding a batch. In production, use representative queries to check how much accuracy changes.",
+      code: program + "\n\n" + `new_vectors = rng.standard_normal((100, 128), dtype=np.float32)
+index.add(new_vectors)
+print(index.health())
+report = epzero.auto_maintain(index, queries=queries)
+print(report["actions"])`,
     },
     {
       id: "growing",
       name: "Keep growing",
       since: "0.6",
-      note: "A graph grown by appending finds its newest vectors less often than a rebuild would. Two options make batches behave like a rebuild.",
-      code: `index = epzero.build(vectors, extra_backlinks=8)    # each insertion is also linked from 8 nearby nodes
-first = len(index)                                  # before a batch (nothing removed since)
-index.add(batch, labels=batch_labels)
-index.refine_links(ef=100, first=first)             # at a checkpoint: reconnect the batch`,
+      note: "A new batch can be harder to find. Try adding backlinks at insertion and refining the new nodes afterwards. Check recall before and after on your own data.",
+      code: steps[0].code + "\n\n" + `index = epzero.build(vectors, extra_backlinks=8)
+first = len(index)
+batch = rng.standard_normal((100, 128), dtype=np.float32)
+index.add(batch)
+index.refine_links(ef=100, first=first)
+print(index.search(batch[:1], k=3)[0])`,
     },
     {
       id: "multimodal",
       name: "Multi-modal",
       since: "1.2",
-      note: "Native C++ indexes for SPLADE/BGE-M3 sparse vectors (exact Block-Max WAND), ColBERT/ColPali late-interaction MaxSim (FP32 or 4× SQ8), and 32× bit-packed binary Hamming HNSW.",
-      code: `import numpy as np, epzero
+      note: "Try three small examples. Sparse vectors match terms, multi-vector search compares tokens, and binary search compares bit patterns.",
+      code: `import numpy as np
+import epzero
 
-# Sparse vectors (SPLADE / BGE-M3 / BM42) with Block-Max WAND
 sparse = epzero.SparseIndex()
-sparse.add(0, np.array([12, 88], dtype=np.uint32), np.array([1.4, 0.9], dtype=np.float32))
-s_labels, s_scores = sparse.search(np.array([12], dtype=np.uint32), np.array([1.0], dtype=np.float32), k=10)
+terms = np.array([12, 88], dtype=np.uint32)
+weights = np.array([1.4, 0.9], dtype=np.float32)
+sparse.add(0, terms, weights)
+print(sparse.search(terms[:1], weights[:1], k=1))
 
-# ColBERT / ColPali MaxSim (FP32 or 4x compressed SQ8)
+rng = np.random.default_rng(42)
+doc_tokens = rng.standard_normal((12, 128), dtype=np.float32)
 colbert = epzero.MultiVectorIndex(dim=128, metric="cosine", quantize_sq8=True)
-colbert.add(0, doc_tokens)                  # shape (n_tokens, 128)
-c_labels, c_scores = colbert.search(query_tokens, k=10)
+colbert.add(0, doc_tokens)
+print(colbert.search(doc_tokens[:2], k=1))
 
-# 32x bit-packed Binary Hamming HNSW (hardware POPCNT)
+vectors = rng.standard_normal((100, 1024), dtype=np.float32)
 binary = epzero.BinaryIndex(dim_bits=1024)
 binary.add_float(vectors)
-b_labels, b_dists = binary.search_float(queries, k=10)`,
+print(binary.search_float(vectors[:1], k=3))`,
     },
     {
       id: "gpu",
       name: "CUDA GPU",
       since: "1.2",
-      note: "Optional native CUDA C++ backend (build with -DEPZERO_BUILD_CUDA=ON): FP32/FP16 Tensor-Core exact search, SQ8 + on-GPU FP16/FP32 exact-rerank GPU HNSW, MultiGpuHnswIndex, zero-rebuild CPU-to-GPU transfer, and cuBLAS PCA/exact-kNN offload.",
-      code: `import epzero
-
-if epzero.gpu_available():
-    # Exact batched search on Tensor Cores (FP16 or FP32)
-    flat_gpu = epzero.GpuIndex(dim=768, metric="cosine", use_fp16=True)
-    flat_gpu.add(vectors)
-    labels, dists = flat_gpu.search(queries, k=10)
-
-    # Or move an existing CPU HNSW graph straight to the GPU (4x SQ8 + on-GPU FP16 exact rerank)
-    gpu_hnsw = index.to_gpu(use_sq8=True, rerank_on_gpu=True)
-    labels, dists = gpu_hnsw.search(queries, k=10, ef=64)`,
+      note: "Requires a separate CUDA build and compatible hardware. The CPU wheel can run the availability check.",
+      code: steps[0].code + "\n\n" + `if epzero.gpu_available():
+    flat = epzero.GpuIndex(dim=128, metric="cosine", use_fp16=True)
+    flat.add(vectors)
+    print(flat.search(queries, k=10)[0])
+else:
+    print("CUDA unavailable. Check your build and device.")`,
     },
     {
       id: "filters",
       name: "Metadata v2",
       since: "1.2",
-      note: "Typed scalar, array and geo fields per label with inverted, latitude-band geo, and opt-in 3-gram substring indexes, plus Qdrant-style payload-aware HNSW shortcut edges.",
-      code: `meta = epzero.Metadata()
-meta.enable_trigram_index("title")
-meta.set_many(labels, [
-    {"lang": "en", "year": 2024, "tags": ["rag", "cpp"], "loc": {"lat": 37.77, "lon": -122.42}, "title": "Epzero Guide"},
-    ...,
+      note: "Restrict search to a set of document IDs. Here the first two rows have different languages and only one satisfies both conditions.",
+      code: program + "\n\n" + `meta = epzero.Metadata()
+meta.set_many([0, 1], [
+    {"lang": "en", "year": 2024},
+    {"lang": "de", "year": 2021},
 ])
-allowed = meta.select({"$and": [
-    {"lang": ["en", "de"], "year": {"$gte": 2022}},
-    {"tags": {"$contains_any": ["rag"]}},
-    {"loc": {"$geo_radius": {"lat": 37.78, "lon": -122.41, "radius_m": 5000}}},
-    {"title": {"$contains": "epzero", "$icase": True}},
-]})
-labels, distances = index.search(queries, k=10, filter=index.filter(allowed))
-index.build_payload_links([en_labels, de_labels])              # shortcut edges for selective filters`,
+allowed = meta.select({"lang": "en", "year": {"$gte": 2022}})
+print(index.search(queries[:1], k=1, filter=index.filter(allowed))[0])`,
     },
     {
       id: "durable-rest",
       name: "WAL & REST",
       since: "1.2",
-      note: "Crash-safe multi-modal WAL-backed collections (Database CRC32C WAL with group commit + docs.wal + Sparse/ColBERT/Binary persistence) and a zero-dependency HTTP/REST server with OpenAPI 3.0 and Bearer token authentication.",
-      code: `import epzero
+      note: "Close and reopen a temporary collection. Use a persistent folder in your app. For HTTP access, start epzero-serve with a separate data directory and create collections through its API.",
+      code: `from tempfile import TemporaryDirectory
+import epzero
+import numpy as np
 
-# Crash-safe multi-modal WAL-backed collection (dense + BM25 + sparse + multivector + binary)
-col = epzero.Collection.open("./my_collection", dim=768, text=True, sparse=True)
-col.add(["doc-1"], vectors[:1], texts=["hello world"], metadatas=[{"lang": "en"}])
-col.maintain()                                 # zero-knob health check + in-place upkeep
-col.checkpoint()
+vector = np.array([[0.6, 0.8]], dtype=np.float32)
+with TemporaryDirectory() as folder:
+    with epzero.Collection.open(folder, dim=2, text=True) as col:
+        col.add(["doc-1"], vector, texts=["hello world"], batch_id="import-1")
+        col.checkpoint()
+    with epzero.Collection.open(folder) as col:
+        print(col.retrieve(["query"], vectors=vector, k=1, mode="dense"))
 
-# Start the zero-dependency REST server from Python or CLI:
-# $ epzero-serve --data-dir ./my_collection --port 8080 --auth-token "$TOKEN"
-server = epzero.EpzeroServer("./my_collection", host="127.0.0.1", port=8080, auth_token="secret")`,
+# Separate server example for your shell, with TOKEN set first
+# epzero-serve --data-dir ./server-data --port 8080 --auth-token "$TOKEN"`,
     },
     {
       id: "hybrid",
       name: "Hybrid search",
       since: "1.0",
-      note: "Keyword search beside the vectors, merged by reciprocal rank fusion, with optional native C++ metadata filters on both sides.",
-      code: `text = epzero.TextIndex()              # BM25, English words stemmed
-text.add(None, documents)              # labels 0..n-1, matching the index
-labels, scores = epzero.hybrid_search(index, text, query_vector, "error E-1042 at checkout", k=10)
-labels, scores = epzero.hybrid_search(index, text, query_vector, "error E-1042", k=10, filter=allowed)`,
+      note: "Combine keyword matches with nearby vectors using reciprocal rank fusion. Each row must have the same ID in both indexes.",
+      code: program + "\n\n" + `text = epzero.TextIndex()
+documents = ["checkout error E-1042"] + ["help"] * (len(vectors) - 1)
+text.add(None, documents)
+labels, scores = epzero.hybrid_search(index, text, vectors[0], "E-1042", k=3)
+print(labels)`,
     },
     {
       id: "ir",
       name: "Evaluate retrieval",
       since: "0.5",
-      note: "Retrieval experiments end to end, scored exactly as trec_eval scores them, with run files ready for TREC or CLEF.",
+      note: "Requires a local SciFact folder in BEIR format and document and query embeddings in the same order as the loaded records.",
       code: `from epzero import ir
 
 corpus, queries, qrels = ir.load_beir("scifact")              # a BEIR dataset folder
@@ -321,7 +175,7 @@ ir.write_run(run, "run.txt", tag="my-system")                  # TREC format`,
       id: "langchain",
       name: "LangChain",
       install: 'pip install "epzero[langchain]"',
-      note: "Similarity with scores, maximal marginal relevance, metadata filters in the engine, hybrid search, and saving to a folder.",
+      note: "Supply your texts, metadata and LangChain embeddings object to build a searchable store.",
       code: `from epzero.langchain import EpzeroVectorStore
 
 store = EpzeroVectorStore.from_texts(texts, embeddings, metadatas=metadatas)
@@ -334,7 +188,7 @@ retriever = store.as_retriever(search_kwargs={"k": 8})`,
       name: "LlamaIndex",
       since: "0.5",
       install: 'pip install "epzero[llamaindex]"',
-      note: "Nodes with their text and metadata, LlamaIndex's filters run in the engine, delete by document, and persistence.",
+      note: "Supply LlamaIndex documents and configure your embedding model and language model before querying.",
       code: `from llama_index.core import StorageContext, VectorStoreIndex
 from epzero.llamaindex import EpzeroVectorStore
 
@@ -348,7 +202,7 @@ store.persist("./epzero-store")`,
       name: "Haystack",
       since: "0.5",
       install: 'pip install "epzero[haystack]"',
-      note: "A document store and an embedding retriever for pipelines, with Haystack's filter syntax run in the engine.",
+      note: "Supply Haystack documents with embeddings and a matching query embedding.",
       code: `from haystack import Pipeline
 from epzero.haystack import EpzeroDocumentStore, EpzeroEmbeddingRetriever
 
@@ -363,13 +217,13 @@ pipeline.run({"retriever": {"query_embedding": embedding,
       id: "cli",
       name: "Local CLI",
       since: "1.0",
-      note: "Manage durable local collections from the shell with atomic generation snapshots, tombstone compaction and optional local Sentence Transformers embedding.",
+      note: "Run in a shell with documents.jsonl and updates.jsonl containing two-dimensional vectors. Use a fresh folder for this example.",
       code: `epzero-collection build ./documents documents.jsonl --metric cosine
 epzero-collection query ./documents --vector '[1,0]' --k 5
 epzero-collection query ./documents --mode keyword --text 'saving documents' --k 5
 epzero-collection upsert ./documents updates.jsonl
 epzero-collection compact ./documents --shrink-capacity --threads 1
-epzero-collection prune ./documents --keep 2 --apply`,
+epzero-collection prune ./documents --keep 2`,
     },
   ];
 
@@ -377,13 +231,16 @@ epzero-collection prune ./documents --keep 2 --apply`,
   const current = $derived(examples.find((e) => e.id === active)!);
 
   let copied = $state("");
+  let copyError = $state("");
   async function copy(text: string, key: string) {
+    copyError = "";
     try {
       await navigator.clipboard.writeText(text);
       copied = key;
       setTimeout(() => copied === key && (copied = ""), 1600);
     } catch {
       copied = "";
+      copyError = key;
     }
   }
 
@@ -403,40 +260,27 @@ epzero-collection prune ./documents --keep 2 --apply`,
     <p class="eyebrow">Download</p>
     <h1><span class="gradient-text">pip install epzero</span><br />and it configures itself.</h1>
     <p class="section-lede">
-      The engine behind this site, from Python: it chooses its own settings for your data and your machine, says why, offers maintenance as
-      the data changes, and plugs into LangChain, LlamaIndex and Haystack. Open source, MIT licensed.
+      Use Epzero from Python to tune an index on your CPU, inspect the settings and check recall as your data changes.
+      Integrations include LangChain, LlamaIndex and Haystack.
     </p>
     <div class="install" use:spotlight>
-      <code><span class="prompt" aria-hidden="true">$</span> pip install epzero</code>
-      <button class="copy" onclick={() => copy("pip install epzero", "install")} aria-label="Copy the install command">
+      <code><span class="prompt" aria-hidden="true">$</span> {install}</code>
+      <button class="copy" onclick={() => copy(install, "install")} aria-label="Copy the install command">
         {copied === "install" ? "Copied" : "Copy"}
       </button>
     </div>
+    {#if copyError === "install"}<p role="status">Select the install command above to copy it manually.</p>{/if}
     <p class="release">
       <span class="tag next">1.3.0</span> on
       <a href="https://pypi.org/project/epzero/" target="_blank" rel="noopener noreferrer">PyPI</a>
       and
       <a href="https://github.com/Lazeeez/Epzero" target="_blank" rel="noopener noreferrer">GitHub</a>
-      now, for Linux, macOS and Windows. The <span class="tag next">1.3</span> tags mark new features. Back up your closed collection before upgrading.
+      for Linux, macOS and Windows. The <span class="tag next">1.3</span> tags mark new features. Back up your closed collection before upgrading.
     </p>
   </header>
 
-  <section class="container block" aria-labelledby="features-title">
-    <h2 id="features-title" class="block-title" use:reveal>What it does</h2>
-    <ul class="features">
-      {#each features as f, i (f.title)}
-        <li class="card feature" use:reveal style:--reveal-delay="{(i % 3) * 0.06}s" use:spotlight>
-          <span class="tag" class:next={f.since === NEW} class:now={f.since !== NEW}>{f.since}</span>
-          <h3>{f.title}</h3>
-          <p>{f.text}</p>
-          <p class="figure num">{f.figure}</p>
-        </li>
-      {/each}
-    </ul>
-  </section>
-
   <section class="container block" aria-labelledby="code-title">
-    <h2 id="code-title" class="block-title" use:reveal>In code</h2>
+    <h2 id="code-title" class="block-title" use:reveal>Try it in Python</h2>
     <div class="card panel code-panel" use:reveal>
       <!-- svelte-ignore a11y_interactive_supports_focus -->
       <div class="tabs" role="tablist" aria-label="Examples" tabindex="-1" onkeydown={onTabKey}>
@@ -459,6 +303,7 @@ epzero-collection prune ./documents --keep 2 --apply`,
         {#if current.install}
           <p class="extra"><code>{current.install}</code></p>
         {/if}
+        {#if copyError === current.id}<p role="status">Select the code below to copy it manually.</p>{/if}
         <div class="snippet">
           <button class="copy" onclick={() => copy(current.code, current.id)} aria-label="Copy this example">
             {copied === current.id ? "Copied" : "Copy"}
@@ -469,23 +314,34 @@ epzero-collection prune ./documents --keep 2 --apply`,
     </div>
   </section>
 
+  <section class="container block" aria-labelledby="features-title">
+    <h2 id="features-title" class="block-title" use:reveal>What it does</h2>
+    <ul class="features">
+      {#each features as f, i (f.title)}
+        <li class="card feature" use:reveal style:--reveal-delay="{(i % 3) * 0.06}s" use:spotlight>
+          <span class="tag" class:next={f.since === NEW} class:now={f.since !== NEW}>{f.since}</span>
+          <h3>{f.title}</h3>
+          <p>{f.text}</p>
+          <p class="figure num">{f.figure}</p>
+        </li>
+      {/each}
+    </ul>
+  </section>
+
   <section id="editions" class="container block" aria-labelledby="editions-title">
     <h2 id="editions-title" class="block-title" use:reveal>Editions</h2>
     <p class="caption lead" use:reveal>
-      Epzero is open-core: the full 1.3.0 engine is MIT-licensed on PyPI, while <strong>Epzero Pro 1.4</strong> adds our proprietary
-      <code>SAH-SQ4</code> engine, disk-tiered <code>v7 mmap</code> + writable <code>MmapOverlay</code>, and GPU SAH-SQ4 offload for
-      demanding high-dimensional, out-of-core, and cross-modal workloads.
+      Both editions run inside your Python application. The stable release covers the embedded CPU library.
+      CUDA requires a separate build. Test browser, GPU and cluster deployments on your target hardware.
     </p>
     <div class="editions">
       <article class="card edition" use:reveal use:spotlight>
         <span class="tag now">Open Source · MIT · 1.3.0</span>
         <h3>Epzero</h3>
         <p>
-          Full C++20 HNSW engine with 8-bit &amp; 4-bit SQ8/RaBitQ quantization, principal-direction walk, <code>epzero.build</code>
-          presets &amp; <code>auto_maintain()</code>, online <code>auto_shift_fallback</code>, Recall Guard, multi-modal Sparse / ColBERT /
-          Binary / Text v2 / Int8, Metadata v2 + payload links, CUDA GPU (SQ8 + on-GPU rerank &amp; Multi-GPU), WAL group-commit
-          <code>Collection.open()</code>, TLS/quorum cluster, <code>epzero-serve</code> REST API, <code>epzero.ir</code>, and
-          LangChain / LlamaIndex / Haystack stores.
+          Start here for local search, filters and persistent collections. Combine text and vector search,
+          compress the index, and check recall as data arrives. Use Python directly or connect LangChain,
+          LlamaIndex or Haystack. The source also includes an HTTP server and a Go cluster router.
         </p>
         <div class="edition-cta">
           <a class="btn btn-primary" href="https://github.com/Lazeeez/Epzero" target="_blank" rel="noopener noreferrer">View source on GitHub ↗</a>
@@ -497,14 +353,12 @@ epzero-collection prune ./documents --keep 2 --apply`,
         <span class="tag next">1.4.0 · Stable CPU library</span>
         <h3>Epzero Pro</h3>
         <p>
-          Everything in Epzero 1.3.0 plus our proprietary <strong>SAH-SQ4</strong> coupled subspace-rotated 4-bit traversal engine,
-          single-file disk-tiered <code>v7 mmap</code> with batched async OS prefetch, crash-safe writable RAM delta <code>MmapOverlay</code>
-          (<code>overlay.wal</code> + atomic <code>flush_to_v7</code> + <code>epzero-node --mmap-overlay</code>), CUDA GPU SAH-SQ4
-          training/bridging, C++ automatic 4-bit/8-bit fallback (<code>measure_quantization</code>), and
-          <code>epzero-node --quantization sah4</code>—drop-in compatible with the <code>epzero</code> Python API.
+          Choose Pro if you need to train 4-bit search codes on both queries and records (SAH-SQ4),
+          or keep full vectors on disk for reranking. Use <code>MmapOverlay</code> to accept updates
+          while the base index stays memory-mapped. Pro uses the same Python import as OSS.
         </p>
         <p class="edition-stats num">
-          Compare auto and SAH4-half on your own queries. Compare our CPU results on COCO, GIST, GooAQ and Fashion-MNIST.
+          Compare auto and SAH4-half on your own queries. Our CPU tests cover COCO, GIST, GooAQ and Fashion-MNIST.
         </p>
         <div class="edition-cta">
           <a class="btn btn-primary" href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20License">Request a license</a>
@@ -543,6 +397,7 @@ epzero-collection prune ./documents --keep 2 --apply`,
   }
   .install {
     display: inline-flex;
+    max-width: 100%;
     align-items: center;
     gap: 16px;
     margin-top: 32px;
@@ -552,6 +407,9 @@ epzero-collection prune ./documents --keep 2 --apply`,
     background: var(--surface);
   }
   .install code {
+    min-width: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
     padding: 0;
     border: 0;
     background: none;

@@ -4,6 +4,7 @@ const shots = process.env.SCREENSHOT_DIR;
 
 async function openCamera(page: Page) {
   await page.goto("try");
+  await page.getByRole("button", { name: /Load photo index/ }).click();
   const panel = page.getByRole("complementary", { name: "Search" });
   await expect(panel.locator(".result")).toHaveCount(12, { timeout: 150_000 });
   await panel.getByRole("tab", { name: "Camera" }).click();
