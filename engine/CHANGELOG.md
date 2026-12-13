@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.1, 13 December 2026
+
+- Check your installation with `epzero-collection --version` or `epzero-serve --version`. Both print the edition and package version.
+- Run `epzero-collection validate documents.jsonl` before importing. Add `--dimensions 384` to check an encoder's expected width. Validation reads one row at a time and keeps an ID lookup for duplicate detection.
+- Import errors identify the input line. The CLI accepts UTF-8 files with a byte order mark and reports conflicting IDs, invalid JSON, mixed text fields and invalid float32 vectors.
+- Pipe a single JSON array into `query --vector -` to avoid copying long embeddings.
+- The installation guide, notebook setup and command examples now cover this patch.
+
+No index rebuild or snapshot migration is required when upgrading from 1.3.0. Search algorithms and saved formats are unchanged. The published benchmark tables still describe OSS 1.3.0 and Pro 1.4.0.
+
 ## 1.3.0, 12 December 2026
 
 Existing 1.2.x collections remain readable. Back up the complete folder before upgrading.

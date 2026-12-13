@@ -37,6 +37,7 @@ import numpy as np
 
 from . import (
     Collection,
+    __edition__,
     __version__,
     fuse_rankings,
     gpu_available,
@@ -769,6 +770,7 @@ class EpzeroServer:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="epzero-serve", description="Epzero HTTP/REST vector database server")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__edition__} {__version__}")
     parser.add_argument("--data", "--data-dir", dest="data", default="./epzero_data",
                         help="Directory for durable collections")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host")

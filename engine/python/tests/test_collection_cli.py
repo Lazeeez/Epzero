@@ -1,8 +1,12 @@
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
-from epzero import collection_cli as cli, ir
+import pytest
+
+import epzero
+from epzero import collection_cli as cli, ir, server
 
 
 def write(path, rows):
@@ -123,3 +127,68 @@ def test_retry_survives_cli_restart_and_missing_ledger_blocks_prune(tmp_path, ca
     (folder / json.loads(manifest)["generation"] / "batches.json").unlink()
     assert cli.main(["prune", str(folder), "--keep", "1", "--apply"]) == 2
     assert len(list(folder.glob("generation-*"))) == 2
+
+
+
+@pytest.mark.parametrize("command, name", [(cli.main, "epzero-collection"), (server.main, "epzero-serve")])
+def test_cli_version_does_not_create_files(command, name, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as result:
+        command(["--version"])
+    assert result.value.code == 0
+    assert capsys.readouterr().out.strip() == f"{name} {epzero.__edition__} {epzero.__version__}"
+    assert not list(tmp_path.iterdir())
+
+
+def test_validate_and_pipe(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "docs.jsonl"
+    folder = tmp_path / "index"
+    rows = [dict(id="a", vector=[1, 0], text=""), dict(id="b", vector=[0, 1], text="beta")]
+    source.write_bytes(("\n".join(map(json.dumps, rows)) + "\n").encode("utf-8-sig"))
+    before = source.read_bytes()
+    assert cli.main(["validate", str(source), "--dimensions", "2"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"documents": 2, "dimensions": 2, "keyword_search": True}
+    assert source.read_bytes() == before and list(tmp_path.iterdir()) == [source]
+    for width in ("0", "-1", "3"):
+        assert cli.main(["validate", str(source), "--dimensions", width]) == 2
+    assert cli.main(["build", str(folder), str(source)]) == 0
+    capsys.readouterr()
+    query = ["query", str(folder), "--k", "1", "--vector"]
+    assert cli.main(query + ["[0,1]"]) == 0
+    expected = json.loads(capsys.readouterr().out)
+    assert expected[0][0] == "b"
+    monkeypatch.setattr(sys, "stdin", io.StringIO("[0, 1]\n"))
+    assert cli.main(query + ["-"]) == 0
+    assert json.loads(capsys.readouterr().out) == expected
+    for invalid in ("", "[]", "[1]", "[0, 1]\n[1, 0]"):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(invalid))
+        assert cli.main(query + ["-"]) == 2
+
+
+@pytest.mark.parametrize("bad, detail", [
+    (b"{", "invalid JSON"),
+    (b"\xff", "UTF-8"),
+    (b'{"id":"first","vector":[3,4]}', "first seen on line 1"),
+    (b'{"id":"b","vector":[1]}', "expected 2 dimensions, got 1"),
+    (b'{"id":"b","vector":[1,1e39]}', "finite float32"),
+    (b'{"id":"b","vector":[1,0],"text":"two"}', "every document"),
+    (b'{"id":"b","vector":[1,null]}', "numbers"),
+])
+def test_validate_and_import_share_line_diagnostics(tmp_path, capsys, bad, detail):
+    source, folder = tmp_path / "docs.jsonl", tmp_path / "new"
+    source.write_bytes(b'{"id":"first","vector":[1,0]}\n\n' + bad)
+    for command in (["validate"], ["build", str(folder)], ["upsert", str(folder)]):
+        assert cli.main(command + [str(source)]) == 2
+        captured = capsys.readouterr()
+        assert not captured.out and "line 3" in captured.err and detail in captured.err
+        assert not folder.exists()
+
+
+def test_validate_empty_or_vector_only(tmp_path, capsys):
+    source = tmp_path / "input.jsonl"
+    source.write_bytes(b"\r\n")
+    assert cli.main(["validate", str(source)]) == 2
+    assert "no documents" in capsys.readouterr().err
+    write(source, [{"id": "a", "vector": [1, 0]}])
+    assert cli.main(["validate", str(source)]) == 0
+    assert json.loads(capsys.readouterr().out)["keyword_search"] is False

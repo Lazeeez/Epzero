@@ -43,10 +43,12 @@ from ._core import (
 from .auto import Plan, auto_maintain, build, estimate_memory, plan
 from .ir import Collection
 
+__edition__ = "oss"
+
 try:
     __version__ = version("epzero")
 except PackageNotFoundError:  # running from a source tree
-    __version__ = "1.3.0"
+    __version__ = "1.3.1"
 
 from .server import EpzeroServer  # noqa: E402
 
@@ -78,5 +80,6 @@ __all__ = [
     "machine",
     "plan",
     "simd_level",
+    "__edition__",
     "__version__",
 ]

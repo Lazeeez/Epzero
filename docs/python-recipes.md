@@ -55,11 +55,16 @@ Use an empty working directory. Save the following two lines in `documents.jsonl
 ```
 
 ```sh
+epzero-collection validate documents.jsonl --dimensions 2
 epzero-collection build ./documents documents.jsonl --metric cosine
 epzero-collection query ./documents --vector '[1,0]' --k 2
 epzero-collection query ./documents --mode keyword --text 'saving documents' --k 2
 epzero-collection inspect ./documents
 ```
+
+Validation should report `documents: 2`, `dimensions: 2` and `keyword_search: true` in JSON. It reads the input without creating a collection. Omit `--dimensions` to infer the width from the first row. A malformed row exits with code 2 and reports the physical line number, counting blank lines. Duplicate IDs report both lines.
+
+Validation checks file structure, unique IDs, consistent text fields and finite float32 vectors. It keeps a lookup of IDs in memory. It cannot verify the model, metric or compatibility with an existing collection. The build command still loads the vectors into memory.
 
 The vector query should rank `guide` first. The keyword query should find `backup`. If the shell cannot find the command, replace `epzero-collection` with `python -m epzero.collection_cli`.
 
@@ -109,13 +114,12 @@ The text index also reclaims dead vocabulary during its existing automatic clean
 
 ### From text to a searchable collection
 
-Install `python -m pip install "sentence-transformers>=3"`. Download your encoder into `./models/my-encoder` and prepare `texts.jsonl` with one object like `{"id":"guide","text":"Your text"}` per line. Start with a new output directory. Replace the query placeholder below with the numeric array from `encode-query`.
+Install `python -m pip install "sentence-transformers>=3"`. Download your encoder into `./models/my-encoder` and prepare `texts.jsonl` with one object like `{"id":"guide","text":"Your text"}` per line. Start with a new output directory. Pipe the single JSON array from `encode-query` directly to `query --vector -`. Use a shell with pipe support.
 
 ```bash
 epzero-collection embed texts.jsonl vectors.jsonl --model ./models/my-encoder --batch-size 32
 epzero-collection build ./documents vectors.jsonl --metric cosine
-epzero-collection encode-query 'How do I save my documents?' --model ./models/my-encoder
-epzero-collection query ./documents --vector '[paste the vector printed above]' --k 5
+epzero-collection encode-query 'How do I save my documents?' --model ./models/my-encoder | epzero-collection query ./documents --vector - --k 5
 epzero-collection query ./documents --mode keyword --text 'save documents' --k 5
 ```
 

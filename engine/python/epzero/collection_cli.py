@@ -1,7 +1,7 @@
 """Local collection lifecycle for documents with caller-supplied embeddings.
 
 Input JSONL rows: {"id": "document-id", "vector": [0.1, 0.2], "text": "optional text"}.
-This command does not generate embeddings. Updates coordinate across cooperating CLI processes.
+Use validate to check a file before importing it, or embed to encode text with a local model.
 """
 from __future__ import annotations
 
@@ -12,44 +12,86 @@ import sys
 
 import numpy as np
 
-from . import ir, snapshots
+from . import __edition__, __version__, ir, snapshots
+
+
+def _documents(path, dimensions=None):
+    """Share the import checks with validate, which retains only ID line numbers."""
+    if dimensions is not None and dimensions < 1:
+        raise ValueError("--dimensions must be positive")
+    seen = {}
+    with Path(path).open("rb") as stream:
+        for number, raw in enumerate(stream, 1):
+            try:
+                line = raw.decode("utf-8-sig" if number == 1 else "utf-8")
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"line {number}: expected UTF-8") from exc
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"line {number}, column {exc.colno}: invalid JSON ({exc.msg})") from exc
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
+                raise ValueError(f"line {number}: need a nonempty string id")
+            if row["id"] in seen:
+                raise ValueError(f"line {number}: duplicate id first seen on line {seen[row['id']]}")
+            vector = row.get("vector")
+            if not isinstance(vector, list) or not vector:
+                raise ValueError(f"line {number}: need a nonempty vector array")
+            if dimensions is None:
+                dimensions = len(vector)
+            if len(vector) != dimensions:
+                raise ValueError(f"line {number}: expected {dimensions} dimensions, got {len(vector)}")
+            if any(type(v) not in (int, float) for v in vector):
+                raise ValueError(f"line {number}: vector elements must be numbers")
+            try:
+                with np.errstate(over="ignore"):
+                    values = np.asarray(vector, dtype=np.float32)
+            except OverflowError as exc:
+                raise ValueError(f"line {number}: vector exceeds float32 range") from exc
+            if not np.isfinite(values).all():
+                raise ValueError(f"line {number}: vector must contain finite float32 values")
+            if "text" in row and not isinstance(row["text"], str):
+                raise ValueError(f"line {number}: text must be a string")
+            try:
+                row["id"].encode("utf-8")
+                row.get("text", "").encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(f"line {number}: id and text must be valid UTF-8 strings") from exc
+            if not seen:
+                has_text = "text" in row
+            elif ("text" in row) != has_text:
+                raise ValueError(f"line {number}: give text for every document or for none")
+            seen[row["id"]] = number
+            yield row["id"], values, row.get("text")
+    if not seen:
+        raise ValueError("input contains no documents")
 
 
 def read_documents(path):
-    rows = []
-    with Path(path).open(encoding="utf-8") as stream:
-        for number, line in enumerate(stream, 1):
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
-                raise ValueError(f"line {number}: need a nonempty string id")
-            if not isinstance(row.get("vector"), list) or not row["vector"]:
-                raise ValueError(f"line {number}: need a nonempty vector array")
-            if any(type(v) not in (int, float) for v in row["vector"]):
-                raise ValueError(f"line {number}: vector elements must be numbers")
-            if "text" in row and not isinstance(row["text"], str):
-                raise ValueError(f"line {number}: text must be a string")
-            if "text" in row:
-                row["text"].encode("utf-8")
-            rows.append(row)
-    if not rows:
-        raise ValueError("input contains no documents")
-    ids = [r["id"] for r in rows]
-    if len(set(ids)) != len(ids):
-        raise ValueError("document ids must be unique within the input")
-    if any(("text" in r) != ("text" in rows[0]) for r in rows):
-        raise ValueError("give text for every document or for none")
-    vectors = np.asarray([r["vector"] for r in rows], dtype=np.float32)
-    if vectors.ndim != 2 or not np.isfinite(vectors).all():
-        raise ValueError("vectors must have equal dimensions and finite values")
-    texts = [r["text"] for r in rows] if "text" in rows[0] else None
-    return ids, vectors, texts
+    ids, vectors, texts = [], [], []
+    for doc_id, vector, text in _documents(path):
+        ids.append(doc_id)
+        vectors.append(vector)
+        if text is not None:
+            texts.append(text)
+    return ids, np.asarray(vectors), texts or None
+
+
+def _validate(path, dimensions):
+    rows = _documents(path, dimensions)
+    _, first, text = next(rows)  # Empty inputs raise ValueError in _documents.
+    return {"documents": 1 + sum(1 for _ in rows), "dimensions": len(first),
+            "keyword_search": text is not None}
 
 
 def parser():
-    root = argparse.ArgumentParser(description=__doc__)
+    root = argparse.ArgumentParser(prog="epzero-collection", description=__doc__)
+    root.add_argument("--version", action="version", version=f"%(prog)s {__edition__} {__version__}")
     commands = root.add_subparsers(dest="command", required=True)
+    validate = commands.add_parser("validate", help="check document JSONL without creating a collection")
+    validate.add_argument("documents", type=Path)
+    validate.add_argument("--dimensions", type=int, help="require this vector width for every row")
     embed = commands.add_parser("embed", help="encode text JSONL using an already downloaded local model")
     embed.add_argument("documents", type=Path)
     embed.add_argument("output", type=Path)
@@ -73,7 +115,7 @@ def parser():
     remove.add_argument("ids", nargs="+")
     query = commands.add_parser("query", help="return ranked document ids and scores")
     query.add_argument("folder", type=Path)
-    query.add_argument("--vector", help="JSON vector, e.g. '[0.1, 0.2]'")
+    query.add_argument("--vector", help="JSON vector or - for standard input, e.g. '[0.1, 0.2]'")
     query.add_argument("--text")
     query.add_argument("--mode", choices=["dense", "keyword", "hybrid"], default="dense")
     query.add_argument("--k", type=int, default=10)
@@ -93,7 +135,9 @@ def parser():
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
-        if args.command in ("embed", "encode-query"):
+        if args.command == "validate":
+            output = _validate(args.documents, args.dimensions)
+        elif args.command in ("embed", "encode-query"):
             from .ingest import local_encoder, encode_jsonl, checked_vectors
             if args.command == "embed" and args.output.exists():
                 raise FileExistsError(args.output)
@@ -127,7 +171,8 @@ def main(argv=None):
         elif args.command == "query":
             if args.k < 1:
                 raise ValueError("k must be positive")
-            vector = None if args.vector is None else np.asarray([json.loads(args.vector)], dtype=np.float32)
+            raw = sys.stdin.read() if args.vector == "-" else args.vector
+            vector = None if raw is None else np.asarray([json.loads(raw)], dtype=np.float32)
             collection = ir.Collection.load(args.folder)
             if vector is not None and (vector.ndim != 2 or vector.shape[1] != collection.index.dim or not np.isfinite(vector).all()):
                 raise ValueError("query vector must have the collection's dimension and finite values")

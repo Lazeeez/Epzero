@@ -4,18 +4,18 @@
 
 Epzero finds the closest matches to a vector inside your application. Use it to retrieve passages for a question, find similar photos or recommend products. The embedded Python library runs locally without a separate database server.
 
-**OSS 1.3.0** · Embedded CPU library · Python 3.10–3.13 · MIT license
+**OSS 1.3.1** · Embedded CPU library · Python 3.10–3.13 · MIT license
 
 ## Install and search
 
 Use a [fresh virtual environment](docs/quickstart.md#create-an-environment). OSS and Pro both import as `epzero`, so install only one edition per environment.
 
 ```sh
-python -m pip install "epzero==1.3.0"
+python -m pip install "epzero==1.3.1"
 python -c "import epzero; print(epzero.__version__)"
 ```
 
-You should see `1.3.0`. NumPy installs with the package.
+You should see `1.3.1`. NumPy installs with the package.
 
 Run this Python example with three help articles. The vectors are hand-written so you can see why a result wins. No model or dataset download is needed.
 
@@ -37,6 +37,12 @@ print(articles[label] if label >= 0 else "No match")
 The result is `Reset a password`. The first number in the query gives account access the most weight. The returned label identifies the matching row in `articles`.
 
 For real data, use the same embedding model for records and queries. Epzero builds the search index from those vectors. It chooses settings for your data and CPU, which you can inspect with `print(index.plan)`.
+
+## Check an import before building
+
+Run `epzero-collection --version` to confirm the installed edition and version. Use `epzero-collection validate documents.jsonl` to check [your input file](docs/python-recipes.md#local-collection-command) without writing an index. Add `--dimensions` with the expected vector width to catch mismatched embeddings.
+
+[What changed in 1.3.1](engine/CHANGELOG.md)
 
 ## What to build next
 
