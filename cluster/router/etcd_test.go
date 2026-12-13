@@ -89,9 +89,10 @@ func TestTwoRoutersShareTheMapThroughEtcd(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.Bootstrap(ctx)
+	// The failover below stops A. Let it win the election before B campaigns.
+	waitFor(t, "router A to lead", 10*time.Second, c.Router.Leading)
 	go b.Run(ctx)
 
-	waitFor(t, "router A to lead", 10*time.Second, c.Router.Leading)
 	if b.Leading() {
 		t.Fatal("both routers lead")
 	}
