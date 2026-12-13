@@ -285,7 +285,7 @@ TEST(MetadataIndexV2, ArraysGeoRadiusAndTrigrams) {
   any_c.contains_any = {std::string("python"), std::string("rust")};
   EXPECT_EQ(meta.select({any_c}), (std::vector<std::uint64_t>{2, 3}));
 
-  // $geo_radius (10 km around Georgia Tech)
+  // $geo_radius (10 km in Atlanta)
   MetaCondition geo_c;
   geo_c.field = "loc";
   geo_c.geo_center = GeoPoint{33.7756, -84.3963};

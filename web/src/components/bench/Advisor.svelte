@@ -30,7 +30,7 @@
       </label>
       <label>p99 budget (ms)<input type="number" step="any" min="0" bind:value={limit} /></label>
     </div>
-    <p>{study.size} · {dataset === "fashion" ? "Core i5-13420H laptop" : "Xeon Gold 6226 on PACE"}</p>
+    <p>{study.size} · {dataset === "fashion" ? "Private system · Core i5-13420H" : "Xeon Gold 6226"}</p>
     <div class="answer" aria-live="polite">
       {#if failure}
         Measurements unavailable. Check the linked CSV files.

@@ -15,4 +15,4 @@ jupyter lab examples/
 ```
 
 The second, third and fourth download `all-MiniLM-L6-v2` (about 90 MB) on first use; the fourth also
-downloads SciFact (3 MB) and embeds it, about two minutes on a laptop CPU.
+downloads SciFact (3 MB) and embeds it, about two minutes on a private system CPU.

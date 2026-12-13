@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("article payload arithmetic and the linked laptop comparison", async ({page}) => {
+test("article payload arithmetic and the linked private system comparison", async ({page}) => {
   await page.setViewportSize({width: 360, height: 800});
   await page.goto("blog");
   const estimate = page.getByRole("region", {name:"Estimate your vector payload"});

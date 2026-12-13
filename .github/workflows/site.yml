@@ -21,8 +21,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Verify release measurements before building
         run: |
-          python3 scripts/pace/tests/test_release_pilot.py
-          python3 scripts/pace/tests/test_release_server.py
+          python3 scripts/slurm/tests/test_release_pilot.py
+          python3 scripts/slurm/tests/test_release_server.py
       - uses: mymindstorm/setup-emsdk@v14
         with:
           version: 6.0.10
@@ -181,7 +181,7 @@ jobs:
             echo "$path -> $status"
             [ "$status" = "200" ]
           done
-          for study in fashion pace; do
+          for study in fashion server; do
             for table in summary sweeps; do
               file="benchmarks/$study-130-140-$table.csv"
               curl -fsS "https://epzero.dev/$file" | cmp - "web/dist/$file"

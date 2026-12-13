@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Downloads ann-benchmarks datasets (HDF5: base vectors, queries, exact top-100 neighbours) into
-# data/ann/. Run on a machine with internet access (a PACE login node).
+# data/ann/. Run on a machine with internet access (a Slurm login node).
 #
 #   scripts/download_ann_dataset.sh gist-960-euclidean glove-100-angular
 #

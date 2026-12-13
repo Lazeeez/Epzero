@@ -44,7 +44,7 @@ Start with auto and evaluate recall on your own held-out queries before changing
 
 ## Release benchmarks
 
-We measured OSS 1.3.0 and Pro 1.4.0 on Georgia Tech PACE with one search thread. Each number is median batch QPS across three builds. Each build had to reach at least 95% recall. A dash means fewer than three builds qualified. Bold marks the highest observed median.
+We measured OSS 1.3.0 and Pro 1.4.0 on Intel Xeon Gold 6226 with one search thread. Each number is median batch QPS across three builds. Each build had to reach at least 95% recall. A dash means fewer than three builds qualified. Bold marks the highest observed median.
 
 | Dataset | k | OSS auto | Pro auto | Pro SAH4-half | Glass | Glass SQ4 | hnswlib | FAISS HNSW |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -57,7 +57,7 @@ We measured OSS 1.3.0 and Pro 1.4.0 on Georgia Tech PACE with one search thread.
 
 **Choosing a configuration.** OSS auto exceeded hnswlib and FAISS HNSW in all six comparisons at this floor. Pro SAH4-half was fastest on GIST at k=100, but trailed both auto modes on COCO at that depth. Glass SQ4 led GooAQ at k=100 and Glass led COCO at k=100. These are maintainer measurements. The methods reached different recall levels, and small differences can change across builds.
 
-[Achieved recall, latency and complete sweeps](docs/pace-cpu-20261213.md) · [Separate Fashion-MNIST laptop pilot](docs/fashion-cpu-20261212.md) · [Explore four recall floors](https://epzero.dev/benchmarks)
+[Achieved recall, latency and complete sweeps](docs/server-cpu-20261213.md) · [Separate Fashion-MNIST pilot on a private system](docs/fashion-cpu-20261212.md) · [Explore four recall floors](https://epzero.dev/benchmarks)
 
 ## Architecture
 
@@ -73,7 +73,7 @@ flowchart LR
     DB --> HNSW
   end
   core --> PY["Python package (pybind11)<br/>epzero.ir · Collection.open() · epzero-serve<br/>auto_maintain · LangChain · LlamaIndex · Haystack"]
-  core --> BENCH["Benchmarks (bench/)<br/>vs. Glass, hnswlib, FAISS,<br/>USearch, VSAG · sigmod_harness"]
+  core --> BENCH["Benchmarks (bench/)<br/>vs. Glass, hnswlib, FAISS,<br/>USearch, VSAG"]
   core --> WASM["WebAssembly<br/>threaded + single-threaded"]
   core --> NODE["epzero-node<br/>(gRPC: SQ8/RaBitQ, TLS/auth, ISR,<br/>maintenance & replicated sidecars)"]
   WASM --> SITE["Website (web/)<br/>Svelte 5, three.js, CLIP in the browser"]
@@ -89,7 +89,7 @@ flowchart LR
 | [`proto/`](proto) | The gRPC service between the router and the nodes |
 | [`pipeline/`](pipeline) | Builds the demo dataset from Open Images |
 | [`bench/`](bench) | Local comparison harnesses |
-| [`scripts/`](scripts) | Dataset downloads, the WebAssembly builds, and the PACE (Slurm) job scripts for each benchmark round |
+| [`scripts/`](scripts) | Dataset downloads, the WebAssembly builds, and the Slurm job scripts for each benchmark round |
 | [`deploy/`](deploy) | Terraform, systemd units and a rolling deploy script for the cluster |
 | [`docs/`](docs) | Deployment, file formats, performance and limitations |
 
@@ -103,7 +103,7 @@ flowchart LR
 | Web | Svelte 5, TypeScript, Vite, three.js, Emscripten (pthreads, SIMD), transformers.js on ONNX Runtime Web (CLIP ViT-B/32), service worker |
 | Data | PyTorch + CLIP, UMAP, Open Images V7 |
 | Testing and CI | CTest, ThreadSanitizer, AddressSanitizer + UBSan, libFuzzer, pytest, Go race detector, govulncheck, Porcupine, Playwright (Chromium, Firefox, WebKit), axe-core, GitHub Actions on x86-64, ARM64 and Windows, cibuildwheel, a recall and work regression gate |
-| Benchmarking | [Reproducible release pilot](docs/fashion-cpu-20261212.md) and [paired CPU protocol](scripts/pace/paired/README.md) |
+| Benchmarking | [Reproducible release pilot](docs/fashion-cpu-20261212.md) and [paired CPU protocol](scripts/slurm/paired/README.md) |
 | Hosting | Cloudflare Workers (static assets at the edge, the CLIP models in R2 behind a Worker), deployed from CI; Terraform for Oracle Cloud (Ampere A1) |
 
 ## Engine design
@@ -351,7 +351,7 @@ repository.
 
 ## Build and test
 
-[BENCHMARKS.md](BENCHMARKS.md) explains how to check both the laptop and server results.
+[BENCHMARKS.md](BENCHMARKS.md) explains how to check both the private system and server results.
 
 Linux, macOS or WSL2, CMake ≥ 3.20, GCC ≥ 13 or Clang ≥ 17; Windows with
 MSVC (Visual Studio 2022) for the engine and the Python package; Go ≥ 1.27 for

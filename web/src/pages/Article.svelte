@@ -1,5 +1,5 @@
 <script lang="ts">
-  import ResearchNote from "../components/ResearchNote.svelte";
+  import BenchmarkNote from "../components/BenchmarkNote.svelte";
   import PayloadCalculator from "../components/PayloadCalculator.svelte";
   import article from "virtual:article";
   import { router } from "../lib/router.svelte";
@@ -42,7 +42,7 @@
     {/if}
   </div>
 
-  <ResearchNote />
+  <BenchmarkNote />
 
   <aside class="next card" aria-label="Try it">
     <div>

@@ -218,7 +218,7 @@
     }
   }
   /* Beside the search panel (400px wide, 24px from the left): centred in the space it leaves, so
-     the hint never covers the panel's title on laptop-sized screens. */
+     the hint never covers the panel's title on medium-width screens. */
   @media (min-width: 901px) {
     .hint {
       left: calc(50% + 212px);

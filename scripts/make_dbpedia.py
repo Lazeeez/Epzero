@@ -29,7 +29,7 @@ API = "https://huggingface.co/api/datasets/KShivendu/dbpedia-entities-openai-1M/
 
 def download():
     # Plain curl, one file at a time: the Hugging Face client's download backend needs enough
-    # memory per file that PACE's login nodes kill it. curl streams to disk, and -C - resumes a
+    # memory per file that some login nodes kill it. curl streams to disk, and -C - resumes a
     # partial file, so rerunning picks up where a previous run stopped.
     import json
     import subprocess

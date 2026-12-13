@@ -15,8 +15,8 @@ const names: Record<string, string> = {
 };
 export type Row = { dataset: string; p99: number; k: number; name: string; floor: number; builds: number; qps: number; recall: number; seconds: number; range: number[] };
 // This export contains only unquoted identifiers and numeric fields.
-export async function load(group: "pace" | "fashion"): Promise<Row[]> {
-  const server = group === "pace";
+export async function load(group: "server" | "fashion"): Promise<Row[]> {
+  const server = group === "server";
   const response = await fetch("/benchmarks/" + group + "-130-140-summary.csv");
   if (!response.ok) throw new Error();
   const [header, ...lines] = (await response.text()).trim().split(/\r?\n/);

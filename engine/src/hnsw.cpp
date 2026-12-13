@@ -381,7 +381,7 @@ class ChunkedWriter {
 constexpr std::size_t kMaxM = 1024;
 
 // Filtered search: Auto's choice of strategy (see choose_strategy), calibrated on SIFT1M on a
-// dedicated server (bench/results/pace/gold6226/sift1m-filter.json):
+// dedicated server (bench/results/server/gold6226/sift1m-filter.json):
 //  - Inline from a quarter of the nodes up: it walks the graph at almost full speed, and beat
 //    TwoHop at equal recall from 30% (24% more queries per second at recall 0.95).
 //  - Below 1.5%, TwoHop's walk falls apart (recall 0.91 at best at 1%, even at ef 320), so the
@@ -831,7 +831,7 @@ HnswIndex::HnswIndex(const HnswParams& params)
   if (rabitq() && four_bit()) {
     sq4_kernels_ = choose_sq4_kernels(simd_level_, rbq_padded_);
   }
-  walk_full_ = std::getenv("EPZERO_WALK_FULL") != nullptr;  // research: walk at full precision
+  walk_full_ = std::getenv("EPZERO_WALK_FULL") != nullptr;  // diagnostics: walk at full precision
   if (params_.fast_build && !sq8()) throw std::invalid_argument("fast_build needs SQ8");
   if (params_.half_vectors && !(sq8() && params_.keep_vectors)) {
     throw std::invalid_argument("half_vectors needs SQ8 with keep_vectors");

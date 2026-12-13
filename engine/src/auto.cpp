@@ -30,7 +30,7 @@ constexpr double kNavVariance = 0.80;
 // Below a 4x smaller record, the walk saves too little to pay for projecting the query and re-ranking.
 constexpr std::size_t kNavMinSaving = 4;
 // 4-bit walks often want more directions: each code carries less, and their records are half as long, so walking
-// on half the dimensions still saves as much. Tuned on arXiv-1M and AG News (laptop, recall 0.95): 352 and 416
+// on half the dimensions still saves as much. Tuned on arXiv-1M and AG News (private system, recall 0.95): 352 and 416
 // directions searched 1.9x and 1.6x as fast at k = 100 as the 8-bit rule's 160 and 192, and 1.3x and 1.0x at
 // k = 10. On datasets held out of the tuning, GIST and COCO's text queries reached recall 0.95 at k = 100,
 // which 4-bit walks on the 8-bit rule's directions never did. GooAQ needs 388 of its 768 for 95%, so it walks
@@ -417,7 +417,7 @@ AutoPlan plan_auto(const float* data, std::size_t n, std::size_t dim, const Auto
     }
   }
   // 16-bit full vectors halve the largest part of the index, but were 5-17% slower on GIST1M and lost
-  // 0.003-0.004 recall on OpenAI embeddings (laptop), so they are only ever the caller's choice.
+  // 0.003-0.004 recall on OpenAI embeddings (private system), so they are only ever the caller's choice.
   params.half_vectors = fixed.half_vectors.value_or(false);
   note(profile, "half_vectors", fixed.half_vectors ? yours
                                 : "off: 16-bit vectors halve their memory but cost speed and some recall; set it to save memory");
@@ -491,7 +491,7 @@ AutoPlan plan_auto(const float* data, std::size_t n, std::size_t dim, const Auto
        : !default_refine ? "off: fast preset skips the second pass for faster builds"
                          : "a second pass gave higher recall at equal speed on every dataset measured");
   // 4-bit walks on directions build lighter: no fill, and the refine pass on half the beam (build_auto). On
-  // arXiv-1M, AG News and COCO (laptop, recall 0.90-0.98, k = 10 and 100) they searched as fast and built
+  // arXiv-1M, AG News and COCO (private system, recall 0.90-0.98, k = 10 and 100) they searched as fast and built
   // 21-27% faster; GIST's 4-bit walk was up to 11% slower at k = 10 (8 bits are faster there anyway).
   const bool light = (nav != 0 && plan.code_bits == 4) || options.preset == BuildPreset::Fast;
   profile.filled = fixed.fill_after.value_or(nav != 0 && !light);

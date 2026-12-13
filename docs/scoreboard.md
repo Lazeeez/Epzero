@@ -2,7 +2,7 @@
 
 ## Release benchmarks
 
-We measured OSS 1.3.0 and Pro 1.4.0 alongside Glass, hnswlib and FAISS on Fashion-MNIST. The table reports **one laptop**, 60,000 vectors, 1,000 queries and one search thread. Each entry is the median across three builds at the fastest measured setting per build reaching at least 0.95 recall.
+We measured OSS 1.3.0 and Pro 1.4.0 alongside Glass, hnswlib and FAISS on Fashion-MNIST. We used **a private system** with 60,000 vectors, 1,000 queries and one search thread. Each entry is the median across three builds at the fastest measured setting per build reaching at least 0.95 recall.
 
 | Configuration | QPS at k=10 | Recall | Build (s) | QPS at k=100 | Recall | Build (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

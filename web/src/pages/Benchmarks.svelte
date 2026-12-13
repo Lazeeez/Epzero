@@ -19,8 +19,8 @@
   let metric = $state<Metric>(Object.hasOwn(metrics, sort) ? sort as Metric : "qps");
   let dataset = $state(datasets.find(d => d.id === params.get("dataset"))?.id ?? datasets[0].id);
   const current = $derived(datasets.find(d => d.id === dataset)!);
-  const laptop = $derived(dataset === "fashion");
-  const base = $derived("/benchmarks/" + (laptop ? "fashion" : "pace") + "-130-140-");
+  const isFashion = $derived(dataset === "fashion");
+  const base = $derived("/benchmarks/" + (isFashion ? "fashion" : "server") + "-130-140-");
   let data = $state<Row[]>([]);
   let failure = $state(false);
   let k = $state(params.get("k") === "100" ? 100 : 10);
@@ -60,7 +60,7 @@
   let advisor: HTMLElement;
   onMount(async () => {
     try {
-      data = (await Promise.all([load("pace"), load("fashion")])).flat();
+      data = (await Promise.all([load("server"), load("fashion")])).flat();
     } catch {
       failure = true;
     }
@@ -84,9 +84,9 @@
   <section class="container block" id="pro-benchmarks" bind:this={pilot} aria-labelledby="pilot-title">
     <div class="settings">
     <div>
-    <p class="eyebrow">{laptop ? "Laptop pilot · 12 December 2026" : "PACE CPU results · 13 December 2026"} · Maintainer measurements</p>
-    <h2 id="pilot-title">{current.name} on {laptop ? "one laptop" : "Xeon Gold 6226"}</h2>
-    <p>{current.size} · 1,000 queries · {laptop ? "Core i5-13420H under WSL2" : "Linux on Georgia Tech PACE"}</p>
+    <p class="eyebrow">{isFashion ? "Private system pilot · 12 December 2026" : "Server CPU results · 13 December 2026"} · Maintainer measurements</p>
+    <h2 id="pilot-title">{current.name} on {isFashion ? "a private system" : "Xeon Gold 6226"}</h2>
+    <p>{current.size} · 1,000 queries · {isFashion ? "Core i5-13420H under WSL2" : "Linux"}</p>
     </div>
     <div class="controls">
       <label>Dataset
@@ -150,15 +150,15 @@
     <p class="note">Recall@{k} measures how many of the exact top {k} neighbours a search finds on average. QPS is queries per second on one thread. The p99 latency is the time within which 99% of individual searches finished.</p>
     {#if rows.length}<RecallTradeoff {data} {dataset} {k} {floor} onSelect={compareFloor} />{/if}
     <h3>How we measured</h3>
-    <p>We chose the highest-throughput setting that reached the floor in each build. Changing the ranking reorders those same settings. This is a maintainer study. QPS shows batch throughput on one search thread. The range spans three builds. We measured p99 separately using individual queries. Construction used {laptop ? 4 : 24} threads and each setting used {laptop ? 3 : 5} timed batches.</p>
-    {#if laptop}
+    <p>We chose the highest-throughput setting that reached the floor in each build. Changing the ranking reorders those same settings. This is a maintainer study. QPS shows batch throughput on one search thread. The range spans three builds. We measured p99 separately using individual queries. Construction used {isFashion ? 4 : 24} threads and each setting used {isFashion ? 3 : 5} timed batches.</p>
+    {#if isFashion}
       <p>At k = 100 and a 0.95 floor the other libraries reached about 0.99 recall and the Epzero configurations about 0.95.</p>
     {:else}
       <p>Epzero could also use a calibrated search width. The methods page shows how a shared grid changes the results. A missing score means at least one build missed the floor. The downloads cover all three server datasets.</p>
     {/if}
     <p>Compare achieved recall, especially when speeds are close. We selected the settings on the same queries used for timing. Validate your choice on separate application traffic.</p>
     <p><a href="/blog">Read the engineering notes on memory and recall →</a></p>
-    <p><a href={base + "summary.csv"} download>All recall floors (CSV)</a> · <a href={base + "sweeps.csv"} download>All timed samples (CSV)</a> · <a href={"https://github.com/Lazeeez/Epzero/blob/main/docs/" + (laptop ? "fashion-cpu-20261212" : "pace-cpu-20261213") + ".md"}>Method and hashes</a></p>
+    <p><a href={base + "summary.csv"} download>All recall floors (CSV)</a> · <a href={base + "sweeps.csv"} download>All timed samples (CSV)</a> · <a href={"https://github.com/Lazeeez/Epzero/blob/main/docs/" + (isFashion ? "fashion-cpu-20261212" : "server-cpu-20261213") + ".md"}>Method and hashes</a></p>
   </section>
   <section class="container block" id="advisor" bind:this={advisor} aria-labelledby="advisor-title">
     <p class="eyebrow">Workload advisor</p>

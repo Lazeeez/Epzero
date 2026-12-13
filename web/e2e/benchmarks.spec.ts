@@ -23,7 +23,7 @@ test("benchmarks page: interactive charts, and the lab runs on this device", asy
   await expect(pilot.locator("tbody tr").first()).toContainText("1,560");
   await dataset.selectOption({ label: "GooAQ" });
   await expect(pilot.locator("tbody tr").first()).toContainText("5,394");
-  await expect(pilot.locator("a[download]").first()).toHaveAttribute("href", /pace-130-140-summary/);
+  await expect(pilot.locator("a[download]").first()).toHaveAttribute("href", /server-130-140-summary/);
   await dataset.selectOption({ label: "Fashion-MNIST" });
   await pilot.getByLabel("Neighbours").selectOption({ label: "10" });
   await expect(pilot.locator("a[download]").first()).toHaveAttribute("href", /fashion-130-140-summary/);

@@ -89,9 +89,7 @@ Hardening, self-healing upkeep, GPU exact rerank, cluster TLS/quorum/sidecar rep
   `epzero-node`), added configurable quorum/ISR fencing (`-min-isr`, `-strict-failover`, `--min-in-sync-replicas`), and
   replicated `SparseIndex`, `MultiVectorIndex`, and `BinaryIndex` across shard replicas (`ReplicateSidecar`, `UpsertBinary`,
   `SearchBinary`, and snapshot transfer in `Fetch`).
-- **Unified SIGMOD benchmark harness & zero-warning verification:** Added `bench/sigmod_harness.py` (`arrival_bias`,
-  `presets`, `shift_fallback`, `group_commit`, `gpu_hnsw` suites) and verified 0 failures, 0 skips, and 0 Epzero warnings
-  across C++20 (MSVC + CUDA), Go cluster tests, live 2-node TLS+Auth+Sidecar E2E, and Python + adapter suites.
+- Verified the C++20, Go cluster, Python and adapter suites, including a two-node TLS deployment.
 
 ## 1.2.0 (2026-12-07)
 
@@ -147,7 +145,7 @@ existing calling convention are unchanged; indexes built by 1.1.0 load in 1.0.x.
   - Evidence, honestly stated: the prediction recorded before the run asked for a gain on at least 5 of 7 datasets,
     which only 4 testable datasets cannot meet. The default rests on every applicable dataset gaining with none
     losing, the error reduction the theory predicts (matched offline on AG News, arXiv, COCO and GIST), and the
-    laptop pilot. It changes only builds that fix `code_bits=4` on directions.
+    pilot on a private system. It changes only builds that fix `code_bits=4` on directions.
   - Rotation does not help 8-bit walks (GIST 0.93x at 0.95, 0.81x at 0.98; the others 0.99-1.01x), so the default
     walk is untouched.
   - Choosing 4 bits yourself: on directions, rotated 4-bit walks against the 8-bit default at recall 0.95 (k = 10)
@@ -163,7 +161,7 @@ existing calling convention are unchanged; indexes built by 1.1.0 load in 1.0.x.
   With per-dimension code ranges, a dot product's code error grows with sum_i E[q_i^2] range_i^2; equal variances
   minimize it (Cauchy-Schwarz). The rotation is folded into the stored directions: free at query time, no file-format
   change (the rotated directions are what is saved), older readers load the index.
-  - Measured (laptop, AVX2, 300k-vector samples, one thread, QPS interpolated at each recall): 4-bit walks on
+  - Measured (private system, AVX2, 300k-vector samples, one thread, QPS interpolated at each recall): 4-bit walks on
     rotated directions are 1.06-1.43x faster than on plain ones (GIST 3.2x, and it then reaches recall 0.95-0.98,
     which plain 4-bit codes never do; arXiv reaches 0.99). The 4-bit error reduction matched the prediction on AG News,
     arXiv, COCO and GIST (e.g. GIST 24.1x predicted, 23.9x measured).
@@ -270,7 +268,7 @@ node, on the same per-dimension ranges at 16 levels, with the full vectors re-ra
   sample before the build), the build times the variance rule's walk on principal directions against no walk,
   on 50,000 rows, and keeps the faster. On COCO (text queries against image vectors) the rule's 128-direction
   walk never reached recall 0.95 (beam width 4096); with the check, no walk reached it at 128, for 26% more build
-  time on a laptop. On the full set on a Xeon Gold 6226 the highest recall rose from 0.76-0.82 to 0.996, for 1.5x
+  time on a private system. On the full set on a Xeon Gold 6226 the highest recall rose from 0.76-0.82 to 0.996, for 1.5x
   the build time (25 to 38 s). Queries like the data skip the trial (AG News: build time unchanged).
 - `measure_nav=True`: the number of directions itself by trial indexes on 100,000 rows (none, 128-512 and the
   rule's), timed on your queries or on held-out rows. On eight datasets it chose the count that was fastest on

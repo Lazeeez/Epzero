@@ -2,10 +2,10 @@
 build/
 out/
 cmake-build-*/
-build-pace/
-.pace-tools/
-.pace-bench/
-pace-results/
+build-slurm/
+.slurm-tools/
+.slurm-bench/
+slurm-results/
 .vibe/
 /*.log
 compile_commands.json

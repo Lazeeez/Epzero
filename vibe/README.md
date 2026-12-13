@@ -24,20 +24,20 @@ python3 run.py --dataset laion-clip-512-normalized --algorithm epzero
 Track the [upstream submission](https://github.com/vector-index-bench/vibe/pull/24).
 Runner compatibility tests do not establish an independent performance ranking.
 
-## On PACE
+## On a Slurm cluster
 
 VIBE itself, with its containers, on dedicated Gold 6226 nodes (Cascade Lake, the CPU family of
 VIBE's published results), against hnswlib, Glass, SymphonyQG and the RaBitQ methods, SVS (Vamana,
 LVQ, LeanVec), NGT, LoRANN and ScaNN:
 
 ```bash
-bash scripts/pace/vibe-env.sh                 # once, on a login node: VIBE at a pinned commit + this entry
-sbatch scripts/pace/vibe-images.sbatch        # once: builds the images (fails in minutes if it can't)
-sbatch --export=ALL,DATASET=agnews-mxbai-1024-euclidean scripts/pace/vibe.sbatch
-sbatch --export=ALL,DATASET=imagenet-clip-512-normalized scripts/pace/vibe.sbatch
-sbatch --export=ALL,DATASET=laion-clip-512-normalized scripts/pace/vibe.sbatch
+bash scripts/slurm/vibe-env.sh                 # once, on a login node: VIBE at a pinned commit + this entry
+sbatch scripts/slurm/vibe-images.sbatch        # once: builds the images (fails in minutes if it can't)
+sbatch --export=ALL,DATASET=agnews-mxbai-1024-euclidean scripts/slurm/vibe.sbatch
+sbatch --export=ALL,DATASET=imagenet-clip-512-normalized scripts/slurm/vibe.sbatch
+sbatch --export=ALL,DATASET=laion-clip-512-normalized scripts/slurm/vibe.sbatch
 ```
 
-Each dataset job writes VIBE's summary tables to `pace-results/vibe/<dataset>-<job>/`. For quicker
+Each dataset job writes VIBE's summary tables to `slurm-results/vibe/<dataset>-<job>/`. For quicker
 iteration against Glass alone, `bench/compete.py` (rounds 8 and 9) runs the same datasets without
 containers.

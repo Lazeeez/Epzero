@@ -16,12 +16,12 @@ Maintainer measurements from 12 December 2026 on Fashion-MNIST. Each throughput 
 
 ## How to interpret this pilot
 
-From the repository root, run `python scripts/pace/tests/test_release_pilot.py` to recompute
+From the repository root, run `python scripts/slurm/tests/test_release_pilot.py` to recompute
 all 56 summary rows from the timed samples using only the Python standard library.
 
 - The recall floor is a minimum. At k=100 the external libraries start near 99% recall, while several Epzero settings reach roughly 95%. Compare the full curves before choosing an engine. A difference at this floor does not estimate speed at equal recall.
-- Selecting settings on the measured queries estimates the best observed performance in this sweep. Validate a chosen setting on separate application traffic. The three builds share one laptop, operating system and query prefix. Scheduling and temperature can affect throughput.
-- Start with auto. Measure the explicit Pro preset on representative data, particularly when the depth or embedding distribution changes. The pilot covers one small Euclidean dataset. The separate [PACE protocol](../scripts/pace/paired/README.md) uses larger datasets, different build resources and source builds.
+- Selecting settings on the measured queries estimates the best observed performance in this sweep. Validate a chosen setting on separate application traffic. The three builds share a private system, operating system and query prefix. Scheduling and temperature can affect throughput.
+- Start with auto. Measure the explicit Pro preset on representative data, particularly when the depth or embedding distribution changes. The pilot covers one small Euclidean dataset. The separate [Slurm protocol](../scripts/slurm/paired/README.md) uses larger datasets, different build resources and source builds.
 
 ## Protocol and provenance
 

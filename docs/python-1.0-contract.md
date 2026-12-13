@@ -4,7 +4,7 @@ This contract defines the intended supported surface of the 1.0 release. The rep
 
 ## Supported surface
 
-The documented Python APIs exported by `epzero`, collection operations documented in `epzero.ir`, the `epzero-collection` CLI, and the documented LangChain/LlamaIndex/Haystack adapters are the supported library surface. Underscore-prefixed symbols, native binding internals, research scripts, benchmark drivers, and implementation details of automatic tuning are not public APIs. C++ source is available, but this contract does not promise binary ABI compatibility.
+The documented Python APIs exported by `epzero`, collection operations documented in `epzero.ir`, the `epzero-collection` CLI, and the documented LangChain/LlamaIndex/Haystack adapters are the supported library surface. Underscore-prefixed symbols, native binding internals, benchmark drivers, and implementation details of automatic tuning are not public APIs. C++ source is available, but this contract does not promise binary ABI compatibility.
 
 Within 1.x, patches preserve documented calling conventions and fix correctness issues. Minor versions may add optional arguments and capabilities. Removing or incompatibly changing a supported API requires a documented deprecation and a subsequent major release, except where retaining behavior would preserve a security vulnerability or data-corruption bug. Such exceptions need explicit release notes and migration guidance. Automatic tuning choices, approximate rankings, floating-point values, timing and memory consumption are not bitwise or performance compatibility promises.
 
@@ -26,6 +26,6 @@ Snapshot parsing has bounds checks, allocation limits and fuzz coverage. This re
 
 Recall calibration estimates behavior on sampled queries. It does not guarantee per-query recall, future workload recall or equal retrievability of all arrival cohorts. Maintenance and repair options remain opt-in where documented. Measure the workload before making them a default.
 
-The distributed cluster, browser demo, and research packages are experimental surfaces outside this Python 1.0 support contract. A stable library does not imply a hosted service, operational SLA, multi-tenant security boundary or certified high availability.
+The distributed cluster and browser demo are experimental surfaces outside this Python 1.0 support contract. A stable library does not imply a hosted service, operational SLA, multi-tenant security boundary or certified high availability.
 
 Support is through the repository's issue tracker, with a minimal reproducer, OS/Python/package versions and relevant configuration. No response-time SLA is promised. Do not attach private documents, credentials or production snapshots to public issues. Each release records known issues, migration changes and the validation it actually passed.

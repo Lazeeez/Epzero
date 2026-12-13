@@ -167,7 +167,7 @@ class EpzeroSq8(Epzero):
 class EpzeroSq8Default(EpzeroSq8):
     """The same index with the default prefetching (every neighbour's first line up front) instead
     of tune_prefetch's pick: tells whether the tuner's choice helps at the measured beam widths.
-    Not in the default comparison (scripts/pace/prefetch.sbatch runs it)."""
+    Not in the default comparison (scripts/slurm/prefetch.sbatch runs it)."""
 
     name = "epzero-sq8-default"
     cache_name = "epzero-sq8"

@@ -21,7 +21,7 @@
     const observer = new IntersectionObserver(([entry]) => {
       if (!entry.isIntersecting) return;
       observer.disconnect();
-      load("pace").then(values => data = values).catch(() => failed = true);
+      load("server").then(values => data = values).catch(() => failed = true);
     }, {rootMargin: "500px"});
     observer.observe(container);
     return () => observer.disconnect();
@@ -78,7 +78,7 @@
         {/if}
         <footer>{dataset.size} · 1,000 queries · One search thread · Intel Xeon Gold 6226</footer>
       </div>
-      <p class="note">OSS 1.3.0 and Pro 1.4.0. We measured these runs on Georgia Tech PACE and selected settings on the timed queries. Small differences can vary across builds. Test your own workload before choosing.</p>
+      <p class="note">OSS 1.3.0 and Pro 1.4.0. We measured these runs on Intel Xeon Gold 6226 and selected settings on the timed queries. Small differences can vary across builds. Test your own workload before choosing.</p>
     </div>
   </div>
 </section>

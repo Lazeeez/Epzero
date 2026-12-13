@@ -182,7 +182,7 @@ export class ToyRenderer {
 
   private tick(now: number) {
     this.frame = 0;
-    // Real elapsed time (capped after a stall, e.g. a background tab) so slow devices keep pace.
+    // Real elapsed time (capped after a stall, e.g. a background tab) so slow devices stay in sync.
     const dt = this.last ? Math.min(now - this.last, 250) : 16;
     this.last = now;
     let animating = false;

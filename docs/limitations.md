@@ -1,6 +1,6 @@
 # Known limitations and trade-offs
 
-These notes cover OSS 1.3.0. See the [PACE server comparison](pace-cpu-20261213.md) and the [CPU pilot](fashion-cpu-20261212.md) for measured operating points.
+These notes cover OSS 1.3.0. See the [Xeon Gold 6226 comparison](server-cpu-20261213.md) and the [CPU pilot](fashion-cpu-20261212.md) for measured operating points.
 
 ## Document writes and upgrades
 
