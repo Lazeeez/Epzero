@@ -950,6 +950,14 @@ IndexHealth check_health(const HnswIndex& index, std::size_t threads) {
                            " when built; call retrain_nav() to adapt in place without a full rebuild");
     }
   }
+  const InDegreeStats indeg = index.in_degree_stats();
+  out.low_indeg_frac = indeg.low_frac;
+  out.tail_indeg_ratio = indeg.tail_ratio;
+  if (out.live >= 10'000 && indeg.head_mean > 0.0 && indeg.tail_ratio < 0.65 && indeg.low_frac >= 0.02) {
+    out.advice.push_back("repair_tail(): recent arrivals average " + percent_of(indeg.tail_ratio) +
+                         " of early nodes' layer-0 in-degree (" + percent_of(indeg.low_frac) +
+                         " of nodes have <= 2 incoming links); call repair_tail() for zero-memory bounded repair");
+  }
   return out;
 }
 

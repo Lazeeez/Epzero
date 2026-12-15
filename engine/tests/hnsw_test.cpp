@@ -10,6 +10,7 @@
 #include <limits>
 #include <random>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "epzero/auto.h"
@@ -1568,6 +1569,90 @@ TEST(ParallelPoolTest, VariableThreadsNestedCallsAndExceptions) {
         if (i == 77) throw std::runtime_error("boom");
       }),
       std::runtime_error);
+}
+
+TEST(HnswRepairTailTest, InDegreeStatsAndRepairTailPreserveFloorGuardAndMemory) {
+  std::mt19937_64 rng(20261215ULL);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  constexpr std::size_t n = 1500, dim = 32;
+  std::vector<float> base(n * dim);
+  for (float& v : base) v = normal(rng);
+
+  HnswParams p;
+  p.dim = dim;
+  p.metric = Metric::L2;
+  p.max_elements = n;
+  p.M = 8;
+  p.ef_construction = 40;
+  p.seed = 11;
+
+  // Empty index check
+  HnswIndex empty_idx(p);
+  const InDegreeStats es = empty_idx.in_degree_stats();
+  EXPECT_EQ(es.live, 0u);
+  EXPECT_DOUBLE_EQ(es.tail_ratio, 1.0);
+  const RepairTailResult er = empty_idx.repair_tail();
+  EXPECT_EQ(er.targets_repaired, 0u);
+
+  for (RepairScope scope : {RepairScope::RecentInDeg, RepairScope::RecentTail, RepairScope::GlobalInDeg}) {
+    HnswIndex idx(p);
+    for (std::size_t i = 0; i < n; ++i) idx.add(i, base.data() + i * dim);
+    // Add tombstones to verify tombstoned links are ignored/reclaimed cleanly.
+    for (std::size_t i = 0; i < 60; i += 3) idx.remove(i);
+
+    auto compute_indeg_map = [&](const HnswIndex& g) {
+      std::unordered_map<std::uint64_t, std::size_t> deg;
+      const auto live = g.live_labels();
+      for (std::uint64_t lbl : live) deg[lbl] = 0;
+      for (std::uint64_t lbl : live) {
+        for (std::uint64_t nbr : g.neighbors_of(lbl, 0)) {
+          auto it = deg.find(nbr);
+          if (it != deg.end()) ++it->second;
+        }
+      }
+      return deg;
+    };
+
+    const InDegreeStats before_stats = idx.in_degree_stats();
+    EXPECT_EQ(before_stats.live, idx.live_count());
+    EXPECT_GT(before_stats.mean, 0.0);
+    EXPECT_GT(before_stats.head_mean, 0.0);
+    EXPECT_GT(before_stats.tail_mean, 0.0);
+    EXPECT_LT(before_stats.tail_ratio, 1.0);  // incremental HNSW arrival starvation
+
+    const std::size_t mem_before = idx.memory_bytes();
+    const auto deg_before = compute_indeg_map(idx);
+
+    RepairTailOptions opts;
+    opts.budget_frac = 0.10;
+    opts.scope = scope;
+    opts.backlinks_per_target = 4;
+    opts.ef_repair = 64;
+    opts.min_safe_indeg = 4;
+    opts.threads = 2;
+    const RepairTailResult rep = idx.repair_tail(opts);
+
+    EXPECT_EQ(idx.memory_bytes(), mem_before);  // strictly zero memory overhead
+    EXPECT_GT(rep.targets_repaired, 0u);
+    EXPECT_GT(rep.edges_added_free + rep.edges_replaced, 0u);
+    EXPECT_GE(rep.tail_indeg_after, rep.tail_indeg_before);
+    if (scope != RepairScope::GlobalInDeg) {
+      EXPECT_GT(rep.tail_indeg_after, rep.tail_indeg_before);
+    }
+
+    // Strict in-degree floor guard invariant: no live node with in_deg <= tau loses any in-degree,
+    // and no live node with in_deg > tau drops below tau.
+    const auto deg_after = compute_indeg_map(idx);
+    ASSERT_EQ(deg_after.size(), deg_before.size());
+    for (const auto& [lbl, d0] : deg_before) {
+      const std::size_t d1 = deg_after.at(lbl);
+      if (d0 <= opts.min_safe_indeg) {
+        EXPECT_GE(d1, d0) << "floor guard violated for protected label " << lbl;
+      } else {
+        EXPECT_GE(d1, opts.min_safe_indeg) << "node dropped below min_safe_indeg for label " << lbl;
+      }
+    }
+  }
 }
 
 }  // namespace

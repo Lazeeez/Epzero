@@ -246,6 +246,39 @@ py::dict params_dict(const epzero::HnswParams& p) {
   return d;
 }
 
+epzero::RepairScope parse_repair_scope(const std::string& scope) {
+  if (scope == "recent_indeg") return epzero::RepairScope::RecentInDeg;
+  if (scope == "recent_tail") return epzero::RepairScope::RecentTail;
+  if (scope == "global_indeg") return epzero::RepairScope::GlobalInDeg;
+  throw std::invalid_argument("scope must be 'recent_indeg', 'recent_tail', or 'global_indeg'");
+}
+
+py::dict indeg_stats_dict(const epzero::InDegreeStats& s) {
+  py::dict d;
+  d["live"] = s.live;
+  d["mean"] = s.mean;
+  d["min"] = s.min;
+  d["max"] = s.max;
+  d["zero_count"] = s.zero_count;
+  d["low_count"] = s.low_count;
+  d["low_frac"] = s.low_frac;
+  d["head_mean"] = s.head_mean;
+  d["tail_mean"] = s.tail_mean;
+  d["tail_ratio"] = s.tail_ratio;
+  return d;
+}
+
+py::dict repair_result_dict(const epzero::RepairTailResult& r) {
+  py::dict d;
+  d["targets_repaired"] = r.targets_repaired;
+  d["edges_added_free"] = r.edges_added_free;
+  d["edges_replaced"] = r.edges_replaced;
+  d["edges_skipped_protected"] = r.edges_skipped_protected;
+  d["tail_indeg_before"] = r.tail_indeg_before;
+  d["tail_indeg_after"] = r.tail_indeg_after;
+  return d;
+}
+
 py::dict profile_dict(const epzero::IndexProfile& p) {
   py::dict d;
   d["k"] = p.k;
@@ -555,8 +588,40 @@ class Index {
     out["nav_variance_built"] = h.nav_variance_built;
     out["nav_variance_now"] = h.nav_variance_now;
     out["code_error"] = h.code_error;
+    out["low_indeg_frac"] = h.low_indeg_frac;
+    out["tail_indeg_ratio"] = h.tail_indeg_ratio;
     out["advice"] = h.advice;
     return out;
+  }
+
+  py::dict in_degree_stats() const {
+    epzero::InDegreeStats s;
+    {
+      py::gil_scoped_release release;
+      const auto lock = reading();
+      s = index_->in_degree_stats();
+    }
+    return indeg_stats_dict(s);
+  }
+
+  py::dict repair_tail(double budget_frac, const std::string& scope, std::size_t backlinks_per_target,
+                       std::size_t ef_repair, std::size_t min_safe_indeg, std::size_t budget_nodes,
+                       std::size_t threads) {
+    epzero::RepairTailOptions opts;
+    opts.budget_frac = budget_frac;
+    opts.budget_nodes = budget_nodes;
+    opts.scope = parse_repair_scope(scope);
+    opts.backlinks_per_target = backlinks_per_target;
+    opts.ef_repair = ef_repair;
+    opts.min_safe_indeg = min_safe_indeg;
+    opts.threads = threads;
+    epzero::RepairTailResult r;
+    {
+      py::gil_scoped_release release;
+      std::unique_lock exclusive(sync_->lock);
+      r = index_->repair_tail(opts);
+    }
+    return repair_result_dict(r);
   }
 
   py::dict check_queries(const FloatArray& queries, std::size_t threads) const {
@@ -1331,8 +1396,38 @@ class Database {
     out["nav_variance_built"] = h.nav_variance_built;
     out["nav_variance_now"] = h.nav_variance_now;
     out["code_error"] = h.code_error;
+    out["low_indeg_frac"] = h.low_indeg_frac;
+    out["tail_indeg_ratio"] = h.tail_indeg_ratio;
     out["advice"] = h.advice;
     return out;
+  }
+
+  py::dict in_degree_stats() const {
+    epzero::InDegreeStats s;
+    {
+      py::gil_scoped_release release;
+      s = db_->in_degree_stats();
+    }
+    return indeg_stats_dict(s);
+  }
+
+  py::dict repair_tail(double budget_frac, const std::string& scope, std::size_t backlinks_per_target,
+                       std::size_t ef_repair, std::size_t min_safe_indeg, std::size_t budget_nodes,
+                       std::size_t threads) {
+    epzero::RepairTailOptions opts;
+    opts.budget_frac = budget_frac;
+    opts.budget_nodes = budget_nodes;
+    opts.scope = parse_repair_scope(scope);
+    opts.backlinks_per_target = backlinks_per_target;
+    opts.ef_repair = ef_repair;
+    opts.min_safe_indeg = min_safe_indeg;
+    opts.threads = threads;
+    epzero::RepairTailResult r;
+    {
+      py::gil_scoped_release release;
+      r = db_->repair_tail(opts);
+    }
+    return repair_result_dict(r);
   }
 
   std::size_t refine_links(std::size_t threads, std::size_t ef, std::size_t first, bool around) {
@@ -2118,8 +2213,15 @@ PYBIND11_MODULE(_core, m) {
            "already in the index make the search look easier than it is. Returns {'ef', 'recall'}.")
       .def("health", &Index::health, py::arg("threads") = 0,
            "What the index needs since it was built: its size and tombstones, growth since calibration,\n"
-           "how much of the data its principal directions still capture, and 'advice' in plain words\n"
-           "(empty when nothing needs doing).")
+           "how much of the data its principal directions still capture, layer-0 in-degree health, and 'advice'\n"
+           "in plain words (empty when nothing needs doing).")
+      .def("in_degree_stats", &Index::in_degree_stats,
+           "Zero-query layer-0 in-degree summary: mean, min/max, zero/low counts, head/tail means, and tail_ratio.")
+      .def("repair_tail", &Index::repair_tail, py::arg("budget_frac") = 0.10, py::arg("scope") = "recent_indeg",
+           py::arg("backlinks_per_target") = 4, py::arg("ef_repair") = 100, py::arg("min_safe_indeg") = 4,
+           py::arg("budget_nodes") = 0, py::arg("threads") = 0,
+           "Zero-memory degree-aware bounded layer-0 tail repair: adds reverse edges to arrival-starved nodes\n"
+           "while protecting neighbors with in-degree <= min_safe_indeg from eviction.")
       .def("set_code_bits", &Index::set_code_bits, py::arg("bits"), py::arg("threads") = 0,
            "SQ8 with full vectors: re-encodes every node's codes at `bits` (8 or 4), keeping the graph, so an index\n"
            "built on 8-bit codes can be walked on 4-bit ones (half the bytes per scored node; the re-rank with\n"
@@ -2377,7 +2479,13 @@ PYBIND11_MODULE(_core, m) {
       .def("compact", &Database::compact, py::arg("threads") = 0, py::arg("shrink_capacity") = false,
            "Online compaction: rebuilds without tombstones off the read lock, swaps atomically, and checkpoints.")
       .def("health", &Database::health, py::arg("threads") = 0,
-           "Index health diagnostics: live/deleted counts, growth, nav variance, code error, and advice.")
+           "Index health diagnostics: live/deleted counts, growth, nav variance, code error, in-degree health, and advice.")
+      .def("in_degree_stats", &Database::in_degree_stats,
+           "Zero-query layer-0 in-degree summary across live nodes.")
+      .def("repair_tail", &Database::repair_tail, py::arg("budget_frac") = 0.10, py::arg("scope") = "recent_indeg",
+           py::arg("backlinks_per_target") = 4, py::arg("ef_repair") = 100, py::arg("min_safe_indeg") = 4,
+           py::arg("budget_nodes") = 0, py::arg("threads") = 0,
+           "Zero-memory degree-aware bounded layer-0 tail repair, followed by a durable checkpoint.")
       .def("_refine_growth", &Database::refine_growth, py::arg("threshold"), py::arg("threads") = 0,
            py::arg("max_nodes") = 0)
       .def("_growth_tail", &Database::growth_tail, py::arg("threshold"))

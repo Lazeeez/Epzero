@@ -239,13 +239,15 @@ def auto_maintain(
     dry_run: bool = False,
     max_refine_nodes: int = 0,
     max_compaction_bytes: int | None = None,
+    repair_mode: str = "refine",
 ) -> dict:
     """Zero-knob closed-loop maintenance for an Index, Database, or Collection.
 
     Inspects `health()` and runs only the needed recovery passes in order:
     1) tombstone compaction (`compact`),
     2) principal-direction refit (`retrain_nav`) or code refit (`requantize`),
-    3) arrival-bias link refinement after enough slots accumulate beyond the last pass, and
+    3) arrival-bias link repair (`repair_mode="refine"` runs `refine_growth`;
+       `repair_mode="degree_aware"` runs zero-memory degree-aware bounded `repair_tail`), and
     4) optional query-distribution recalibration (`recalibrate`) when `queries` are given.
 
     Returns `{"actions": [...], "health_before": ..., "health_after": ..., "index": ...}`.
@@ -265,7 +267,8 @@ def auto_maintain(
             target._check_open()
         return _maintain(target.index if is_collection else target, target if is_collection else None,
                          queries, threads, tombstone_ratio, growth_threshold, nav_drop_threshold,
-                         code_error_threshold, shrink_capacity, dry_run, max_refine_nodes, max_compaction_bytes)
+                         code_error_threshold, shrink_capacity, dry_run, max_refine_nodes, max_compaction_bytes,
+                         repair_mode)
 
 
 def _refit_plan(idx, health, shifted, has_queries, nav_drop_threshold, code_error_threshold):
@@ -284,7 +287,7 @@ def _refit_plan(idx, health, shifted, has_queries, nav_drop_threshold, code_erro
 
 
 def _plan_maintenance(idx, health, shifted, has_queries, tombstone_ratio, growth_threshold, nav_drop_threshold,
-                      code_error_threshold):
+                      code_error_threshold, repair_mode="refine"):
     """The passes _maintain would run on the current state, with their sizes."""
     planned = []
     live = int(health.get("live", len(idx)))
@@ -293,7 +296,12 @@ def _plan_maintenance(idx, health, shifted, has_queries, tombstone_ratio, growth
         planned.append({"action": "compacted", "tombstones": deleted})
     planned.extend(_refit_plan(idx, health, shifted, has_queries, nav_drop_threshold, code_error_threshold))
     tail = int(idx._growth_tail(growth_threshold)) if hasattr(idx, "_growth_tail") else 0
-    if tail:
+    if repair_mode == "degree_aware" and hasattr(idx, "repair_tail"):
+        starved = (float(health.get("tail_indeg_ratio", 1.0)) < 0.65
+                   and float(health.get("low_indeg_frac", 0.0)) >= 0.02)
+        if tail or starved:
+            planned.append({"action": "repaired_tail", "tail_nodes": tail or max(1, int(round(live * 0.10)))})
+    elif tail:
         planned.append({"action": "refined_links", "tail_nodes": tail})
     if has_queries and hasattr(idx, "recalibrate") and (shifted or planned or health.get("growth", 0) >= 1):
         planned.append({"action": "recalibrated"})
@@ -301,7 +309,10 @@ def _plan_maintenance(idx, health, shifted, has_queries, tombstone_ratio, growth
 
 
 def _maintain(idx, collection, queries, threads, tombstone_ratio, growth_threshold, nav_drop_threshold,
-              code_error_threshold, shrink_capacity, dry_run, max_refine_nodes, max_compaction_bytes):
+              code_error_threshold, shrink_capacity, dry_run, max_refine_nodes, max_compaction_bytes,
+              repair_mode="refine"):
+    if repair_mode not in ("refine", "degree_aware"):
+        raise ValueError("repair_mode must be 'refine' or 'degree_aware'")
     for name, limit in (("max_refine_nodes", max_refine_nodes),
                         ("max_compaction_bytes", 0 if max_compaction_bytes is None else max_compaction_bytes)):
         if isinstance(limit, bool) or not isinstance(limit, int) or not 0 <= limit <= np.iinfo(np.uintp).max:
@@ -325,7 +336,7 @@ def _maintain(idx, collection, queries, threads, tombstone_ratio, growth_thresho
 
     health_before = idx.health(threads=threads) if hasattr(idx, "health") else {}
     planned = _plan_maintenance(idx, health_before, shifted, q_arr is not None, tombstone_ratio, growth_threshold,
-                                nav_drop_threshold, code_error_threshold)
+                                nav_drop_threshold, code_error_threshold, repair_mode=repair_mode)
     deferred = []
     for step in planned:
         if step["action"] == "compacted":
@@ -333,7 +344,7 @@ def _maintain(idx, collection, queries, threads, tombstone_ratio, growth_thresho
             step["estimated_copy_bytes"] = estimate
             if max_compaction_bytes is not None and estimate > max_compaction_bytes:
                 deferred.append("max_compaction_bytes")
-        elif step["action"] == "refined_links" and max_refine_nodes:
+        elif step["action"] in ("refined_links", "repaired_tail") and max_refine_nodes:
             step["slot_limit"] = min(max_refine_nodes, step["tail_nodes"])
     if dry_run or deferred:
         return {"actions": [], "planned": planned, "deferred": deferred, "refined_nodes": 0,
@@ -363,10 +374,28 @@ def _maintain(idx, collection, queries, threads, tombstone_ratio, growth_thresho
             idx.requantize(refine=False, threads=threads)
         actions.append(action)
 
-    # 3) Arrival-bias / growth tail refinement
-    refined_nodes = idx._refine_growth(growth_threshold, threads, max_refine_nodes)
-    if refined_nodes:
-        actions.append("refined_links")
+    # 3) Arrival-bias / growth tail repair
+    repair_report = None
+    if repair_mode == "degree_aware" and hasattr(idx, "repair_tail"):
+        tail = int(idx._growth_tail(growth_threshold)) if hasattr(idx, "_growth_tail") else 0
+        starved = (float(health.get("tail_indeg_ratio", 1.0)) < 0.65
+                   and float(health.get("low_indeg_frac", 0.0)) >= 0.02)
+        refined_nodes = 0
+        if tail or starved:
+            budget_nodes = (min(max_refine_nodes, tail) if max_refine_nodes else tail) if tail else max_refine_nodes
+            repair_report = idx.repair_tail(
+                budget_frac=0.10,
+                scope="recent_indeg",
+                budget_nodes=budget_nodes,
+                threads=threads,
+            )
+            refined_nodes = int(repair_report.get("targets_repaired", 0))
+            if refined_nodes:
+                actions.append("repaired_tail")
+    else:
+        refined_nodes = idx._refine_growth(growth_threshold, threads, max_refine_nodes)
+        if refined_nodes:
+            actions.append("refined_links")
 
     # 4) Query shift / recalibration
     if q_arr is not None and hasattr(idx, "recalibrate") and (shifted or actions or health_before.get("growth", 0) >= 1):
@@ -374,7 +403,7 @@ def _maintain(idx, collection, queries, threads, tombstone_ratio, growth_thresho
         actions.append("recalibrated")
 
     health_after = idx.health(threads=threads) if hasattr(idx, "health") else {}
-    return {
+    out = {
         "actions": actions,
         "refined_nodes": refined_nodes,
         "remaining_tail": idx._growth_tail(growth_threshold),
@@ -383,6 +412,9 @@ def _maintain(idx, collection, queries, threads, tombstone_ratio, growth_thresho
         "health_after": health_after,
         "index": idx,
     }
+    if repair_report is not None:
+        out["repair_report"] = repair_report
+    return out
 
 
 Index.plan = property(_index_plan, doc="How this index is configured, and why: an epzero.Plan (saved with it).")

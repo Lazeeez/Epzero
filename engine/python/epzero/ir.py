@@ -890,8 +890,36 @@ class Collection:
 
     @_serialized
     def health(self, threads: int = 0) -> dict:
-        """Diagnostics on live/deleted counts, growth, nav variance, code error, and advice."""
+        """Diagnostics on live/deleted counts, growth, nav variance, code error, in-degree health, and advice."""
         return self.index.health(threads=threads)
+
+    @_serialized
+    def in_degree_stats(self) -> dict:
+        """Zero-query layer-0 in-degree summary across live vectors."""
+        return self.index.in_degree_stats()
+
+    @_serialized
+    def repair_tail(
+        self,
+        *,
+        budget_frac: float = 0.10,
+        scope: str = "recent_indeg",
+        backlinks_per_target: int = 4,
+        ef_repair: int = 100,
+        min_safe_indeg: int = 4,
+        budget_nodes: int = 0,
+        threads: int = 0,
+    ) -> dict:
+        """Zero-memory degree-aware bounded layer-0 tail repair (checkpoints automatically if durable)."""
+        return self.index.repair_tail(
+            budget_frac=budget_frac,
+            scope=scope,
+            backlinks_per_target=backlinks_per_target,
+            ef_repair=ef_repair,
+            min_safe_indeg=min_safe_indeg,
+            budget_nodes=budget_nodes,
+            threads=threads,
+        )
 
     @_serialized
     def refine_links(self, threads: int = 0, ef: int = 0, first: int = 0, around: bool = False) -> int:

@@ -3111,6 +3111,223 @@ std::size_t HnswIndex::fill_free_links(std::size_t threads) {
   return added;
 }
 
+InDegreeStats HnswIndex::in_degree_stats() const {
+  InDegreeStats out;
+  const std::size_t total = size();
+  if (total == 0) return out;
+  std::vector<std::uint32_t> indeg(total, 0);
+  std::vector<id_t> live_ids;
+  live_ids.reserve(live_count());
+  for (std::size_t i = 0; i < total; ++i) {
+    const auto id = static_cast<id_t>(i);
+    if (is_deleted(id)) continue;
+    live_ids.push_back(id);
+    const id_t* slots = links_of(id, 0);
+    const std::size_t cnt = load_link(slots[0]);
+    for (std::size_t j = 0; j < cnt; ++j) {
+      const id_t dst = load_link(slots[1 + j]);
+      if (dst < total && !is_deleted(dst)) ++indeg[dst];
+    }
+  }
+  const std::size_t n = live_ids.size();
+  out.live = n;
+  if (n == 0) return out;
+  std::size_t mn = std::numeric_limits<std::size_t>::max();
+  std::size_t mx = 0;
+  double sum = 0.0;
+  for (const id_t id : live_ids) {
+    const std::size_t d = indeg[id];
+    sum += static_cast<double>(d);
+    if (d < mn) mn = d;
+    if (d > mx) mx = d;
+    if (d == 0) ++out.zero_count;
+    if (d <= 2) ++out.low_count;
+  }
+  out.mean = sum / static_cast<double>(n);
+  out.min = mn;
+  out.max = mx;
+  out.low_frac = static_cast<double>(out.low_count) / static_cast<double>(n);
+
+  const std::size_t head_end = std::max<std::size_t>(1, n / 2);
+  double head_sum = 0.0;
+  for (std::size_t i = 0; i < head_end; ++i) head_sum += static_cast<double>(indeg[live_ids[i]]);
+  out.head_mean = head_sum / static_cast<double>(head_end);
+
+  const std::size_t tail_len = std::max<std::size_t>(1, n / 5);
+  const std::size_t tail_begin = n - tail_len;
+  double tail_sum = 0.0;
+  for (std::size_t i = tail_begin; i < n; ++i) tail_sum += static_cast<double>(indeg[live_ids[i]]);
+  out.tail_mean = tail_sum / static_cast<double>(tail_len);
+  out.tail_ratio = out.head_mean > 0.0 ? (out.tail_mean / out.head_mean) : 1.0;
+  return out;
+}
+
+RepairTailResult HnswIndex::repair_tail(const RepairTailOptions& options) {
+  if (!std::isfinite(options.budget_frac) || options.budget_frac < 0.0 || options.budget_frac > 1.0) {
+    throw std::invalid_argument("budget_frac must be finite and in [0, 1]");
+  }
+  if (options.backlinks_per_target == 0) {
+    throw std::invalid_argument("backlinks_per_target must be >= 1");
+  }
+  RepairTailResult res;
+  const std::uint64_t entry = entry_.load(std::memory_order_acquire);
+  const std::size_t total = size();
+  if (entry == kEmpty || total <= 1) return res;
+
+  // 1. Single O(N * M0) scan for exact layer-0 in-degrees and arrival-ordered live node list.
+  std::vector<std::uint32_t> indeg(total, 0);
+  std::vector<id_t> live_ids;
+  live_ids.reserve(live_count());
+  for (std::size_t i = 0; i < total; ++i) {
+    const auto id = static_cast<id_t>(i);
+    if (is_deleted(id)) continue;
+    live_ids.push_back(id);
+    const id_t* slots = links_of(id, 0);
+    const std::size_t cnt = load_link(slots[0]);
+    for (std::size_t j = 0; j < cnt; ++j) {
+      const id_t dst = load_link(slots[1 + j]);
+      if (dst < total && !is_deleted(dst)) ++indeg[dst];
+    }
+  }
+  const std::size_t n = live_ids.size();
+  if (n <= 1) return res;
+
+  const auto tail_mean_of = [&]() {
+    const std::size_t tail_len = std::max<std::size_t>(1, n / 5);
+    double s = 0.0;
+    for (std::size_t i = n - tail_len; i < n; ++i) s += static_cast<double>(indeg[live_ids[i]]);
+    return s / static_cast<double>(tail_len);
+  };
+  res.tail_indeg_before = tail_mean_of();
+
+  std::size_t budget = options.budget_nodes > 0
+                           ? std::min(options.budget_nodes, n)
+                           : static_cast<std::size_t>(std::llround(options.budget_frac * static_cast<double>(n)));
+  budget = std::min(budget, n);
+  if (budget == 0) {
+    res.tail_indeg_after = res.tail_indeg_before;
+    return res;
+  }
+
+  // 2. Select target nodes according to scope.
+  std::vector<id_t> targets;
+  if (options.scope == RepairScope::RecentTail) {
+    targets.assign(live_ids.end() - static_cast<std::ptrdiff_t>(budget), live_ids.end());
+  } else {
+    std::vector<id_t> pool;
+    if (options.scope == RepairScope::RecentInDeg) {
+      const std::size_t pool_len = std::min(n, budget * 2);
+      pool.assign(live_ids.end() - static_cast<std::ptrdiff_t>(pool_len), live_ids.end());
+    } else {
+      pool = live_ids;
+    }
+    const auto cmp_starved = [&](id_t a, id_t b) {
+      if (indeg[a] != indeg[b]) return indeg[a] < indeg[b];
+      return a > b;  // break ties toward newer arrivals
+    };
+    if (budget < pool.size()) {
+      std::partial_sort(pool.begin(), pool.begin() + static_cast<std::ptrdiff_t>(budget), pool.end(), cmp_starved);
+      pool.resize(budget);
+    } else {
+      std::sort(pool.begin(), pool.end(), cmp_starved);
+    }
+    targets = std::move(pool);
+  }
+
+  // 3. Parallel local candidate search on layer 0 (read-only graph access).
+  const std::size_t ef = options.ef_repair > 0 ? options.ef_repair : params_.ef_construction;
+  const std::size_t k_cand = std::max<std::size_t>(32, options.backlinks_per_target * 4);
+  const int top_level = static_cast<int>(entry >> 32) - 1;
+  std::vector<std::vector<id_t>> cand_lists(targets.size());
+  parallel_for(0, targets.size(), options.threads, [&](std::size_t ti) {
+    const id_t u = targets[ti];
+    thread_local std::vector<float> vector;
+    const float* v = nullptr;
+    if (has_full_vectors()) {
+      v = full_floats(u, vector);
+    } else {
+      vector.resize(params_.dim);
+      decode(u, vector.data());
+      v = vector.data();
+    }
+    const Scorer scorer(*this, v, /*adc=*/!has_full_vectors() || params_.fast_build);
+    SearchStats unused;
+    id_t from = u;
+    if (load_link(links_of(u, 0)[0]) == 0) {
+      from = static_cast<id_t>(entry & 0xffffffffu);
+      if (top_level > 0) from = greedy_descend(scorer, from, top_level, 0, unused, nullptr);
+    }
+    std::vector<Candidate> cands = search_layer(scorer, from, ef, 0, unused, nullptr);
+    std::erase_if(cands, [&](const Candidate& c) { return c.id == u || is_deleted(c.id); });
+    const std::size_t keep = std::min(cands.size(), k_cand);
+    std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(keep), cands.end(),
+                      [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; });
+    auto& out_ids = cand_lists[ti];
+    out_ids.reserve(keep);
+    for (std::size_t j = 0; j < keep; ++j) out_ids.push_back(cands[j].id);
+  });
+
+  // 4. Deterministic zero-memory-overhead degree-aware rewiring enforcing the in-degree floor guard.
+  const std::uint32_t safe_floor = static_cast<std::uint32_t>(
+      std::min<std::size_t>(options.min_safe_indeg, std::numeric_limits<std::uint32_t>::max()));
+  for (std::size_t ti = 0; ti < targets.size(); ++ti) {
+    const id_t u = targets[ti];
+    std::size_t added_u = 0;
+    for (const id_t v : cand_lists[ti]) {
+      if (added_u >= options.backlinks_per_target) break;
+      if (v == u || is_deleted(v)) continue;
+      id_t* slots = links_of(v, 0);
+      const std::size_t cnt = load_link(slots[0]);
+      bool exists = false;
+      for (std::size_t j = 0; j < cnt; ++j) {
+        if (load_link(slots[1 + j]) == u) {
+          exists = true;
+          break;
+        }
+      }
+      if (exists) continue;
+      if (cnt < max_links0_) {
+        store_link(slots[1 + cnt], u);
+        store_link(slots[0], static_cast<id_t>(cnt + 1));
+        ++indeg[u];
+        ++added_u;
+        ++res.edges_added_free;
+      } else {
+        // First look for any tombstoned link (always safe to reclaim), else farthest neighbor above tau.
+        std::size_t worst_pos = cnt;
+        float worst_dist = -std::numeric_limits<float>::infinity();
+        for (std::size_t j = 0; j < cnt; ++j) {
+          const id_t w = load_link(slots[1 + j]);
+          if (is_deleted(w)) {
+            worst_pos = j;
+            break;
+          }
+          if (indeg[w] <= safe_floor) continue;
+          const float dist_vw = pair_distance(v, w);
+          if (dist_vw > worst_dist) {
+            worst_dist = dist_vw;
+            worst_pos = j;
+          }
+        }
+        if (worst_pos == cnt) {
+          ++res.edges_skipped_protected;
+          continue;
+        }
+        const id_t old_w = load_link(slots[1 + worst_pos]);
+        store_link(slots[1 + worst_pos], u);
+        if (!is_deleted(old_w) && indeg[old_w] > 0) --indeg[old_w];
+        ++indeg[u];
+        ++added_u;
+        ++res.edges_replaced;
+      }
+    }
+  }
+
+  res.targets_repaired = targets.size();
+  res.tail_indeg_after = tail_mean_of();
+  return res;
+}
+
 bool HnswIndex::get_vector(std::uint64_t label, float* out) const {
   id_t id;
   {

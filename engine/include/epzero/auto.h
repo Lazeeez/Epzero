@@ -131,6 +131,8 @@ struct IndexHealth {
   double nav_variance_built = 0.0;  // share of the variance the principal directions held when built
   double nav_variance_now = 0.0;    // and on the vectors in the index now (0 without principal directions)
   double code_error = 0.0;          // share of the variance the 8-bit codes miss (HnswIndex::code_error)
+  double low_indeg_frac = 0.0;      // share of live nodes with layer-0 in-degree <= 2 (zero-query starvation signal)
+  double tail_indeg_ratio = 1.0;    // mean in-degree of newest 20% live nodes / earliest 50% live nodes
   std::vector<std::string> advice;  // empty when nothing needs doing
 };
 IndexHealth check_health(const HnswIndex& index, std::size_t threads = 0);

@@ -182,6 +182,46 @@ struct MissExplanation {
 };
 std::string_view to_string(MissExplanation::Cause cause) noexcept;
 
+// Zero-query layer-0 arrival-starvation health summary (single O(N * M0) pass).
+struct InDegreeStats {
+  std::size_t live = 0;         // live nodes counted
+  double mean = 0.0;            // mean layer-0 in-degree across live nodes
+  std::size_t min = 0;          // minimum layer-0 in-degree across live nodes
+  std::size_t max = 0;          // maximum layer-0 in-degree across live nodes
+  std::size_t zero_count = 0;   // live nodes with layer-0 in-degree == 0
+  std::size_t low_count = 0;    // live nodes with layer-0 in-degree <= 2
+  double low_frac = 0.0;        // low_count / live
+  double head_mean = 0.0;       // mean layer-0 in-degree of earliest 50% of live nodes (by insertion slot)
+  double tail_mean = 0.0;       // mean layer-0 in-degree of newest 20% of live nodes
+  double tail_ratio = 1.0;      // tail_mean / head_mean (1.0 when empty or head_mean == 0)
+};
+
+// Target selection policy for zero-memory-overhead bounded degree-aware repair.
+enum class RepairScope : std::uint8_t {
+  RecentInDeg = 0,  // bottom-B by in-degree within the newest 2B live arrivals (Pareto-optimal at 5-10% budget)
+  RecentTail = 1,   // newest B live arrivals (maximal cohort gap closure at 10-20% budget)
+  GlobalInDeg = 2,  // bottom-B by in-degree across all live nodes (maximal aggregate recall)
+};
+
+struct RepairTailOptions {
+  double budget_frac = 0.10;            // fraction of live nodes to repair (ignored when budget_nodes > 0)
+  std::size_t budget_nodes = 0;         // explicit target count B (0: derive from budget_frac)
+  RepairScope scope = RepairScope::RecentInDeg;
+  std::size_t backlinks_per_target = 4; // target inbound layer-0 links per targeted node
+  std::size_t ef_repair = 100;          // local beam search width (0: ef_construction)
+  std::size_t min_safe_indeg = 4;       // in-degree floor guard: never evict a live neighbor with in_deg <= tau
+  std::size_t threads = 0;              // 0: every core (parallelizes local candidate search)
+};
+
+struct RepairTailResult {
+  std::size_t targets_repaired = 0;
+  std::size_t edges_added_free = 0;
+  std::size_t edges_replaced = 0;
+  std::size_t edges_skipped_protected = 0;
+  double tail_indeg_before = 0.0;
+  double tail_indeg_after = 0.0;
+};
+
 // Hierarchical Navigable Small World index (Malkov & Yashunin, 2016).
 //
 // How an index was configured, and why, saved in its file. search() callers that pass no settings
@@ -302,6 +342,16 @@ class HnswIndex {
   void keep_growth_base(std::uint64_t slots) noexcept {
     if (growth_base_ == kNoGrowthBase) growth_base_ = slots;
   }
+
+  // Zero-query layer-0 in-degree distribution and head-vs-tail arrival-starvation telemetry.
+  // Runs in one O(N * M0) pass over layer-0 neighbor slots.
+  InDegreeStats in_degree_stats() const;
+
+  // Zero-memory-overhead degree-aware bounded repair: restores inbound layer-0 links to starved
+  // recent (or globally low-in-degree) nodes while enforcing the in-degree floor invariant
+  // (never evicting edges into live neighbors with in_deg <= min_safe_indeg) and keeping
+  // out-degree <= 2*M strictly. Must not run concurrently with add() or remove().
+  RepairTailResult repair_tail(const RepairTailOptions& options = {});
 
   // HnswParams::extra_backlinks for the insertions from now on. It is not saved with the index, so an
   // index that keeps growing sets it again after load(). Must not run concurrently with add().

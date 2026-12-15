@@ -50,7 +50,7 @@ from .ir import _write_json_atomically
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 # POST /collections/{name}/{action} routes, each with its own latency histogram in /metrics.
-_ROUTES = ("upsert", "delete", "search", "facets", "stats", "checkpoint", "compact")
+_ROUTES = ("upsert", "delete", "search", "facets", "stats", "checkpoint", "compact", "repair")
 _DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB
 _DEFAULT_REQUEST_TIMEOUT = 30.0
 _DEFAULT_MAX_INFLIGHT = 64  # concurrent requests served before answering 503 (health and metrics always served)
@@ -132,6 +132,17 @@ class _ServerMetrics:
         for c in cols:
             cname = str(c["name"]).replace("\\", "\\\\").replace('"', '\\"')
             lines.append(f'epzero_collection_multivector_tokens{{collection="{cname}"}} {int(c["multivector_tokens"])}')
+        indeg_rows = registry.in_degree_metrics()
+        lines.append("# HELP epzero_collection_low_indeg_frac Fraction of live nodes with layer-0 in-degree <= 2.")
+        lines.append("# TYPE epzero_collection_low_indeg_frac gauge")
+        for cname, stats in indeg_rows:
+            esc = cname.replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'epzero_collection_low_indeg_frac{{collection="{esc}"}} {float(stats["low_frac"]):.6f}')
+        lines.append("# HELP epzero_collection_tail_indeg_ratio Ratio of newest-20% to oldest-50% mean layer-0 in-degree.")
+        lines.append("# TYPE epzero_collection_tail_indeg_ratio gauge")
+        for cname, stats in indeg_rows:
+            esc = cname.replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'epzero_collection_tail_indeg_ratio{{collection="{esc}"}} {float(stats["tail_ratio"]):.6f}')
         return "\n".join(lines) + "\n"
 
 
@@ -205,6 +216,11 @@ class CollectionRegistry:
     def list_all(self) -> list[dict[str, Any]]:
         with self._lock:
             return [self._info(b) for b in self._bundles.values()]
+
+    def in_degree_metrics(self) -> list[tuple[str, dict[str, Any]]]:
+        with self._lock:
+            bundles = list(self._bundles.values())
+        return [(b.name, b.collection.in_degree_stats()) for b in bundles]
 
     def get(self, name: str) -> _CollectionBundle:
         with self._lock:
@@ -311,6 +327,14 @@ def _openapi_spec() -> dict[str, Any]:
             "type": "object", "properties": {"value": {}, "count": {"type": "integer"}}}}}},
         "Stats": {"type": "object", "additionalProperties": True},
         "Compact": {"type": "object", "properties": {"threads": {"type": "integer", "minimum": 1, "default": 1}}},
+        "Repair": {"type": "object", "properties": {
+            "budget_frac": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.10},
+            "budget_nodes": {"type": "integer", "minimum": 0, "default": 0},
+            "scope": {"type": "string", "enum": ["recent_indeg", "recent_tail", "global_indeg"], "default": "recent_indeg"},
+            "backlinks_per_target": {"type": "integer", "minimum": 1, "default": 4},
+            "ef_repair": {"type": "integer", "minimum": 1, "default": 100},
+            "min_safe_indeg": {"type": "integer", "minimum": 0, "default": 4},
+            "threads": {"type": "integer", "minimum": 0, "default": 0}}},
         "Report": {"type": "object", "additionalProperties": True},
         "Empty": {"type": "object"},
     }
@@ -348,6 +372,7 @@ def _openapi_spec() -> dict[str, Any]:
             "/collections/{name}/stats": action("Numeric metadata summary", "FieldQuery", "Stats"),
             "/collections/{name}/checkpoint": action("Checkpoint the journals", "Empty", "Report"),
             "/collections/{name}/compact": action("Rebuild without tombstones", "Compact", "Report"),
+            "/collections/{name}/repair": action("Zero-memory degree-aware bounded layer-0 tail repair", "Repair", "Report"),
         },
     }
 
@@ -680,6 +705,19 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
 
                         if action == "compact":
                             report = bundle.collection.compact(threads=int(body.get("threads", 1)))
+                            self._send_json(HTTPStatus.OK, report, _t0=t0)
+                            return
+
+                        if action == "repair":
+                            report = bundle.collection.repair_tail(
+                                budget_frac=float(body.get("budget_frac", 0.10)),
+                                scope=str(body.get("scope", "recent_indeg")),
+                                backlinks_per_target=int(body.get("backlinks_per_target", 4)),
+                                ef_repair=int(body.get("ef_repair", 100)),
+                                min_safe_indeg=int(body.get("min_safe_indeg", 4)),
+                                budget_nodes=int(body.get("budget_nodes", 0)),
+                                threads=int(body.get("threads", 0)),
+                            )
                             self._send_json(HTTPStatus.OK, report, _t0=t0)
                             return
 

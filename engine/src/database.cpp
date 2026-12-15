@@ -778,6 +778,22 @@ std::size_t Database::refine_growth(double threshold, std::size_t threads, std::
   return refined;
 }
 
+InDegreeStats Database::in_degree_stats() const {
+  std::shared_lock reading(index_lock_);
+  return index_->in_degree_stats();
+}
+
+RepairTailResult Database::repair_tail(const RepairTailOptions& options) {
+  std::lock_guard lock(write_lock_);
+  RepairTailResult res;
+  {
+    std::unique_lock exclusive(index_lock_);
+    res = index_->repair_tail(options);
+  }
+  checkpoint_locked();
+  return res;
+}
+
 void Database::set_extra_backlinks(std::size_t count) {
   std::lock_guard lock(write_lock_);
   std::unique_lock exclusive(index_lock_);
