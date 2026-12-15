@@ -103,3 +103,23 @@ graph size and excludes temporary allocations. A positive refinement limit proce
 that many tail slots, skipping deleted slots and the extra sweep of older neighbors. Run again
 while `remaining_tail` is positive. Zero restores unrestricted refinement. A snapshot preserves
 progress. These controls do not cap elapsed time, process memory, or the cost of a refit.
+
+## Degree-aware tail repair
+
+Chronologically grown collections can accumulate an under-connected arrival tail without tripping
+global recall thresholds. Inspect connectivity directly or run bounded zero-memory repair:
+
+```python
+print(collection.in_degree_stats())
+
+# Direct bounded repair (checkpoints automatically on durable collections)
+report = collection.repair_tail(budget_frac=0.10, scope="recent_indeg", min_safe_indeg=4)
+
+# Or opt into degree-aware repair inside closed-loop maintenance
+maint = collection.maintain(repair_mode="degree_aware")
+```
+
+When serving over HTTP with `epzero-serve`, trigger the same bounded repair with
+`POST /collections/{name}/repair` (accepting `budget_frac`, `budget_nodes`, `scope`,
+`backlinks_per_target`, `ef_repair`, `min_safe_indeg`, and `threads`) and scrape
+`epzero_collection_low_indeg_frac` and `epzero_collection_tail_indeg_ratio` from `/metrics`.

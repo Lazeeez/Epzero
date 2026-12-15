@@ -30,7 +30,7 @@ When RecallGuard changes its search beam, it starts a fresh sampling window. A r
 
 - **Workload matters.** The pilot uses Euclidean distance and one CPU. Index size, memory bandwidth, filtering and thread count can change the ordering. The measured batch throughput cannot predict concurrent service latency.
 - **Recall targets are estimates.** Calibrate on representative data and evaluate on a disjoint sample. Report the achieved recall, including settings that miss the target. Recheck after embedding or workload changes.
-- **Monitor new items separately.** Track recall by insertion cohort alongside global recall. Try `extra_backlinks` or targeted `refine_links` on a copy and measure update cost. Growth recalibration needs sufficiently large batches. For small writes check `health()` and schedule recalibration.
+- **Monitor new items separately.** Track recall by insertion cohort alongside global recall, and inspect `in_degree_stats()` (`tail_ratio`, `low_frac`) as a zero-query arrival-starvation signal. Try `repair_tail()`, `extra_backlinks`, or targeted `refine_links` on a copy and measure update cost. Growth recalibration needs sufficiently large batches. For small writes check `health()` and schedule recalibration.
 - **Compression changes the trade.** A smaller code can save memory yet require more graph visits. Reranking can improve ordering among visited candidates. Quantify recall loss before dropping the original vectors.
 - **Distribution shift.** Evaluate uncommon, filtered and cross-modal queries separately. Test a full-vector baseline and monitor the rate of automatic fallback. Reassess after compaction or an embedding-model change.
 

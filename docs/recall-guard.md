@@ -74,3 +74,22 @@ much effort finds it.
 Split representative traffic into calibration and evaluation queries. Record the achieved recall against exhaustive neighbours at fixed intervals, per filter and per arrival cohort. Separately record CPU time spent on reference searches, the sample count, skipped samples and how often the guard changes the beam width. Use a fixed-width control on the same stream.
 
 For an unfiltered search, `per_query=True` also lets a search stop when its answer stabilizes. This is a heuristic. Validate it separately on difficult queries. Monitor low-volume segments long enough to collect the required samples. Increasing the sample rate trades more CPU work for a shorter delay before changes are detected.
+
+## Zero-query layer-0 in-degree diagnostics
+
+Append-only chronological insertions can leave recently added nodes with fewer incoming layer-0 links than older nodes even when aggregate recall barely moves. Inspect layer-0 connectivity in a single $O(N M_0)$ scan without running queries:
+
+```python
+stats = index.in_degree_stats()
+print(stats["tail_ratio"], stats["low_frac"], stats["zero_count"])
+
+# Restore inbound links for recent low-in-degree nodes at zero extra RAM
+report = index.repair_tail(
+    budget_frac=0.10,
+    scope="recent_indeg",  # or "recent_tail", "global_indeg"
+    min_safe_indeg=4,
+)
+print(report["targets_repaired"], report["tail_indeg_before"], "->", report["tail_indeg_after"])
+```
+
+`index.health()` also exposes `low_indeg_frac` and `tail_indeg_ratio` alongside growth and deletion metrics, and `min_safe_indeg` prevents evicting edges into already sparse neighbors. See [Collection deployment](collection-deployment.md#degree-aware-tail-repair) for scheduled maintenance and REST server hooks.
