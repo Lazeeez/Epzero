@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "epzero"
-version = "1.3.1"
+version = "1.4.0"
 description = "Embedded vector search for Python with automatic tuning, metadata filters, hybrid retrieval and persistent collections"
 readme = "python/README.md"
 requires-python = ">=3.10"

@@ -2,11 +2,11 @@
 
 [Documentation](README.md) · [Support matrix](python-1.0-contract.md#tested-distribution-matrix) · [Deployment](collection-deployment.md)
 
-These notes cover OSS 1.3.1. See the [Xeon Gold 6226 comparison](server-cpu-20261213.md) and the [CPU pilot](fashion-cpu-20261212.md) for measured operating points.
+These notes cover OSS 1.4.0. See the [Xeon Gold 6226 comparison](server-cpu-20261213.md) and the [CPU pilot](fashion-cpu-20261212.md) for measured operating points.
 
 ## Document writes and upgrades
 
-| Consumer operation | 1.2.1 caveat | 1.3.1 behavior |
+| Consumer operation | 1.2.1 caveat | 1.4.0 behavior |
 | --- | --- | --- |
 | Replace a document with invalid metadata | A rejected add can leave a document journal record that prevents reopening. | The document journal commits after all supplied indexes accept the batch. A rejected replacement preserves the previous document. |
 | Patch several documents | A later invalid field can leave earlier rows changed in memory. | Collection rolls back staged rows on rejection. A successful durable batch uses one document record. |

@@ -31,15 +31,15 @@ If you use another supported Python version, change `-3.12` accordingly. If acti
 Use one edition per environment. Both editions provide the same `epzero` module.
 
 ```sh
-python -m pip install "epzero==1.3.1"
+python -m pip install "epzero==1.4.0"
 python -c "import epzero; print(epzero.__version__)"
 ```
 
-You should see `1.3.1`. NumPy installs with the package.
+You should see `1.4.0`. NumPy installs with the package.
 
 ### Confirm your installation
 
-Run `epzero-collection --version`. Expect `epzero-collection oss 1.3.1`. You can also inspect `epzero.__edition__` and `epzero.__version__` in Python. If the versions differ, check which environment your terminal and notebook are using.
+Run `epzero-collection --version`. Expect `epzero-collection oss 1.4.0`. You can also inspect `epzero.__edition__` and `epzero.__version__` in Python. If the versions differ, check which environment your terminal and notebook are using.
 
 ## Search three articles
 

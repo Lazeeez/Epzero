@@ -48,7 +48,7 @@ __edition__ = "oss"
 try:
     __version__ = version("epzero")
 except PackageNotFoundError:  # running from a source tree
-    __version__ = "1.3.1"
+    __version__ = "1.4.0"
 
 from .server import EpzeroServer  # noqa: E402
 

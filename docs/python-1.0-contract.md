@@ -2,7 +2,7 @@
 
 [Documentation](README.md) · [Quickstart](quickstart.md) · [Known limitations](limitations.md)
 
-The 1.x compatibility policy applies to the embedded Python library, including OSS 1.3.1. Check `epzero.__version__` and the [release notes](../engine/CHANGELOG.md) before relying on a new feature.
+The 1.x compatibility policy applies to the embedded Python library, including OSS 1.4.0. Check `epzero.__version__` and the [release notes](../engine/CHANGELOG.md) before relying on a new feature.
 
 ## Supported surface
 

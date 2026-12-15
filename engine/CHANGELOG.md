@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.0, 15 December 2026
+
+- **Zero-query arrival-starvation health diagnostics (`in_degree_stats()` & `health()`).** Inspect layer-0 in-degree distribution in a single $O(N M_0)$ pass (`mean`, `min`, `max`, `zero_count`, `low_count`, `low_frac`, `head_mean`, `tail_mean`, `tail_ratio`) on `Index`, `Database`, and `Collection`. `health()` now reports `low_indeg_frac` and `tail_indeg_ratio`, and surfaces `repair_tail()` advice when large incrementally grown graphs exhibit tail starvation.
+- **Zero-memory degree-aware bounded tail repair (`repair_tail()`).** Adds targeted reverse layer-0 links to arrival-starved nodes within the existing `2 * M` slot cap (zero extra RAM) across three scopes (`recent_indeg`, `recent_tail`, `global_indeg`), while enforcing a strict in-degree floor guard (`min_safe_indeg`, default `4`) so well-connected low-degree neighbors are never evicted. Available on `Index`, `Database` (with durable checkpointing), and `Collection`.
+- **Closed-loop maintenance & REST server support.** `auto_maintain(..., repair_mode="degree_aware")` runs bounded degree-aware repair on grown or starved tails (default `repair_mode="refine"` unchanged). `epzero-serve` adds `POST /collections/{name}/repair` (with OpenAPI `Repair` schema) and exports Prometheus gauges `epzero_collection_low_indeg_frac` and `epzero_collection_tail_indeg_ratio` on `/metrics`.
+
+No index rebuild or snapshot migration is required when upgrading from 1.3.x. Saved snapshot and WAL formats are unchanged.
+
 ## 1.3.1, 13 December 2026
 
 - Check your installation with `epzero-collection --version` or `epzero-serve --version`. Both print the edition and package version.

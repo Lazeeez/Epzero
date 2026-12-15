@@ -1,6 +1,6 @@
 # Epzero documentation
 
-[Project home](../README.md) · OSS 1.3.1 · [Release notes](../engine/CHANGELOG.md) · [Support matrix](python-1.0-contract.md#tested-distribution-matrix)
+[Project home](../README.md) · OSS 1.4.0 · [Release notes](../engine/CHANGELOG.md) · [Support matrix](python-1.0-contract.md#tested-distribution-matrix)
 
 **New to vector search?** An embedding model turns each record and query into a list of numbers. Epzero finds nearby vectors. Your application uses the matches to retrieve records, recommend items or supply context to a language model.
 

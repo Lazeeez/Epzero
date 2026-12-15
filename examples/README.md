@@ -4,13 +4,13 @@
 
 ## Run your first notebook
 
-1. [Create an environment and install OSS 1.3.1](../docs/quickstart.md). Keep OSS and Pro in separate environments.
+1. [Create an environment and install OSS 1.4.0](../docs/quickstart.md). Keep OSS and Pro in separate environments.
 2. From the repository root, run the commands below. For the first notebook alone, you can omit the second install command.
 3. Open `01_quickstart.ipynb`, select the kernel for that environment, then restart the kernel and run all cells. Check `epzero.__version__` if you see unexpected results.
 
 ```sh
 python -m pip install jupyterlab
-python -m pip install "epzero[langchain,llamaindex,haystack]==1.3.1" sentence-transformers
+python -m pip install "epzero[langchain,llamaindex,haystack]==1.4.0" sentence-transformers
 python -m jupyter lab examples/
 ```
 
