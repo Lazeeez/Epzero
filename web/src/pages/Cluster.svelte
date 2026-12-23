@@ -155,7 +155,7 @@
         </div>
         <p class="hint">
           {clusterSim.consistency === "strong"
-            ? "Primaries only: every search sees every acknowledged write. A shard waits for failover when its primary dies."
+            ? "Primaries only: every search sees every write both copies acknowledged. A write marked “not replicated” can be lost if its primary dies. A shard waits for failover when that happens."
             : "Primary or in-sync replica, hedged when slow: lower tail latency, but around a fault a search can miss a write."}
         </p>
         <div class="row">

@@ -916,6 +916,45 @@ QueryCheck check_queries(const HnswIndex& index, const float* queries, std::size
   return out;
 }
 
+bool calibrated_on_rows(const HnswIndex& index) {
+  const IndexProfile& profile = index.profile();
+  return profile.recall_target > 0.0f &&
+         std::none_of(profile.notes.begin(), profile.notes.end(), [](const auto& note) {
+           return note.first == "ef" && note.second.find("your queries") != std::string::npos;
+         });
+}
+
+std::string shift_warning(const HnswIndex& index, std::vector<double> query_distances) {
+  if (query_distances.empty() || !calibrated_on_rows(index)) return {};
+  auto labels = index.live_labels();
+  if (labels.size() < 3) return {};
+  std::shuffle(labels.begin(), labels.end(), std::mt19937_64(11));
+  labels.resize(std::min(labels.size(), query_distances.size()));
+  std::vector<float> row(index.params().dim);
+  std::vector<double> row_distances;
+  const SearchOptions options{.ef = std::max<std::size_t>(index.profile().ef, 64), .rerank = 20};
+  for (const std::uint64_t label : labels) {
+    if (!index.get_vector(label, row.data())) continue;
+    std::uint64_t found[2];
+    float distance[2];
+    // The nearest is the row itself, so its nearest neighbour is the second.
+    if (index.search_into(row.data(), 2, found, distance, options) == 2) row_distances.push_back(distance[1]);
+  }
+  if (row_distances.empty()) return {};
+  const auto median = [](std::vector<double>& v) {
+    std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2), v.end());
+    return v[v.size() / 2];
+  };
+  const double query = median(query_distances), rows = median(row_distances);
+  if (rows <= 0.0 || query <= kShiftRatio * rows) return {};
+  char ratio[32];
+  std::snprintf(ratio, sizeof(ratio), "%.1f", query / rows);
+  return std::string("these queries sit ") + ratio +
+         "x farther from their nearest neighbours than rows of the data do (text queries against image vectors, "
+         "say). This index was calibrated on its own rows, so recall for them is probably below the target. Pass a "
+         "few hundred sample queries: build(data, queries=sample), or recalibrate(sample) on this index";
+}
+
 IndexHealth check_health(const HnswIndex& index, std::size_t threads) {
   IndexHealth out;
   const IndexProfile& profile = index.profile();

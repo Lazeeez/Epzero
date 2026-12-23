@@ -57,9 +57,9 @@ Run `epzero-collection --version` to confirm the installed edition and version. 
 
 ## Release benchmarks
 
-On GIST at 100 neighbors, OSS auto reached **1,110 queries per second** and Pro SAH4 with half-precision reranking reached **1,560**. On COCO at the same depth, Glass led at **1,282**. Dataset and search depth both matter.
+These figures are for OSS 1.3.0 and Pro 1.4.0. The current release has not been re-measured. On GIST at 100 neighbors, OSS auto reached **1,110 queries per second** and Pro SAH4 with half-precision reranking reached **1,560**. On COCO at the same depth, Glass led at **1,282** against 1,073 for OSS auto, and on GooAQ Glass SQ4 led at **5,394** against 4,475. Dataset and search depth both matter.
 
-These are maintainer measurements on Intel Xeon Gold 6226 with one search thread. Each figure is the median batch throughput across three builds that each reached at least 95% recall. The fastest qualifying settings were selected on the measured queries. Check your own traffic before choosing a configuration.
+These are maintainer measurements on Intel Xeon Gold 6226 with one search thread. Each figure is the median batch throughput across three builds that each reached at least 95% recall. Methods landed at different recall levels above that floor, and the fastest qualifying settings were selected on the measured queries. Check your own traffic before choosing a configuration.
 
 [Compare all methods and recall targets](https://epzero.dev/benchmarks) · [Inspect the tables and raw data](docs/server-cpu-20261213.md) · [Verify the numbers](BENCHMARKS.md)
 

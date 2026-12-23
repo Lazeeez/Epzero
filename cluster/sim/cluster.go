@@ -34,6 +34,8 @@ type Options struct {
 	HedgeAfter     time.Duration
 	Consistency    router.Consistency
 	Logger         *slog.Logger
+	// MinInSyncReplicas is the router's: 1 refuses writes the replica doesn't acknowledge.
+	MinInSyncReplicas int
 	// Store holds the shard map (default: a fresh MemoryStore); routers added with AddRouter can
 	// share it, as routers share an etcd cluster.
 	Store router.StateStore
@@ -62,6 +64,7 @@ func (c *Cluster) AddRouter(id string, store router.StateStore) (*router.Router,
 	cfg := router.Config{
 		Shards: c.opts.Shards, Dim: c.opts.Dim, Token: "sim", HealthInterval: c.opts.HealthInterval,
 		HedgeAfter: c.opts.HedgeAfter, Logger: c.opts.Logger, Consistency: c.opts.Consistency, Store: store, ID: id,
+		MinInSyncReplicas: c.opts.MinInSyncReplicas,
 		Dial: func(nc router.NodeConfig) (router.Node, error) {
 			return client{c: c, from: id, to: c.Nodes[nc.Name]}, nil
 		},

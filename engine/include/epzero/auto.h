@@ -151,6 +151,12 @@ struct QueryCheck {
 };
 QueryCheck check_queries(const HnswIndex& index, const float* queries, std::size_t count, std::size_t threads = 0);
 
+// The distance part of that check for live traffic, from the nearest-neighbour distances searches already
+// returned: a warning when the queries look shifted and the beam width was calibrated on rows of the data,
+// else empty. Costs one search for each of a few dozen rows, not check_queries' exact scans.
+bool calibrated_on_rows(const HnswIndex& index);
+std::string shift_warning(const HnswIndex& index, std::vector<double> query_distances);
+
 // Share of the variance of the index's vectors (a sample) that its principal directions hold.
 double nav_variance(const HnswIndex& index, std::size_t threads = 0);
 

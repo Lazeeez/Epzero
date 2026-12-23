@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pytest
 
@@ -298,6 +300,33 @@ def test_check_queries_tells_shifted_queries_apart():
     assert shifted["shifted"] and shifted["ratio"] > 1.5 and "recalibrate" in shifted["advice"][0]
     calibrated = epzero.build(base, queries=alike, threads=2)  # already calibrated on queries: no advice
     assert calibrated.check_queries(alike + 4.0)["advice"] == []
+
+
+def test_search_warns_once_when_queries_look_unlike_the_data(tmp_path):
+    rows = clustered(5200, 48, 12)
+    base, alike = rows[:5000], rows[5000:]
+    shifted = alike + 4.0 * np.random.default_rng(3).normal(size=alike.shape).astype(np.float32)
+
+    def warnings_from(index, queries, one_by_one=False):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for part in (queries if one_by_one else [queries, queries]):
+                index.search(np.atleast_2d(part), k=5)
+        return [str(w.message) for w in caught]
+
+    index = epzero.build(base, threads=2)
+    index.save(str(tmp_path / "index.bin"))
+    found = warnings_from(index, shifted)
+    assert len(found) == 1 and "queries=sample" in found[0]
+    assert warnings_from(epzero.Index.load(str(tmp_path / "index.bin")), shifted[:100], one_by_one=True)  # survives a save
+    assert warnings_from(epzero.build(base, threads=2), alike) == []
+    assert warnings_from(epzero.build(base, queries=shifted, threads=2), shifted) == []  # calibrated on them
+    fixed = epzero.build(base, threads=2)
+    fixed.recalibrate(shifted)
+    assert warnings_from(fixed, shifted) == []
+    by_hand = epzero.Index(dim=48, max_elements=5000)  # nothing was calibrated, so nothing is misleading
+    by_hand.add(base)
+    assert warnings_from(by_hand, shifted) == []
 
 
 def _clustered(n, dim, seed):

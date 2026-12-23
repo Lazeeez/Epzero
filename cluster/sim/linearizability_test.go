@@ -56,6 +56,7 @@ type scenario struct {
 	// strict: a write acknowledged by the primary alone counts as done. Otherwise it is ambiguous:
 	// the router reported it unreplicated, so losing it when that primary dies is allowed.
 	strict bool
+	minISR int // the router's MinInSyncReplicas
 }
 
 func runScenario(t *testing.T, sc scenario, consistency router.Consistency, seed uint64) (porcupine.CheckResult, porcupine.LinearizationInfo, *history) {
@@ -67,7 +68,7 @@ func runScenario(t *testing.T, sc scenario, consistency router.Consistency, seed
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		c, err := New(Options{
-			Nodes: []string{"n1", "n2", "n3"}, Dim: dim, Seed: seed, Consistency: consistency,
+			Nodes: []string{"n1", "n2", "n3"}, Dim: dim, Seed: seed, Consistency: consistency, MinInSyncReplicas: sc.minISR,
 			Link: Link{Latency: time.Millisecond, Jitter: 2 * time.Millisecond},
 		})
 		if err != nil {
@@ -206,6 +207,27 @@ func TestLinearizable(t *testing.T) {
 				if result != porcupine.Ok {
 					explain(t, sc.name, seed, info, h)
 					t.Fatalf("history is not linearizable (%v)", result)
+				}
+			})
+		}
+	}
+}
+
+// With epzero-router's default (-min-isr 1), a write that was acknowledged is never lost: every one
+// counts as done here, and the history must still be linearizable under every fault.
+func TestAcknowledgedWritesSurviveByDefault(t *testing.T) {
+	for _, sc := range scenarios {
+		sc.strict, sc.minISR = true, 1
+		for _, seed := range []uint64{1, 2, 3} {
+			t.Run(fmt.Sprintf("%s/seed%d", sc.name, seed), func(t *testing.T) {
+				result, info, h := runScenario(t, sc, router.Strong, seed)
+				t.Logf("%d operations", len(h.ops))
+				if result == porcupine.Unknown {
+					t.Skip("the checker ran out of time: inconclusive")
+				}
+				if result != porcupine.Ok {
+					explain(t, sc.name, seed, info, h)
+					t.Fatalf("an acknowledged write was lost or misordered (%v)", result)
 				}
 			})
 		}

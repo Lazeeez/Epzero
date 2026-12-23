@@ -206,8 +206,8 @@ func (r *Router) reportsInSync(name string, shard int) bool {
 type WriteConcern string
 
 const (
-	WriteConcernPrimary WriteConcern = "primary" // default: commit on primary, replicate when replica is in sync
-	WriteConcernQuorum  WriteConcern = "quorum"  // require in-sync replica acknowledgement (2/2 quorum)
+	WriteConcernPrimary WriteConcern = "primary" // commit on primary, replicate when replica is in sync
+	WriteConcernQuorum  WriteConcern = "quorum"  // require in-sync replica acknowledgement (2/2 quorum); epzero-router's default
 )
 
 // ErrInsufficientISR is returned when a quorum write cannot satisfy MinInSyncReplicas.
@@ -327,7 +327,7 @@ func (r *Router) writeToPrimaryWith(ctx context.Context, shard int, concern Writ
 			cancel()
 			if err == nil {
 				if requireQuorum && !replicated {
-					return false, fmt.Errorf("%w: replica did not acknowledge write", ErrInsufficientISR)
+					return false, fmt.Errorf("%w: the primary applied the write but its replica did not acknowledge it, so it may or may not survive", ErrInsufficientISR)
 				}
 				return replicated, nil
 			}

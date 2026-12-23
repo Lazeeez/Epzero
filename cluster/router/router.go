@@ -50,6 +50,7 @@ type Config struct {
 	ID string
 	// MinInSyncReplicas requires at least this many in-sync replicas alongside the primary before
 	// acknowledging writes (0 = primary-only fallback allowed; 1 = quorum 2/2 replication required).
+	// Each shard has one replica, so nothing above 1 is possible. epzero-router's -min-isr defaults to 1.
 	MinInSyncReplicas int
 	// StrictFailover prevents promoting a lagging (not-in-sync) replica when a primary fails.
 	StrictFailover bool
@@ -125,6 +126,9 @@ type Router struct {
 func New(cfg Config) (*Router, error) {
 	if len(cfg.Nodes) < 2 {
 		return nil, fmt.Errorf("need at least 2 nodes for replication, got %d", len(cfg.Nodes))
+	}
+	if cfg.MinInSyncReplicas < 0 || cfg.MinInSyncReplicas > 1 {
+		return nil, fmt.Errorf("min in-sync replicas must be 0 or 1 (each shard has one replica), got %d", cfg.MinInSyncReplicas)
 	}
 	if cfg.Shards <= 0 {
 		cfg.Shards = len(cfg.Nodes)

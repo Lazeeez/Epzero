@@ -13,7 +13,7 @@ We measured OSS 1.3.0 and Pro 1.4.0 on Intel Xeon Gold 6226 with one search thre
 | GooAQ | 10 | 15,777 | 15,261 | **16,613** | 14,325 | 16,320 | 4,685 | 4,313 |
 | GooAQ | 100 | 4,475 | 4,370 | 4,854 | 2,865 | **5,394** | 1,464 | 1,753 |
 
-**Choosing a configuration.** OSS auto exceeded hnswlib and FAISS HNSW in all six comparisons at this floor. Pro SAH4-half was fastest on GIST at k=100, but trailed both auto modes on COCO at that depth. Glass SQ4 led GooAQ at k=100 and Glass led COCO at k=100. These are maintainer measurements. The methods reached different recall levels, and small differences can change across builds.
+**Choosing a configuration.** OSS auto exceeded hnswlib and FAISS HNSW in all six comparisons at this floor. Pro SAH4-half was fastest on GIST at k=100, but trailed both auto modes on COCO at that depth. Glass SQ4 led GooAQ at k=100 and Glass led COCO at k=100. These are maintainer measurements. The versions measured are OSS 1.3.0 and Pro 1.4.0, not the current releases. The methods reached different recall levels, settings were chosen on the same queries that are reported, and small differences can change across builds.
 
 [All 1,432 settings and 7,160 timed batches](../web/public/benchmarks/server-130-140-sweeps.csv) · [168 summaries and per-build QPS](../web/public/benchmarks/server-130-140-summary.csv) · [Interactive table](https://epzero.dev/benchmarks)
 
@@ -61,6 +61,7 @@ Throughput, recall and latency are separate medians of the selected operating po
 
 - On GooAQ at k=10, Pro SAH4-half reached 16,613 QPS at 0.9550 recall and Glass SQ4 reached 16,320 at 0.9674. Pro SAH4-half was first in only one of three replicate groups. There is little evidence for choosing between these methods on speed alone.
 - On GIST at k=10, Pro auto reached 3,207 QPS at 0.9530 and Glass reached 467 at 0.9666. The coarse sweep matters. In the first build Glass reached 0.9419 at width 400 and 0.9666 at width 800. An intermediate width could improve its reported throughput. The observed ratio cannot estimate a speedup at identical recall.
+- Unequal recall can be bounded from the published CSV. On GIST at k=10, OSS auto still reached 1,678 QPS at 0.9828 recall. Glass reached 467 QPS at 0.9666 and FAISS HNSW 210 at 0.9685. Against those two, 3.6x and 8.0x are safer ratios than the 6.6x and 14.7x that the 0.95 table suggests. The hnswlib entry (282 QPS at 0.9522) is already close to OSS auto's 0.9535, so 10.9x compares nearly equal recall.
 - Epzero could also use a planner-selected width. Restricting all methods to the common grid below preserved the highest median configuration in all six cells at 0.95. Pro auto on GIST at k=10 fell to 3,095 QPS. Pro SAH4-half on GIST at k=100 fell from 1,560 to 1,244. The two auto modes on COCO at k=10 differed by less than 1%.
 - The same queries served for selection and reporting. Replicates measure rebuild variability on this CPU family. No inference about independent traffic, GPU performance, or an official leaderboard follows from these results.
 

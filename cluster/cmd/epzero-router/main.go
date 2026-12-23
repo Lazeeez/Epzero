@@ -37,7 +37,7 @@ func main() {
 	cluster := flag.String("cluster", "epzero", "with -etcd: the cluster's name (its keys are under /epzero/<name>/)")
 	id := flag.String("id", "", "with -etcd: this router's name in the leader election (default: the host name)")
 	lease := flag.Int("lease", 5, "with -etcd: seconds a silent leader keeps the lead before another router takes over")
-	minISR := flag.Int("min-isr", 0, "minimum in-sync replicas required for writes (0 = primary fallback allowed; 1 = quorum 2/2)")
+	minISR := flag.Int("min-isr", 1, "in-sync replicas that must acknowledge a write (1 = refuse writes the replica doesn't have; 0 = keep accepting writes with one copy down, which can lose them)")
 	strictFailover := flag.Bool("strict-failover", false, "refuse to promote a lagging replica during primary failover")
 	nodeTLSCA := flag.String("node-tls-ca", "", "PEM CA certificate path for dialing epzero-node over gRPC TLS")
 	nodeTLSName := flag.String("node-tls-server-name", "", "optional TLS server name override when dialing epzero-node")

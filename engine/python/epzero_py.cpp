@@ -458,6 +458,35 @@ class Index {
     return make_filter(filter.cast<LabelArray>());
   }
 
+  // Warns once when the first queries look unlike the rows this index was calibrated on (see
+  // epzero::shift_warning). The Python lock guards the two members below.
+  void watch_queries(const FloatArray& distances) const {
+    constexpr std::size_t kWatched = 64;
+    const auto n = static_cast<std::size_t>(distances.shape(0)), k = static_cast<std::size_t>(distances.shape(1));
+    if (first_distances_.empty()) {
+      const auto lock = reading();
+      if (!epzero::calibrated_on_rows(*index_)) {
+        watching_ = false;
+        return;
+      }
+    }
+    for (std::size_t i = 0; i < n && first_distances_.size() < kWatched; ++i) {
+      const float nearest = distances.data()[i * k];
+      if (std::isfinite(nearest)) first_distances_.push_back(nearest);
+    }
+    if (first_distances_.size() < kWatched) return;
+    watching_ = false;
+    std::vector<double> seen;
+    seen.swap(first_distances_);
+    std::string warning;
+    {
+      py::gil_scoped_release release;
+      const auto lock = reading();
+      warning = epzero::shift_warning(*index_, std::move(seen));
+    }
+    if (!warning.empty() && PyErr_WarnEx(PyExc_UserWarning, warning.c_str(), 1) != 0) throw py::error_already_set();
+  }
+
   // Settings left as None come from the index's profile (see IndexProfile): a hand-built index has
   // the old defaults (k 10, ef 64, re-rank 2 x k), an automatic one what build() calibrated.
   py::tuple search(const FloatArray& queries, const py::object& k_arg, const py::object& ef_arg,
@@ -482,10 +511,12 @@ class Index {
                                      .filter = active.get(),
                                      .strategy = chosen,
                                      .auto_shift_fallback = auto_shift_fallback};
-    return batch_search_into(queries, index_->params().dim, k, threads, &sync_->lock,
+    py::tuple out = batch_search_into(queries, index_->params().dim, k, threads, &sync_->lock,
                              [&](const float* q, std::size_t kk, std::uint64_t* lbls, float* dists) {
                                return index_->search_into(q, kk, lbls, dists, opts);
                              });
+    if (watching_ && active == nullptr && k > 0) watch_queries(out[1].cast<FloatArray>());
+    return out;
   }
 
   // Same as search(), plus aggregate per-batch SearchStats (distance_computations, nodes_expanded,
@@ -883,6 +914,8 @@ class Index {
 
  private:
   std::unique_ptr<epzero::HnswIndex> index_;
+  mutable bool watching_ = true;  // until watch_queries() has seen enough queries
+  mutable std::vector<double> first_distances_;
   // Behind a pointer, so the wrapper stays movable (it's returned by value).
   struct Sync {
     std::shared_mutex lock;

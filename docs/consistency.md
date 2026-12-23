@@ -19,8 +19,15 @@ then acknowledges. The router reports whether that happened:
 | `true` | Both copies have the write. It survives losing either node. |
 | `false` | Only the primary has it (the replica was down or catching up). It is lost if the primary dies before the replica catches up. |
 
-Writes stay available with one copy down, and the client is told so. A client that needs
-durability across a single failure retries, or alerts, on `replicated: false`.
+`epzero-router` acknowledges a write only when both copies have it (`-min-isr 1`, the default). With
+one copy down, writes to that shard are refused (HTTP 503) until a replica is in sync again; searches
+carry on. To keep writing on one copy instead, start the router with `-min-isr 0` or send
+`"write_concern": "primary"` with a request. Such a write returns `replicated: false`, and is lost if
+that node dies before the replica catches up. In Go, `Config.MinInSyncReplicas` is still 0 unless set.
+
+A 503 can also mean the primary applied the write but its replica did not confirm it. That write may
+or may not survive, so send it again: an upsert or remove can be repeated safely if no newer write to
+the same label came in between.
 
 ## Consistency levels
 
@@ -84,11 +91,11 @@ Both are fixed. Before the first fix, even primary-only reads failed the check u
 
 ## Quorum writes, ISR fencing, TLS & multi-modal replication
 
-- **Quorum / ISR fencing:** By default (`-min-isr 0`), writes stay available with one copy down and report
-  `replicated: false`. For strict 2/2 durability (analogous to Kafka's `min.insync.replicas = 2`), pass
-  `-min-isr 1` (and optionally `-strict-failover` to refuse promoting a lagging replica) on `epzero-router`
-  and `--min-in-sync-replicas 1` on `epzero-node`, or set `"write_concern": "quorum"` per request. The
-  primary rejects writes with `FAILED_PRECONDITION` before appending to its local WAL if no in-sync replica
+- **Quorum / ISR fencing:** By default (`-min-isr 1` on `epzero-router`, analogous to Kafka's
+  `min.insync.replicas = 2`), the router refuses a write unless the shard's replica is in sync and
+  acknowledges it. `-min-isr 0`, or `"write_concern": "primary"` on a request, keeps writes available with one
+  copy down and reports `replicated: false`. Add `-strict-failover` to refuse promoting a lagging replica, and
+  `--min-in-sync-replicas 1` on `epzero-node` to enforce the rule at the node too: the primary then rejects writes with `FAILED_PRECONDITION` before appending to its local WAL if no in-sync replica
   is attached, and the router surfaces `ErrInsufficientISR` (HTTP 503).
 - **Replicated multi-modal sidecars:** Sparse (`SparseIndex`), ColBERT (`MultiVectorIndex`), and 32×
   bit-packed (`BinaryIndex`) upserts replicate synchronously from primary to replica via `ReplicateSidecar`

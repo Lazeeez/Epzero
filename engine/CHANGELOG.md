@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **The cluster no longer accepts writes that only one copy has.** `epzero-router -min-isr` now defaults to 1: while a shard's replica is down or catching up, writes to that shard get HTTP 503 instead of `replicated: false`. Start the router with `-min-isr 0`, or send `"write_concern": "primary"`, to keep the old behaviour. The Go library's `Config.MinInSyncReplicas` is still 0 unless set.
+- **A warning when your queries look unlike your data.** An index from `epzero.build()` without `queries=` is calibrated on its own rows, which overstates recall for text queries against image vectors, for example. After the first 64 queries, `Index.search()` compares them with the data once and raises a `UserWarning` if they sit more than 1.5 times farther from their nearest neighbours.
+
 ## 1.4.0, 15 December 2026
 
 - **Zero-query arrival-starvation health diagnostics (`in_degree_stats()` & `health()`).** Inspect layer-0 in-degree distribution in a single $O(N M_0)$ pass (`mean`, `min`, `max`, `zero_count`, `low_count`, `low_frac`, `head_mean`, `tail_mean`, `tail_ratio`) on `Index`, `Database`, and `Collection`. `health()` now reports `low_indeg_frac` and `tail_indeg_ratio`, and surfaces `repair_tail()` advice when large incrementally grown graphs exhibit tail starvation.

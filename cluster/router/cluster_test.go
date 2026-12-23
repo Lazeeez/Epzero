@@ -7,6 +7,7 @@ package router
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -211,7 +212,24 @@ func TestClusterFailoverAndRecovery(t *testing.T) {
 	if got := recall(); got < 0.95 {
 		t.Fatalf("recall %.3f with a node down", got)
 	}
-	// Writes keep working (single copy for the shards that lost a replica).
+	// A quorum write (epzero-router's default) is refused for the shards that lost a copy, before the
+	// primary applies it.
+	refused := false
+	for label := uint64(900000); label < 900012; label++ {
+		if _, err := r.UpsertWith(ctx, []uint64{label}, vectors[0], WriteConcernQuorum); errors.Is(err, ErrInsufficientISR) {
+			refused = true
+			break
+		} else if err != nil {
+			t.Fatalf("quorum write: %v", err)
+		}
+		if err := func() error { _, err := r.Remove(ctx, label); return err }(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !refused {
+		t.Fatal("no quorum write was refused with a node down")
+	}
+	// Writes that accept one copy keep working.
 	upsert(3000, 3500)
 
 	// Bring it back: it recovers from its log, rejoins as a replica and catches up.

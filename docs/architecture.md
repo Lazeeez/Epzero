@@ -9,7 +9,7 @@ Python calls the C++ engine in process. The browser builds the same search core 
 ```mermaid
 flowchart LR
   subgraph core["C++20 engine (engine/)"]
-    HNSW["HNSW index<br/>lock-free search, SQ8/SQ4/RaBitQ,<br/>payload links, auto-config"]
+    HNSW["HNSW index<br/>concurrent search, SQ8/SQ4/RaBitQ,<br/>payload links, auto-config"]
     MODAL["Multi-modal & metadata<br/>BM25 · Sparse (BMW) · ColBERT<br/>Binary HNSW · Metadata v2"]
     SIMD["Compute kernels<br/>AVX2 · AVX-512 · VNNI · NEON/SDOT<br/>WASM SIMD128 · CUDA/cuBLAS"]
     DB["Database<br/>CRC32C group-commit WAL,<br/>checkpoints, snapshots"]

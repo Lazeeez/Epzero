@@ -33,6 +33,7 @@ When RecallGuard changes its search beam, it starts a fresh sampling window. A r
 - **Monitor new items separately.** Track recall by insertion cohort alongside global recall, and inspect `in_degree_stats()` (`tail_ratio`, `low_frac`) as a zero-query arrival-starvation signal. Try `repair_tail()`, `extra_backlinks`, or targeted `refine_links` on a copy and measure update cost. Growth recalibration needs sufficiently large batches. For small writes check `health()` and schedule recalibration.
 - **Compression changes the trade.** A smaller code can save memory yet require more graph visits. Reranking can improve ordering among visited candidates. Quantify recall loss before dropping the original vectors.
 - **Distribution shift.** Evaluate uncommon, filtered and cross-modal queries separately. Test a full-vector baseline and monitor the rate of automatic fallback. Reassess after compaction or an embedding-model change.
+- **Cross-modal search needs sample queries at build time.** The planner calibrates on rows of the data unless you pass `queries=`. When text queries searched image vectors, an index calibrated on the data for a 0.95 target reached only 0.74 to 0.80. Pass a sample of real queries to `epzero.build(..., queries=...)`, or call `index.check_queries(queries)` and then `index.recalibrate(queries)`, which restored 0.945 to 0.958 on the VIBE text-to-image sets. On COCO the default reduced-dimension walk could not reach 0.95 at any beam width; add `check_walk=True` there.
 
 ## Persistence and concurrency
 
@@ -51,7 +52,7 @@ When RecallGuard changes its search beam, it starts a fresh sampling window. A r
 - **Python and REST concurrency.** Operations on one Collection serialize under its lock. A batch query can use
   native threads. Service latency under concurrent search, updates and maintenance needs a service-level measurement.
   Consumers that access raw index objects directly take responsibility for coordinating those operations.
-- **Native index concurrency.** Concurrent searches share a reader lock and a persistent
+- **Native index concurrency.** Search is concurrent but not lock-free. Concurrent searches share a reader lock and a persistent
   thread pool. `Index.add()` takes only the shared lock on the fast path (allowing concurrent readers and concurrent
   writers to scale in parallel on HNSW's per-node locks), acquiring the exclusive lock only when capacity must grow
   (`reserve()`). Under `SyncMode::Always`, concurrent `Database::upsert()`/`remove()` callers automatically coalesce
@@ -97,7 +98,9 @@ When RecallGuard changes its search beam, it starts a fresh sampling window. A r
   fan-out, plus GPU PCA/exact-kNN offload). GPU acceleration requires an NVIDIA CUDA GPU and CUDA Toolkit (`nvcc` +
   `cuBLAS`); CPU-only builds compile cleanly without CUDA.
 - The distributed cluster (`epzero-node` / `epzero-router`) and browser demo are experimental and outside the
-  1.2 support contract. `epzero-node` supports `--quantization none|sq8|rabitq`, `--nav-dim`, `--code-bits`,
+  [support contract](python-1.0-contract.md). By default the router refuses writes to a shard while one of its two
+  copies is down. With `-min-isr 0` it accepts them on one copy, with `replicated: false`, and they are lost if that
+  node dies before the replica catches up. See [read consistency](consistency.md). `epzero-node` supports `--quantization none|sq8|rabitq`, `--nav-dim`, `--code-bits`,
   `--half-vectors`, `--multivector-dim`, `--min-in-sync-replicas`, `--auth-token`, `--tls-cert`/`--tls-key`/`--tls-ca`,
   auto-grow shards (`--no-auto-grow` to opt out), and online maintenance & replicated multi-modal gRPC RPCs (`Health`,
   `Compact`, `RetrainNav`, `RefineLinks`, `UpsertSparse`/`SearchSparse`, `UpsertMultiVector`/`SearchMultiVector`,
