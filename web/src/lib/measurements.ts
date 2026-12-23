@@ -7,7 +7,7 @@ export const datasets = [
 const names: Record<string, string> = {
   "oss/epzero-at-k": "OSS auto",
   "pro/epzero-at-k": "Pro auto",
-  "pro/epzero-auto-sah4-half": "Pro SAH4-half",
+  "pro/epzero-auto-4bit-half": "Pro 4-bit",
   "common/glass": "Glass",
   "common/glass-sq4": "Glass SQ4",
   "common/hnswlib": "hnswlib",

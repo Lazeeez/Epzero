@@ -24,7 +24,7 @@ For one million vectors, the 32-bit payload alone takes 3.136 GB. Packing the sa
 
 Our [Fashion-MNIST pilot](../fashion-cpu-20261212.md) uses OSS 1.3.0 and Pro 1.4.0 on a private system. A useful detail appears when you switch from ten to one hundred neighbours. At a minimum recall of 0.95 the external implementations return about 99 of the exact 100 neighbours on average. The selected Epzero settings return about 95. Both clear the floor. The extra four neighbours may matter more than the throughput difference.
 
-Look at two rows in that comparison. Pro SAH4-half handled 11,045 queries per second at 95.19% recall. Glass SQ4 handled 10,552 at 99.37%. Those are medians across three builds, using one search thread and 1,000 queries. We selected the fastest qualifying settings on the timed queries, so the results describe this workload. They cannot isolate the effect of compression.
+Look at two rows in that comparison. Pro 4-bit handled 11,045 queries per second at 95.19% recall. Glass SQ4 handled 10,552 at 99.37%. Those are medians across three builds, using one search thread and 1,000 queries. We selected the fastest qualifying settings on the timed queries, so the results describe this workload. They cannot isolate the effect of compression.
 
 [Open these settings](https://epzero.dev/benchmarks?dataset=fashion&k=100&recall=0.95#pro-benchmarks) and try a stricter floor. A missing entry tells you that at least one build failed to qualify on the tested grid. It says nothing about untested configurations.
 

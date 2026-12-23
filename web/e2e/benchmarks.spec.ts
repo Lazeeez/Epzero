@@ -34,7 +34,7 @@ test("benchmarks page: interactive charts, and the lab runs on this device", asy
   await expect(pilot.getByRole("row", { name: /OSS auto/ })).toContainText("Qualified in 0 of 3 builds");
   await pilot.getByLabel("Neighbours").selectOption({ label: "100" });
   await pilot.getByLabel("Recall floor").selectOption({ label: "0.95" });
-  await expect(pilot.getByRole("row", { name: /Pro SAH4-half/ })).toContainText("11,045");
+  await expect(pilot.getByRole("row", { name: /Pro 4-bit/ })).toContainText("11,045");
   await expect(pilot.getByRole("row", { name: /Glass SQ4/ })).toContainText("0.9937");
   await expect(pilot.locator("a[download]")).toHaveCount(2);
 

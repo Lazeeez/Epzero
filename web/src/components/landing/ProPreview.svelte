@@ -7,7 +7,7 @@
   const pillars = [
     {
       title: "Train with examples of real queries",
-      text: "When people use text to find images, the query vectors can differ from the image vectors. SAH-SQ4 learns from both sets when compressing the index.",
+      text: "When people use text to find images, the query vectors can differ from the image vectors. Pass sample queries when you build so the index is tuned for both.",
     },
     {
       title: "Keep reranking vectors on disk",
@@ -19,7 +19,7 @@
     },
     {
       title: "Use the same plan across nodes",
-      text: "Run SAH-SQ4 in the Python library or serve it through epzero-node. For larger training jobs, CUDA can accelerate training and cross-modal graph bridging.",
+      text: "Run 4-bit search in the Python library or serve it through epzero-node. For larger training jobs, CUDA can accelerate training and cross-modal graph bridging.",
     },
   ];
 </script>
@@ -29,7 +29,7 @@
     <div use:reveal>
       <p class="eyebrow">05 &nbsp; / &nbsp; Epzero Pro {PRO_VERSION}</p>
       <h2 id="pro-title" class="section-title">When your vectors outgrow memory.</h2>
-      <p class="section-lede">Start with OSS for local search, filters and persistent collections. Consider the separately licensed Pro edition if you need query-aware 4-bit compression (SAH-SQ4) or want to keep full vectors on disk for reranking.</p>
+      <p class="section-lede">Start with OSS for local search, filters and persistent collections. Consider the separately licensed Pro edition if you need more compact 4-bit compression or want to keep full vectors on disk for reranking.</p>
       {#each pillars as item}
         <details>
           <summary>{item.title}</summary>

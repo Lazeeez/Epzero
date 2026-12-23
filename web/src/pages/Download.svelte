@@ -359,12 +359,12 @@ epzero-collection query ./documents --mode keyword --text 'saving documents' --k
         <span class="tag next">{PRO_VERSION} · Stable CPU library</span>
         <h3>Epzero Pro</h3>
         <p>
-          Choose Pro if you need to train 4-bit search codes on both queries and records (SAH-SQ4),
+          Choose Pro if you need more compact 4-bit search codes,
           or keep full vectors on disk for reranking. Use <code>MmapOverlay</code> to accept updates
           while the base index stays memory-mapped. Pro uses the same Python import as OSS.
         </p>
         <p class="edition-stats num">
-          Compare auto and SAH4-half on your own queries. Our CPU tests cover COCO, GIST, GooAQ and Fashion-MNIST.
+          Compare the automatic and 4-bit settings on your own queries. Our CPU tests cover COCO, GIST, GooAQ and Fashion-MNIST.
         </p>
         <div class="edition-cta">
           <a class="btn btn-primary" href="mailto:licensing@epzero.dev?subject=Epzero%20Pro%20License">Request a license</a>

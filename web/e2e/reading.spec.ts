@@ -26,7 +26,7 @@ test("rank the same qualifying settings and reopen a copied comparison", async (
   await page.goto("benchmarks?dataset=fashion&k=100&recall=0.95");
   const rank = page.getByLabel("Rank by");
   const first = page.locator("#pro-benchmarks tbody tr").first();
-  await expect(first).toContainText("Pro SAH4-half");
+  await expect(first).toContainText("Pro 4-bit");
   await rank.selectOption("recall");
   await expect(first).toContainText("99.38");
   await rank.selectOption("p99");

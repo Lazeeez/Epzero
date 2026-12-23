@@ -30,7 +30,7 @@ test("phone: explainer stepper, expandable search sheet and blog table cards", a
   await pro.scrollIntoViewIfNeeded();
   await expect(pro.getByRole("heading", { name: "When your vectors outgrow memory." })).toBeVisible();
   await expect(pro).toContainText("Pro 1.5.0");
-  await expect(pro).toContainText("SAH-SQ4");
+  await expect(pro).toContainText("4-bit compression");
   expect(await fits(page)).toBe(true);
 
   // Tablet portrait (768px): navigation switches cleanly to the drawer and nothing overflows sideways.

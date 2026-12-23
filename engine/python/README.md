@@ -47,7 +47,7 @@ Try changing the query to `[[0.0, 0.1, 0.9]]` to find **Track a parcel**. With r
 
 ## New in 1.4.0
 
-Inspect layer-0 arrival-starvation health without queries via `index.in_degree_stats()` and repair newly inserted tails at zero extra memory overhead with `index.repair_tail()` (or `auto_maintain(index, repair_mode="degree_aware")` and `POST /collections/{name}/repair` in `epzero-serve`).
+Check how well vectors are linked, without running queries, via `index.in_degree_stats()` and repair weakly linked vectors without extra memory with `index.repair_tail()` (or `auto_maintain(index, repair_mode="degree_aware")` and `POST /collections/{name}/repair` in `epzero-serve`).
 
 Check a [JSONL document file](https://github.com/Lazeeez/Epzero/blob/v1.4.0/docs/python-recipes.md#local-collection-command) before importing it:
 
