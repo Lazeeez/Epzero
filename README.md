@@ -57,7 +57,7 @@ Run `epzero-collection --version` to confirm the installed edition and version. 
 
 ## Release benchmarks
 
-These figures are for OSS 1.3.0 and Pro 1.4.0. The current release has not been re-measured. On GIST at 100 neighbors, OSS auto reached **1,110 queries per second** and Pro SAH4 with half-precision reranking reached **1,560**. On COCO at the same depth, Glass led at **1,282** against 1,073 for OSS auto, and on GooAQ Glass SQ4 led at **5,394** against 4,475. Dataset and search depth both matter.
+These figures are for OSS 1.3.0 and Pro 1.4.0. The current release has not been re-measured. On GIST at 100 neighbors, OSS auto reached **1,110 queries per second** and Pro's 4-bit setting with half-precision reranking reached **1,560**. On COCO at the same depth, Glass led at **1,282** against 1,073 for OSS auto, and on GooAQ Glass SQ4 led at **5,394** against 4,475. Dataset and search depth both matter.
 
 These are maintainer measurements on Intel Xeon Gold 6226 with one search thread. Each figure is the median batch throughput across three builds that each reached at least 95% recall. Methods landed at different recall levels above that floor, and the fastest qualifying settings were selected on the measured queries. Check your own traffic before choosing a configuration.
 
@@ -65,7 +65,7 @@ These are maintainer measurements on Intel Xeon Gold 6226 with one search thread
 
 ## Editions and support
 
-The [MIT-licensed OSS edition](https://github.com/Lazeeez/Epzero) includes dense, sparse, multi-vector, binary and keyword search, metadata filters and persistent collections. [Pro](https://epzero.dev/download#editions) adds SAH-SQ4, disk-backed vector storage and a writable overlay.
+The [MIT-licensed OSS edition](https://github.com/Lazeeez/Epzero) includes dense, sparse, multi-vector, binary and keyword search, metadata filters and persistent collections. [Pro](https://epzero.dev/download#editions) adds more compact 4-bit codes, disk-backed vector storage and a writable overlay.
 
 The stable scope is the embedded CPU library. CUDA requires a separate build. Evaluate GPU, browser and cluster deployments on their intended platforms. See the [support contract](docs/python-1.0-contract.md) and [known limitations](docs/limitations.md).
 
