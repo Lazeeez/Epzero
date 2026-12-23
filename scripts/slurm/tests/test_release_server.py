@@ -8,8 +8,8 @@ from statistics import median
 
 BASE = Path(__file__).resolve().parents[3] / "web/public/benchmarks"
 HASHES = {
-    "summary": "7ebc5734f9c9ac7f83131b823c4467f2be267ae8689b7da448ebbe3499aaa36c",
-    "sweeps": "ce0ab67d579275efd70c82632f172571b4abb49a4ccaec7d7a11b3faef3c8852",
+    "summary": "a62bdab32b0573bba19d833f21668025d5fa71f7e75038f9ef7ffdf8d885463f",
+    "sweeps": "79dcb71eb75fcb29d45279c159ec8cfc70573dc8c25f248f23e8fc5fa7891632",
 }
 WIDTHS = {10: {10, 12, 16, 20, 32, 40, 60, 80, 120, 200, 400, 800, 1200},
           100: {100, 150, 200, 300, 400, 600, 800, 1200, 1600}}

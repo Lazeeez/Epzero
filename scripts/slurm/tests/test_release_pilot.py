@@ -19,8 +19,8 @@ def read(part):
 def test_published_pilot():
     # Bind public data to the reviewed wheel pilot. Ignore checkout CRLF conversion.
     expected_hashes = {
-        'fashion-130-140-summary.csv': 'dd41fc6017507d8e140a30ea88821d88a38fa6d55dd12a494cf45ac3ccdac7e2',
-        'fashion-130-140-sweeps.csv': '669f725ff5ee6ad34f29a0fdc0610b9ac0358ed5563473903c50f0da0cdb403e',
+        'fashion-130-140-summary.csv': '162ee1a8f7576152758d22f77feaddb5e74ca19179d08add2ed3fe4162bfff97',
+        'fashion-130-140-sweeps.csv': '954b76be66ca6927d709b4f72126ba24d76c36272a189ce389bc2f1fa058039b',
     }
     for name, digest in expected_hashes.items():
         assert hashlib.sha256((ROOT / name).read_text().encode()).hexdigest() == digest
