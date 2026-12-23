@@ -15,6 +15,7 @@
 | I want to | Read |
 | --- | --- |
 | Choose how to run Epzero | [Explore the engine, browser and cluster](architecture.md) |
+| See everything that is included | [Features by area](features.md) |
 | Work from a terminal | [Build and query a local collection](python-recipes.md#local-collection-command) |
 | Prepare for production | [Known limitations](limitations.md) and [deployment, backups and upgrades](collection-deployment.md) |
 | Understand what survives a restart | [File formats and recovery](file-format.md) |
