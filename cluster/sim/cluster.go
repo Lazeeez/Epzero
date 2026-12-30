@@ -160,6 +160,8 @@ func (cl client) Crash(ctx context.Context, token string) error {
 	})
 }
 
+func (cl client) Close() error { return nil }
+
 // stopped reports whether the cluster's context has ended (background loops then exit).
 func (c *Cluster) stopped() bool {
 	select {

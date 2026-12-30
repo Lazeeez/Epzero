@@ -7,8 +7,14 @@
 
   import { install, program, steps } from "../lib/quickstart";
 
-  const NEW = "1.3";
+  const NEW = "1.4";
   const features = [
+    {
+      title: "Repair arrival-starved tails",
+      since: "1.4",
+      text: "Inspect layer-0 in-degree health without queries using in_degree_stats(), and repair newly inserted tail nodes in place with bounded zero-memory repair_tail().",
+      figure: "in_degree_stats · repair_tail · POST /repair",
+    },
     {
       title: "Retry interrupted imports",
       since: "1.3",

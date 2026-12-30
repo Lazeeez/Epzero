@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
@@ -156,39 +157,94 @@ class Shard {
   }
   void import_sparse_snapshot(const std::string& bytes) {
     if (bytes.empty()) return;
-    const fs::path tmp = dir_ / "sparse.epzero.tmp";
+    static std::atomic<std::uint64_t> seq{0};
+    const fs::path tmp =
+        dir_ / ("sparse.import-" + std::to_string(seq.fetch_add(1, std::memory_order_relaxed)) + ".tmp");
+    struct Guard {
+      fs::path p;
+      bool active = true;
+      ~Guard() {
+        if (active) {
+          std::error_code ec;
+          fs::remove(p, ec);
+        }
+      }
+    } guard{tmp};
     {
       std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
       out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+      out.flush();
+      if (!out) throw std::runtime_error("failed writing temp sparse snapshot");
     }
+    auto loaded = epzero::SparseIndex::load(tmp.string());
     fs::rename(tmp, dir_ / "sparse.epzero");
-    sparse_ = epzero::SparseIndex::load((dir_ / "sparse.epzero").string());
+    guard.active = false;
+    sparse_ = std::move(loaded);
   }
   void import_multivector_snapshot(const std::string& bytes) {
     if (bytes.empty()) return;
-    const fs::path tmp = dir_ / "multivector.epzero.tmp";
+    static std::atomic<std::uint64_t> seq{0};
+    const fs::path tmp =
+        dir_ / ("multivector.import-" + std::to_string(seq.fetch_add(1, std::memory_order_relaxed)) + ".tmp");
+    struct Guard {
+      fs::path p;
+      bool active = true;
+      ~Guard() {
+        if (active) {
+          std::error_code ec;
+          fs::remove(p, ec);
+        }
+      }
+    } guard{tmp};
     {
       std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
       out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+      out.flush();
+      if (!out) throw std::runtime_error("failed writing temp multivector snapshot");
     }
+    auto loaded = std::make_unique<epzero::MultiVectorIndex>(epzero::MultiVectorIndex::load(tmp.string()));
     fs::rename(tmp, dir_ / "multivector.epzero");
-    multivector_ = std::make_unique<epzero::MultiVectorIndex>(
-        epzero::MultiVectorIndex::load((dir_ / "multivector.epzero").string()));
+    guard.active = false;
+    multivector_ = std::move(loaded);
   }
   void import_binary_snapshot(const std::string& bytes) {
     if (bytes.empty()) return;
-    const fs::path tmp = dir_ / "binary.epzero.tmp";
+    static std::atomic<std::uint64_t> seq{0};
+    const fs::path tmp =
+        dir_ / ("binary.import-" + std::to_string(seq.fetch_add(1, std::memory_order_relaxed)) + ".tmp");
+    struct Guard {
+      fs::path p;
+      bool active = true;
+      ~Guard() {
+        if (active) {
+          std::error_code ec;
+          fs::remove(p, ec);
+        }
+      }
+    } guard{tmp};
     {
       std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
       out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+      out.flush();
+      if (!out) throw std::runtime_error("failed writing temp binary snapshot");
     }
+    auto loaded = std::make_unique<epzero::BinaryIndex>(epzero::BinaryIndex::load(tmp.string()));
     fs::rename(tmp, dir_ / "binary.epzero");
-    binary_ = std::make_unique<epzero::BinaryIndex>(epzero::BinaryIndex::load((dir_ / "binary.epzero").string()));
+    guard.active = false;
+    binary_ = std::move(loaded);
+  }
+  void remove_from_sidecars(std::uint64_t label) {
+    std::unique_lock slock(sidecar_mu);
+    if (sparse_.remove(label)) save_sparse();
+    if (multivector_ && multivector_->remove(label)) save_multivector();
+    if (binary_ && binary_->remove(label)) save_binary();
   }
 
   std::mutex mu;                      // writes, role changes and forwarding, in log order
-  mutable std::shared_mutex sidecar_mu;  // guards sparse_ and multivector_ against concurrent reads/writes
+  mutable std::shared_mutex sidecar_mu;  // guards sparse_, multivector_, and binary_ against concurrent reads/writes
   std::condition_variable caught_up;  // signalled when a catch-up finishes
+  bool force_snapshot = false;        // guarded by mu
+  bool catch_up_active = false;       // guarded by mu; deduplicates per-shard catch-up threads
   std::atomic<bool> catching_up{false};
   std::atomic<bool> confirmed{false}; // the router has (re)assigned us since start
   std::atomic<bool> in_sync{false};   // primary: forwarding to replica; replica: caught up
@@ -234,6 +290,19 @@ class NodeService final : public pb::Node::Service {
     }
   }
 
+  ~NodeService() override {
+    std::vector<CatchUpTask> tasks;
+    {
+      std::lock_guard lock(catch_up_threads_mu_);
+      stopping_.store(true, std::memory_order_release);
+      tasks.swap(catch_up_threads_);
+    }
+    stop_cv_.notify_all();
+    for (auto& task : tasks) {
+      if (task.thread.joinable()) task.thread.join();
+    }
+  }
+
   grpc::Status check_auth(const ServerContext* ctx) const {
     if (config_.auth_token.empty()) return grpc::Status::OK;
     if (ctx == nullptr) return {StatusCode::UNAUTHENTICATED, "missing auth context"};
@@ -261,7 +330,7 @@ class NodeService final : public pb::Node::Service {
       return {StatusCode::FAILED_PRECONDITION, "quorum unavailable: no in-sync replica"};
     }
     try {
-      if (!s->db().index().trained()) {
+      if (!s->db().trained()) {
         s->db().train(req->vectors().data(), n);
       }
       std::vector<epzero::LogRecord> records;
@@ -272,8 +341,14 @@ class NodeService final : public pb::Node::Service {
       }
       reply->set_lsn(s->db().last_lsn());
       reply->set_replicated(forward(*s, records));
-    } catch (const std::exception& e) {
+    } catch (const std::invalid_argument& e) {
+      return {StatusCode::INVALID_ARGUMENT, e.what()};
+    } catch (const std::length_error& e) {
       return {StatusCode::RESOURCE_EXHAUSTED, e.what()};
+    } catch (const std::logic_error& e) {
+      return {StatusCode::FAILED_PRECONDITION, e.what()};
+    } catch (const std::exception& e) {
+      return {StatusCode::INTERNAL, e.what()};
     }
     return grpc::Status::OK;
   }
@@ -287,9 +362,16 @@ class NodeService final : public pb::Node::Service {
     if (config_.min_in_sync_replicas >= 1 && (!s->in_sync || !s->peer_stub)) {
       return {StatusCode::FAILED_PRECONDITION, "quorum unavailable: no in-sync replica"};
     }
-    const auto record = s->db().remove(req->label());
-    reply->set_lsn(s->db().last_lsn());
-    reply->set_replicated(record ? forward(*s, {*record}) : true);
+    try {
+      const auto record = s->db().remove(req->label());
+      s->remove_from_sidecars(req->label());
+      reply->set_lsn(s->db().last_lsn());
+      reply->set_replicated(record ? forward(*s, {*record}) : true);
+    } catch (const std::invalid_argument& e) {
+      return {StatusCode::INVALID_ARGUMENT, e.what()};
+    } catch (const std::exception& e) {
+      return {StatusCode::INTERNAL, e.what()};
+    }
     return grpc::Status::OK;
   }
 
@@ -300,17 +382,26 @@ class NodeService final : public pb::Node::Service {
     if (static_cast<std::size_t>(req->query_size()) != config_.params.dim) {
       return {StatusCode::INVALID_ARGUMENT, "query has the wrong dimension"};
     }
-    epzero::SearchStats stats;
-    const auto start = Clock::now();
-    const auto hits = s->db().search(req->query().data(), std::max(1u, req->k()),
-                                     {.ef = std::max<std::size_t>(req->ef(), 16), .stats = &stats});
-    reply->set_micros(static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()));
-    reply->set_distance_computations(stats.distance_computations);
-    for (const auto& h : hits) {
-      auto* hit = reply->add_hits();
-      hit->set_label(h.label);
-      hit->set_distance(h.distance);
+    for (float v : req->query()) {
+      if (!std::isfinite(v)) return {StatusCode::INVALID_ARGUMENT, "query contains non-finite value"};
+    }
+    try {
+      epzero::SearchStats stats;
+      const auto start = Clock::now();
+      const auto hits = s->db().search(req->query().data(), std::max(1u, req->k()),
+                                       {.ef = std::max<std::size_t>(req->ef(), 16), .stats = &stats});
+      reply->set_micros(static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()));
+      reply->set_distance_computations(stats.distance_computations);
+      for (const auto& h : hits) {
+        auto* hit = reply->add_hits();
+        hit->set_label(h.label);
+        hit->set_distance(h.distance);
+      }
+    } catch (const std::invalid_argument& e) {
+      return {StatusCode::INVALID_ARGUMENT, e.what()};
+    } catch (const std::exception& e) {
+      return {StatusCode::INTERNAL, e.what()};
     }
     return grpc::Status::OK;
   }
@@ -331,8 +422,12 @@ class NodeService final : public pb::Node::Service {
     for (const auto& r : req->records()) records.push_back(from_proto(r));
     try {
       s->db().apply(records);
+      for (const auto& r : records) {
+        if (r.type == epzero::LogRecord::Type::Remove) s->remove_from_sidecars(r.label);
+      }
     } catch (const std::exception& e) {
       s->in_sync = false;
+      lock.unlock();
       catch_up_async(s->id());
       return {StatusCode::OUT_OF_RANGE, e.what()};  // gap: the primary stops forwarding until we fetch
     }
@@ -349,65 +444,81 @@ class NodeService final : public pb::Node::Service {
     if (a.role != pb::ROLE_PRIMARY || req->epoch() != a.epoch || req->replica_address() != a.peer) {
       return {StatusCode::FAILED_PRECONDITION, "not this replica's primary in this epoch"};
     }
-    std::optional<std::vector<epzero::LogRecord>> records;
-    if (!req->force_snapshot() && req->after_lsn() <= s->db().last_lsn()) records = s->db().records_since(req->after_lsn());
-    if (records) {
-      for (const auto& r : *records) *reply->add_records() = to_proto(r);
-    } else {
-      auto [lsn, bytes] = s->db().export_snapshot();
-      reply->set_has_snapshot(true);
-      reply->set_snapshot_lsn(lsn);
-      reply->set_snapshot(std::move(bytes));
+    try {
+      std::optional<std::vector<epzero::LogRecord>> records;
+      if (!req->force_snapshot() && req->after_lsn() <= s->db().last_lsn()) records = s->db().records_since(req->after_lsn());
+      if (records) {
+        for (const auto& r : *records) *reply->add_records() = to_proto(r);
+      } else {
+        auto [lsn, bytes] = s->db().export_snapshot();
+        reply->set_has_snapshot(true);
+        reply->set_snapshot_lsn(lsn);
+        reply->set_snapshot(std::move(bytes));
+      }
+      {
+        std::shared_lock slock(s->sidecar_mu);
+        if (auto sp = s->export_sidecar_file("sparse.epzero"); !sp.empty()) reply->set_sparse_snapshot(std::move(sp));
+        if (auto mv = s->export_sidecar_file("multivector.epzero"); !mv.empty()) reply->set_multivector_snapshot(std::move(mv));
+        if (auto bn = s->export_sidecar_file("binary.epzero"); !bn.empty()) reply->set_binary_snapshot(std::move(bn));
+      }
+      // From here on every write is forwarded; it queues behind the replica applying this reply.
+      s->in_sync = true;
+    } catch (const std::invalid_argument& e) {
+      return {StatusCode::INVALID_ARGUMENT, e.what()};
+    } catch (const std::exception& e) {
+      return {StatusCode::INTERNAL, e.what()};
     }
-    {
-      std::shared_lock slock(s->sidecar_mu);
-      if (auto sp = s->export_sidecar_file("sparse.epzero"); !sp.empty()) reply->set_sparse_snapshot(std::move(sp));
-      if (auto mv = s->export_sidecar_file("multivector.epzero"); !mv.empty()) reply->set_multivector_snapshot(std::move(mv));
-      if (auto bn = s->export_sidecar_file("binary.epzero"); !bn.empty()) reply->set_binary_snapshot(std::move(bn));
-    }
-    // From here on every write is forwarded; it queues behind the replica applying this reply.
-    s->in_sync = true;
     return grpc::Status::OK;
   }
 
   grpc::Status Assign(ServerContext* ctx, const pb::AssignRequest* req, pb::AssignReply*) override {
     if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
-    Shard* s = shard(req->shard(), true);
-    bool start_catch_up = false;
-    {
-      std::unique_lock lock(s->mu);
-      const Assignment previous = s->assignment();
-      if (req->epoch() < previous.epoch) return {StatusCode::FAILED_PRECONDITION, "stale epoch"};
-      s->set_assignment({req->role(), req->epoch(), req->peer()});
-      s->confirmed = true;
-      s->in_sync = false;
-      s->peer_stub = req->peer().empty() ? nullptr : stub(req->peer());
-      if (req->role() == pb::ROLE_REPLICA) {
-        // An ex-primary may hold acknowledged-only-locally writes the new primary never saw.
-        force_snapshot_[s->id()] = previous.role == pb::ROLE_PRIMARY && previous.epoch < req->epoch();
-        start_catch_up = true;
+    try {
+      Shard* s = shard(req->shard(), true);
+      bool start_catch_up = false;
+      {
+        std::unique_lock lock(s->mu);
+        const Assignment previous = s->assignment();
+        if (req->epoch() < previous.epoch) return {StatusCode::FAILED_PRECONDITION, "stale epoch"};
+        s->set_assignment({req->role(), req->epoch(), req->peer()});
+        s->confirmed = true;
+        s->in_sync = false;
+        s->peer_stub = req->peer().empty() ? nullptr : stub(req->peer());
+        if (req->role() == pb::ROLE_REPLICA) {
+          // An ex-primary may hold acknowledged-only-locally writes the new primary never saw.
+          s->force_snapshot = previous.role == pb::ROLE_PRIMARY && previous.epoch < req->epoch();
+          start_catch_up = true;
+        }
       }
+      if (start_catch_up) catch_up_async(s->id());
+    } catch (const std::invalid_argument& e) {
+      return {StatusCode::INVALID_ARGUMENT, e.what()};
+    } catch (const std::exception& e) {
+      return {StatusCode::INTERNAL, e.what()};
     }
-    if (start_catch_up) catch_up_async(s->id());
     return grpc::Status::OK;
   }
 
   grpc::Status Status(ServerContext* ctx, const pb::StatusRequest*, pb::StatusReply* reply) override {
     if (grpc::Status st = check_auth(ctx); !st.ok()) return st;
-    reply->set_node(config_.name);
-    reply->set_started_unix_ms(started_);
-    reply->set_simd(std::string(epzero::to_string(epzero::active_simd_level())));
-    std::shared_lock lock(shards_mu_);
-    for (const auto& [id, s] : shards_) {
-      auto* out = reply->add_shards();
-      out->set_shard(id);
-      const Assignment a = s->assignment();
-      out->set_role(s->confirmed.load(std::memory_order_acquire) ? a.role : pb::ROLE_UNSPECIFIED);
-      out->set_epoch(a.epoch);
-      out->set_peer(a.peer);
-      out->set_lsn(s->db().last_lsn());
-      out->set_vectors(s->db().size());
-      out->set_in_sync(s->in_sync.load(std::memory_order_acquire) && !s->catching_up.load(std::memory_order_acquire));
+    try {
+      reply->set_node(config_.name);
+      reply->set_started_unix_ms(started_);
+      reply->set_simd(std::string(epzero::to_string(epzero::active_simd_level())));
+      std::shared_lock lock(shards_mu_);
+      for (const auto& [id, s] : shards_) {
+        auto* out = reply->add_shards();
+        out->set_shard(id);
+        const Assignment a = s->assignment();
+        out->set_role(s->confirmed.load(std::memory_order_acquire) ? a.role : pb::ROLE_UNSPECIFIED);
+        out->set_epoch(a.epoch);
+        out->set_peer(a.peer);
+        out->set_lsn(s->db().last_lsn());
+        out->set_vectors(s->db().size());
+        out->set_in_sync(s->in_sync.load(std::memory_order_acquire) && !s->catching_up.load(std::memory_order_acquire));
+      }
+    } catch (const std::exception& e) {
+      return {StatusCode::INTERNAL, e.what()};
     }
     return grpc::Status::OK;
   }
@@ -531,20 +642,26 @@ class NodeService final : public pb::Node::Service {
     }
     const auto start = Clock::now();
     const auto k = std::max(1u, req->k());
-    std::shared_lock sidecar_lock(s->sidecar_mu);
-    const auto hits = req->allowed_labels_size() > 0
-                          ? s->sparse().search_filtered(req->indices().data(), req->values().data(),
-                                                        static_cast<std::size_t>(req->indices_size()), k,
-                                                        req->allowed_labels().data(),
-                                                        static_cast<std::size_t>(req->allowed_labels_size()))
-                          : s->sparse().search(req->indices().data(), req->values().data(),
-                                               static_cast<std::size_t>(req->indices_size()), k);
-    reply->set_micros(static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()));
-    for (const auto& h : hits) {
-      auto* hit = reply->add_hits();
-      hit->set_label(h.label);
-      hit->set_distance(h.distance);
+    try {
+      std::shared_lock sidecar_lock(s->sidecar_mu);
+      const auto hits = req->allowed_labels_size() > 0
+                            ? s->sparse().search_filtered(req->indices().data(), req->values().data(),
+                                                          static_cast<std::size_t>(req->indices_size()), k,
+                                                          req->allowed_labels().data(),
+                                                          static_cast<std::size_t>(req->allowed_labels_size()))
+                            : s->sparse().search(req->indices().data(), req->values().data(),
+                                                 static_cast<std::size_t>(req->indices_size()), k);
+      reply->set_micros(static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()));
+      for (const auto& h : hits) {
+        auto* hit = reply->add_hits();
+        hit->set_label(h.label);
+        hit->set_distance(h.distance);
+      }
+    } catch (const std::invalid_argument& e) {
+      return {StatusCode::INVALID_ARGUMENT, e.what()};
+    } catch (const std::exception& e) {
+      return {StatusCode::INTERNAL, e.what()};
     }
     return grpc::Status::OK;
   }
@@ -596,19 +713,25 @@ class NodeService final : public pb::Node::Service {
     }
     const auto start = Clock::now();
     const auto k = std::max(1u, req->k());
-    std::shared_lock sidecar_lock(s->sidecar_mu);
-    const auto hits = req->allowed_labels_size() > 0
-                          ? s->multivector()->search_filtered(req->query_tokens().data(), req->num_tokens(), k,
-                                                              req->allowed_labels().data(),
-                                                              static_cast<std::size_t>(req->allowed_labels_size()))
-                          : s->multivector()->search(req->query_tokens().data(), req->num_tokens(), k,
-                                                     req->candidate_docs());
-    reply->set_micros(static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()));
-    for (const auto& h : hits) {
-      auto* hit = reply->add_hits();
-      hit->set_label(h.label);
-      hit->set_distance(h.distance);
+    try {
+      std::shared_lock sidecar_lock(s->sidecar_mu);
+      const auto hits = req->allowed_labels_size() > 0
+                            ? s->multivector()->search_filtered(req->query_tokens().data(), req->num_tokens(), k,
+                                                                req->allowed_labels().data(),
+                                                                static_cast<std::size_t>(req->allowed_labels_size()))
+                            : s->multivector()->search(req->query_tokens().data(), req->num_tokens(), k,
+                                                       req->candidate_docs());
+      reply->set_micros(static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()));
+      for (const auto& h : hits) {
+        auto* hit = reply->add_hits();
+        hit->set_label(h.label);
+        hit->set_distance(h.distance);
+      }
+    } catch (const std::invalid_argument& e) {
+      return {StatusCode::INVALID_ARGUMENT, e.what()};
+    } catch (const std::exception& e) {
+      return {StatusCode::INTERNAL, e.what()};
     }
     return grpc::Status::OK;
   }
@@ -659,18 +782,24 @@ class NodeService final : public pb::Node::Service {
     const auto start = Clock::now();
     const auto k = std::max(1u, req->k());
     const auto ef = std::max<std::size_t>(req->ef(), 16);
-    std::shared_lock sidecar_lock(s->sidecar_mu);
-    const auto hits = req->allowed_labels_size() > 0
-                          ? s->binary().search_filtered_float(req->query().data(), dim, k,
-                                                              req->allowed_labels().data(),
-                                                              static_cast<std::size_t>(req->allowed_labels_size()), ef)
-                          : s->binary().search_float(req->query().data(), dim, k, ef);
-    reply->set_micros(static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()));
-    for (const auto& h : hits) {
-      auto* hit = reply->add_hits();
-      hit->set_label(h.label);
-      hit->set_distance(h.distance);
+    try {
+      std::shared_lock sidecar_lock(s->sidecar_mu);
+      const auto hits = req->allowed_labels_size() > 0
+                            ? s->binary().search_filtered_float(req->query().data(), dim, k,
+                                                                req->allowed_labels().data(),
+                                                                static_cast<std::size_t>(req->allowed_labels_size()), ef)
+                            : s->binary().search_float(req->query().data(), dim, k, ef);
+      reply->set_micros(static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()));
+      for (const auto& h : hits) {
+        auto* hit = reply->add_hits();
+        hit->set_label(h.label);
+        hit->set_distance(h.distance);
+      }
+    } catch (const std::invalid_argument& e) {
+      return {StatusCode::INVALID_ARGUMENT, e.what()};
+    } catch (const std::exception& e) {
+      return {StatusCode::INTERNAL, e.what()};
     }
     return grpc::Status::OK;
   }
@@ -807,21 +936,58 @@ class NodeService final : public pb::Node::Service {
 
   // Replica: pull what we missed from the primary, retrying until caught up or reassigned.
   void catch_up_async(std::uint32_t id) {
-    std::thread([this, id] {
-      Shard* s = shard(id, false);
-      for (int attempt = 0; attempt < 600; ++attempt) {
+    Shard* s = shard(id, false);
+    if (!s) return;
+    {
+      std::unique_lock lock(s->mu);
+      if (s->catch_up_active || stopping_.load(std::memory_order_acquire)) return;
+      s->catch_up_active = true;
+    }
+    std::lock_guard tlock(catch_up_threads_mu_);
+    // Reap completed catch-up threads so long-lived nodes do not accumulate finished thread handles.
+    for (auto it = catch_up_threads_.begin(); it != catch_up_threads_.end();) {
+      if (it->done->load(std::memory_order_acquire)) {
+        if (it->thread.joinable()) it->thread.join();
+        it = catch_up_threads_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (stopping_.load(std::memory_order_acquire)) {
+      std::unique_lock lock(s->mu);
+      s->catch_up_active = false;
+      return;
+    }
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    catch_up_threads_.push_back({std::thread([this, id, s, done] {
+      struct ActiveGuard {
+        Shard* s;
+        std::shared_ptr<std::atomic<bool>> done;
+        ~ActiveGuard() {
+          {
+            std::unique_lock lock(s->mu);
+            s->catching_up = false;
+            s->catch_up_active = false;
+          }
+          s->caught_up.notify_all();
+          done->store(true, std::memory_order_release);
+        }
+      } active_guard{s, done};
+
+      for (int attempt = 0; attempt < 600 && !stopping_.load(std::memory_order_acquire); ++attempt) {
         pb::FetchRequest req;
+        Assignment a;
         std::unique_ptr<pb::Node::Stub> primary;
         {
           std::unique_lock lock(s->mu);
-          const Assignment a = s->assignment();
+          a = s->assignment();
           if (a.role != pb::ROLE_REPLICA || a.peer.empty() || s->in_sync) return;
           s->catching_up = true;
           req.set_shard(id);
           req.set_epoch(a.epoch);
           req.set_after_lsn(s->db().last_lsn());
           req.set_replica_address(config_.advertise);
-          req.set_force_snapshot(force_snapshot_[id]);
+          req.set_force_snapshot(s->force_snapshot);
           primary = stub(a.peer);
         }
         // The RPC runs without our lock: the primary may be blocked forwarding to us.
@@ -830,10 +996,15 @@ class NodeService final : public pb::Node::Service {
         ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(60));
         pb::FetchReply reply;
         const auto status = primary->Fetch(&ctx, req, &reply);
+        bool caught = false;
         {
           std::unique_lock lock(s->mu);
+          if (stopping_.load(std::memory_order_acquire)) return;
+          const Assignment current = s->assignment();
+          const bool still_same =
+              current.role == pb::ROLE_REPLICA && current.epoch == a.epoch && current.peer == a.peer;
           try {
-            if (status.ok()) {
+            if (status.ok() && still_same) {
               if (reply.has_snapshot()) s->db().import_snapshot(reply.snapshot_lsn(), reply.snapshot());
               std::vector<epzero::LogRecord> records;
               for (const auto& r : reply.records()) records.push_back(from_proto(r));
@@ -844,30 +1015,41 @@ class NodeService final : public pb::Node::Service {
                 if (!reply.multivector_snapshot().empty()) s->import_multivector_snapshot(reply.multivector_snapshot());
                 if (!reply.binary_snapshot().empty()) s->import_binary_snapshot(reply.binary_snapshot());
               }
-              force_snapshot_[id] = false;
+              s->force_snapshot = false;
               s->in_sync = true;
+              caught = true;
             }
           } catch (const std::exception& e) {
             std::cerr << "shard " << id << ": catch-up failed: " << e.what() << '\n';
-            force_snapshot_[id] = true;  // start over from a snapshot next time
+            s->force_snapshot = true;  // start over from a snapshot next time
           }
           s->catching_up = false;
         }
         s->caught_up.notify_all();
-        if (s->in_sync) {
+        if (caught) {
           std::cerr << "shard " << id << ": caught up at lsn " << s->db().last_lsn() << '\n';
           return;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::unique_lock slock(catch_up_threads_mu_);
+        stop_cv_.wait_for(slock, std::chrono::milliseconds(500),
+                          [&] { return stopping_.load(std::memory_order_acquire); });
       }
-    }).detach();
+    }), done});
   }
+
+  struct CatchUpTask {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
 
   Config config_;
   std::uint64_t started_;
   std::shared_mutex shards_mu_;
   std::map<std::uint32_t, std::unique_ptr<Shard>> shards_;
-  std::map<std::uint32_t, bool> force_snapshot_;
+  std::atomic<bool> stopping_{false};
+  std::mutex catch_up_threads_mu_;
+  std::condition_variable stop_cv_;
+  std::vector<CatchUpTask> catch_up_threads_;
 };
 
 Config parse(int argc, char** argv) {

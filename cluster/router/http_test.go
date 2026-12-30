@@ -3,9 +3,11 @@
 package router
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -20,6 +22,7 @@ func newTestRouter(t *testing.T) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = r.Close() })
 	return r.Handler()
 }
 
@@ -75,6 +78,20 @@ func TestSearchRejectsWrongDimensionAndOversizedBodies(t *testing.T) {
 func TestAdminAndMultiModalAuthAndValidation(t *testing.T) {
 	h := newTestRouter(t)
 	// Admin & multi-modal write endpoints must enforce bearer token auth.
+	getReq := httptest.NewRequest(http.MethodGet, "/v1/admin/health", nil)
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusUnauthorized {
+		t.Errorf("GET /v1/admin/health without token: got %d, want 401", getRec.Code)
+	}
+	// Missing "Bearer " prefix must be rejected even if the raw token matches.
+	rawReq := httptest.NewRequest(http.MethodPost, "/v1/admin/compact", strings.NewReader(`{}`))
+	rawReq.Header.Set("Authorization", "secret")
+	rawRec := httptest.NewRecorder()
+	h.ServeHTTP(rawRec, rawReq)
+	if rawRec.Code != http.StatusUnauthorized {
+		t.Errorf("missing Bearer prefix: got %d, want 401", rawRec.Code)
+	}
 	for _, path := range []string{
 		"/v1/admin/compact",
 		"/v1/admin/retrain-nav",
@@ -85,6 +102,12 @@ func TestAdminAndMultiModalAuthAndValidation(t *testing.T) {
 	} {
 		if rec := post(h, path, `{}`, ""); rec.Code != http.StatusUnauthorized {
 			t.Errorf("%s without token: got %d, want 401", path, rec.Code)
+		}
+	}
+	// Empty POST bodies on admin endpoints must not fail with 400 EOF.
+	for _, path := range []string{"/v1/admin/compact", "/v1/admin/retrain-nav", "/v1/admin/refine-links"} {
+		if rec := post(h, path, "", "secret"); rec.Code == http.StatusBadRequest {
+			t.Errorf("%s with empty body returned 400: %s", path, rec.Body.String())
 		}
 	}
 	// Invalid write_concern rejected with 400.
@@ -121,5 +144,76 @@ func TestRawProtoWireCodecsRoundTrip(t *testing.T) {
 	lsn, rep, err := decodeWriteReply(wb)
 	if err != nil || lsn != 99 || !rep {
 		t.Fatalf("decodeWriteReply: got lsn=%d rep=%v err=%v", lsn, rep, err)
+	}
+}
+
+type stubNode struct {
+	mu      sync.Mutex
+	status  NodeStatus
+	assigns []Assignment
+}
+
+func (s *stubNode) Status(context.Context) (*NodeStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := s.status
+	cp.Shards = append([]ShardStatus(nil), s.status.Shards...)
+	return &cp, nil
+}
+func (s *stubNode) Assign(_ context.Context, a Assignment) error {
+	s.mu.Lock()
+	s.assigns = append(s.assigns, a)
+	s.mu.Unlock()
+	return nil
+}
+func (s *stubNode) Search(context.Context, int, []float32, int, int) (*ShardReply, error) {
+	return &ShardReply{}, nil
+}
+func (s *stubNode) Upsert(context.Context, int, uint64, []uint64, []float32) (bool, error) {
+	return true, nil
+}
+func (s *stubNode) Remove(context.Context, int, uint64, uint64) (bool, error) { return true, nil }
+func (s *stubNode) Crash(context.Context, string) error                       { return nil }
+func (s *stubNode) Close() error                                              { return nil }
+
+func TestCheckReconcilesRoleAndEpochDrift(t *testing.T) {
+	stubs := map[string]*stubNode{
+		"a": {status: NodeStatus{StartedUnixMs: 1000, Shards: []ShardStatus{
+			{Shard: 0, Role: RolePrimary, Epoch: 1},
+			{Shard: 1, Role: RoleReplica, Epoch: 1},
+		}}},
+		"b": {status: NodeStatus{StartedUnixMs: 1000, Shards: []ShardStatus{
+			{Shard: 0, Role: RoleReplica, Epoch: 1},
+			{Shard: 1, Role: RolePrimary, Epoch: 1},
+		}}},
+	}
+	r, err := New(Config{
+		Nodes: []NodeConfig{{Name: "a", Addr: "a"}, {Name: "b", Addr: "b"}},
+		Dim:   4,
+		Dial:  func(nc NodeConfig) (Node, error) { return stubs[nc.Name], nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	r.leading.Store(true)
+	ctx := context.Background()
+	r.checkAll(ctx) // marks both up and runs initial reconcile
+	stubs["a"].mu.Lock()
+	stubs["a"].assigns = nil
+	// Simulate a dropped Assign on node "a": shard 0 drifted to stale epoch / wrong role.
+	stubs["a"].status.Shards = []ShardStatus{
+		{Shard: 0, Role: RoleReplica, Epoch: 0},
+		{Shard: 1, Role: RoleReplica, Epoch: 1},
+	}
+	stubs["a"].mu.Unlock()
+
+	r.check(ctx, r.nodes["a"])
+
+	stubs["a"].mu.Lock()
+	got := len(stubs["a"].assigns)
+	stubs["a"].mu.Unlock()
+	if got == 0 {
+		t.Fatal("expected check() to reconcile drifted shard role/epoch on node a")
 	}
 }

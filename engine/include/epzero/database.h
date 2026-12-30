@@ -86,6 +86,9 @@ class Database {
   // SQ8 with full vectors: refits the principal-direction basis and code ranges in place on live
   // vectors (zero graph rebuild) and checkpoints the updated snapshot immediately.
   void retrain_nav(std::size_t new_nav_dim = 0, std::size_t threads = 0);
+  // SQ8 with full vectors: refits 8-bit code ranges on live vectors (optionally reconnecting links),
+  // then checkpoints durably. Returns {code_error_before, code_error_after}.
+  std::pair<double, double> requantize(bool refine = false, std::size_t threads = 0);
 
   // Inserts or replaces the vector for `label`; returns the logged record (for replication).
   LogRecord upsert(std::uint64_t label, const float* vector);
@@ -143,6 +146,11 @@ class Database {
 
   const RecoveryInfo& recovery() const noexcept { return recovery_; }
   std::uint64_t last_lsn() const;
+  std::size_t dim() const;
+  HnswParams params() const;
+  std::size_t capacity() const;
+  std::size_t slot_count() const;
+  bool trained() const;
   std::size_t size() const;           // live vectors
   std::size_t deleted_count() const;  // tombstone slots awaiting compaction
   std::size_t memory_bytes() const;

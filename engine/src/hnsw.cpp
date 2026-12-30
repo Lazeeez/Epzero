@@ -517,7 +517,8 @@ class HnswIndex::Scorer {
       outlier_dims_[j] = top[j];
       outlier_weights_[j] = w_ptr[top[j]];
     }
-    w_scale_ = largest > 0.0f ? largest / static_cast<float>(four_bit_ ? kSq4IntWeightMax : kSq8IntWeightMax) : 1.0f;
+    const float max_w = static_cast<float>(four_bit_ ? kSq4IntWeightMax : kSq8IntWeightMax);
+    w_scale_ = largest > 0.0f ? largest / max_w : 1.0f;
     const float inv = 1.0f / w_scale_;
     // 4-bit kernels run whole 32-code blocks: the padding codes are 0 and so are their weights.
     iw_dim_ = four_bit_ ? sq4::padded(dim) : dim;
@@ -527,7 +528,10 @@ class HnswIndex::Scorer {
       iweights_.resize(iw_dim_);
       iw_ptr_ = iweights_.data();
     }
-    for (std::size_t i = 0; i < dim; ++i) iw_ptr_[i] = static_cast<std::int8_t>(std::lrint(w_ptr[i] * inv));
+    for (std::size_t i = 0; i < dim; ++i) {
+      const float scaled = std::clamp(w_ptr[i] * inv, -max_w, max_w);
+      iw_ptr_[i] = static_cast<std::int8_t>(std::lrint(scaled));
+    }
     for (std::size_t i = dim; i < iw_dim_; ++i) iw_ptr_[i] = 0;
     for (std::size_t j = 0; j < outliers_; ++j) iw_ptr_[top[j]] = 0;  // scored exact in float
     if (four_bit_) {
@@ -1286,10 +1290,11 @@ void HnswIndex::prepare_query_projection() {
       largest = std::max(largest, std::abs(row[d]));
       nav_basis_t_[d * params_.nav_dim + r] = row[d];
     }
-    const float scale = largest > 0.0f ? static_cast<float>(kSq8IntWeightMax) / largest : 1.0f;
+    const float max_w = static_cast<float>(kSq8IntWeightMax);
+    const float scale = largest > 0.0f ? max_w / largest : 1.0f;
     std::int64_t sum = 0;
     for (std::size_t d = 0; d < dim; ++d) {
-      const auto w = static_cast<std::int8_t>(std::lrint(row[d] * scale));
+      const auto w = static_cast<std::int8_t>(std::lrint(std::clamp(row[d] * scale, -max_w, max_w)));
       nav_ibasis_[r * dim + d] = w;
       sum += w;
     }
@@ -1347,7 +1352,10 @@ void HnswIndex::project_query(const float* query, float* out) const {
     heap_codes.resize(dim);
     codes = heap_codes.data();
   }
-  for (std::size_t d = 0; d < dim; ++d) codes[d] = static_cast<std::uint8_t>(std::lrint(query[d] * to_code) + 128);
+  for (std::size_t d = 0; d < dim; ++d) {
+    const float scaled = std::clamp(query[d] * to_code, -127.0f, 127.0f);
+    codes[d] = static_cast<std::uint8_t>(std::lrint(scaled) + 128);
+  }
   for (std::size_t j = 0; j < outliers; ++j) codes[top[j]] = 128;  // zeroed in the integer dot; added exact below
   const float from_code = 1.0f / to_code;
   std::size_t r = 0;
@@ -2199,6 +2207,10 @@ std::vector<HnswIndex::Candidate> HnswIndex::scan_allowed(const Scorer& scorer, 
 
 std::vector<SearchResult> HnswIndex::exact_search(const float* query, std::size_t k, const SearchFilter* filter) const {
   if (k == 0) return {};
+  if (query == nullptr) throw std::invalid_argument("query vector must be non-null");
+  for (std::size_t i = 0; i < params_.dim; ++i) {
+    if (!std::isfinite(query[i])) throw std::invalid_argument("query vector contains non-finite value");
+  }
   constexpr std::size_t kInlineNorm = 1600;
   float norm_buf[kInlineNorm];
   std::vector<float> normalized;
@@ -2252,6 +2264,10 @@ std::string_view to_string(MissExplanation::Cause cause) noexcept {
 
 MissExplanation HnswIndex::explain(const float* query, std::size_t k, std::uint64_t label,
                                    const SearchOptions& options) const {
+  if (query == nullptr) throw std::invalid_argument("query vector must be non-null");
+  for (std::size_t i = 0; i < params_.dim; ++i) {
+    if (!std::isfinite(query[i])) throw std::invalid_argument("query vector contains non-finite value");
+  }
   using Cause = MissExplanation::Cause;
   MissExplanation out;
   id_t target;
@@ -2261,6 +2277,7 @@ MissExplanation HnswIndex::explain(const float* query, std::size_t k, std::uint6
     if (it == label_to_id_.end()) return out;  // NotInIndex
     target = it->second;
   }
+  while (!is_ready(target)) std::this_thread::yield();
   const SearchFilter* filter = options.filter;
   if (filter != nullptr && !filter->allows(target)) {
     out.cause = Cause::FilteredOut;
@@ -2280,7 +2297,7 @@ MissExplanation HnswIndex::explain(const float* query, std::size_t k, std::uint6
   const bool has_deletions = deleted_count_.load(std::memory_order_relaxed) > 0;
   std::size_t closer = 0;
   const auto count = [&](id_t id) {
-    if (id != target && !(has_deletions && is_deleted(id)) && exact(id) < out.distance) ++closer;
+    if (id != target && is_ready(id) && !(has_deletions && is_deleted(id)) && exact(id) < out.distance) ++closer;
   };
   if (filter != nullptr) {
     for (const id_t id : filter->ids_) count(id);
@@ -2682,8 +2699,13 @@ bool HnswIndex::remove(std::uint64_t label) {
 std::size_t HnswIndex::search_core(const float* query, std::size_t k, const SearchOptions& options,
                                    std::vector<Candidate>& candidates) const {
   candidates.clear();
+  if (k == 0) return 0;
+  if (query == nullptr) throw std::invalid_argument("query vector must be non-null");
+  for (std::size_t i = 0; i < params_.dim; ++i) {
+    if (!std::isfinite(query[i])) throw std::invalid_argument("query vector contains non-finite value");
+  }
   const std::uint64_t entry = entry_.load(std::memory_order_acquire);
-  if (k == 0 || entry == kEmpty) return 0;
+  if (entry == kEmpty) return 0;
 
   constexpr std::size_t kInlineNorm = 1600;
   float norm_buf[kInlineNorm];
@@ -2929,6 +2951,7 @@ std::unique_ptr<HnswIndex> HnswIndex::compacted(std::size_t threads, bool shrink
   if (profile_.filled) out->fill_free_links(threads);
   if (build_on_8bit) out->set_code_bits(4, threads);
   out->profile_ = profile_;
+  out->refined_slots_ = out->size();
   out->set_prefetch(prefetch_depth_, prefetch_lines_);
   return out;
 }
@@ -3360,10 +3383,15 @@ bool HnswIndex::contains(std::uint64_t label) const {
 }
 
 int HnswIndex::level_of(std::uint64_t label) const {
-  std::lock_guard lock(label_lock_);
-  const auto it = label_to_id_.find(label);
-  if (it == label_to_id_.end()) throw std::out_of_range("unknown label " + std::to_string(label));
-  return levels_[it->second];
+  id_t id;
+  {
+    std::lock_guard lock(label_lock_);
+    const auto it = label_to_id_.find(label);
+    if (it == label_to_id_.end()) throw std::out_of_range("unknown label " + std::to_string(label));
+    id = it->second;
+  }
+  while (!is_ready(id)) std::this_thread::yield();
+  return levels_[id];
 }
 
 std::vector<std::uint64_t> HnswIndex::neighbors_of(std::uint64_t label, int layer) const {
@@ -3374,6 +3402,7 @@ std::vector<std::uint64_t> HnswIndex::neighbors_of(std::uint64_t label, int laye
     if (it == label_to_id_.end()) throw std::out_of_range("unknown label " + std::to_string(label));
     id = it->second;
   }
+  while (!is_ready(id)) std::this_thread::yield();
   if (layer < 0 || layer > levels_[id]) return {};
   std::vector<id_t> links;
   copy_links(id, layer, links);
@@ -3505,6 +3534,17 @@ std::size_t HnswIndex::estimated_bytes(const HnswParams& params) noexcept {
   std::size_t bytes = stride * params.max_elements;
   if ((sq8 || rbq) && params.keep_vectors) {
     bytes += params.max_elements * params.dim * (params.half_vectors ? sizeof(std::uint16_t) : sizeof(float));
+  }
+  if (sq8 && params.nav_dim != 0) {
+    const std::size_t max_floats = std::numeric_limits<std::size_t>::max() / sizeof(float);
+    if (params.dim > 0 && params.nav_dim > max_floats / params.dim) {
+      return std::numeric_limits<std::size_t>::max();
+    }
+    const std::size_t nav_bytes = params.nav_dim * params.dim * sizeof(float);
+    if (nav_bytes > std::numeric_limits<std::size_t>::max() - bytes) {
+      return std::numeric_limits<std::size_t>::max();
+    }
+    bytes += nav_bytes;
   }
   return bytes;
 }
@@ -3655,7 +3695,11 @@ std::unique_ptr<HnswIndex> HnswIndex::load(const std::string& path, std::size_t 
 
   HnswParams params;
   params.dim = in.pod<std::uint64_t>();
-  params.metric = static_cast<Metric>(in.pod<std::uint32_t>());
+  const auto metric_raw = in.pod<std::uint32_t>();
+  if (metric_raw > static_cast<std::uint32_t>(Metric::Cosine)) {
+    throw std::runtime_error(path + ": bad metric");
+  }
+  params.metric = static_cast<Metric>(metric_raw);
   params.max_elements = in.pod<std::uint64_t>();
   params.M = in.pod<std::uint64_t>();
   params.ef_construction = in.pod<std::uint64_t>();
@@ -3722,6 +3766,9 @@ std::unique_ptr<HnswIndex> HnswIndex::load(const std::string& path, std::size_t 
   // claiming more nodes than the file can hold is corrupt, and is caught before allocating.
   const bool sq8_file = params.quantization == Quantization::SQ8;
   const bool rbq_file = params.quantization == Quantization::RaBitQ;
+  if (params.nav_dim != 0 && (!sq8_file || params.nav_dim >= params.dim)) {
+    throw std::runtime_error(path + ": corrupt nav_dim");
+  }
   if (rbq_file && params.code_bits != 4 && !params.keep_vectors) throw std::runtime_error(path + ": corrupt header");
   const std::size_t sq8_code_bytes =
       params.code_bits == 4 ? sq4::bytes(params.nav_dim != 0 ? params.nav_dim : params.dim)
@@ -3733,7 +3780,8 @@ std::unique_ptr<HnswIndex> HnswIndex::load(const std::string& path, std::size_t 
                                 : sq8_file ? sizeof(float) + sq8_code_bytes
                                            : params.dim * sizeof(float)) +
                                (1 + 2 * params.M) * sizeof(id_t) + sizeof(std::uint64_t) + 1;
-  if (count > std::filesystem::file_size(path) / per_node) throw std::runtime_error(path + ": truncated");
+  const std::uint64_t file_size = std::filesystem::file_size(path);
+  if (count > file_size / per_node) throw std::runtime_error(path + ": truncated");
   if (max_bytes != 0 && estimated_bytes(params) > max_bytes) {
     throw std::runtime_error(path + ": the index would need " + std::to_string(estimated_bytes(params) >> 20) +
                              " MiB, over the " + std::to_string(max_bytes >> 20) + " MiB limit");
@@ -3767,7 +3815,12 @@ std::unique_ptr<HnswIndex> HnswIndex::load(const std::string& path, std::size_t 
     in.array(index->sq8_min_.data(), index->code_dim());
     in.array(index->sq8_scale_.data(), index->code_dim());
     if (params.nav_dim != 0) {
-      index->nav_basis_.resize(params.nav_dim * params.dim);
+      const std::uint64_t nav_floats =
+          static_cast<std::uint64_t>(params.nav_dim) * static_cast<std::uint64_t>(params.dim);
+      if (nav_floats > file_size / sizeof(float)) {
+        throw std::runtime_error(path + ": truncated nav_basis");
+      }
+      index->nav_basis_.resize(static_cast<std::size_t>(nav_floats));
       in.array(index->nav_basis_.data(), index->nav_basis_.size());
       index->prepare_query_projection();
     }

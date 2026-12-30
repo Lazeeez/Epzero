@@ -43,3 +43,14 @@ jobs:
         env:
           EPZERO_NODE_BIN: ${{ github.workspace }}/build/epzero-node
         run: go test -race -tags integration -count=1 -v ./...
+      - name: Build epzero-node with ASan/UBSan and verify failover
+        run: |
+          cmake -S engine -B build-asan -G Ninja -DEPZERO_BUILD_TESTS=OFF -DEPZERO_BUILD_BENCH=OFF -DEPZERO_SANITIZE="address,undefined"
+          cmake --build build-asan --target epzero_node
+      - name: Run failover integration test under ASan/UBSan
+        working-directory: cluster
+        env:
+          EPZERO_NODE_BIN: ${{ github.workspace }}/build-asan/epzero-node
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: go test -tags integration -count=1 -v ./...

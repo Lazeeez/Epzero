@@ -8,6 +8,7 @@
 #include <mutex>
 #include <queue>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace epzero {
 namespace {
@@ -431,8 +432,12 @@ std::vector<SearchResult> MultiVectorIndex::search_filtered(const float* query_t
 
   std::shared_lock lock(lock_);
   std::priority_queue<TopKEntry, std::vector<TopKEntry>, std::greater<TopKEntry>> heap;
+  std::unordered_set<std::uint64_t> seen;
+  seen.reserve(allowed_count);
   for (std::size_t i = 0; i < allowed_count; ++i) {
-    const auto it = docs_.find(allowed_labels[i]);
+    const std::uint64_t lbl = allowed_labels[i];
+    if (!seen.insert(lbl).second) continue;
+    const auto it = docs_.find(lbl);
     if (it == docs_.end()) continue;
     const float sc =
         maxsim_doc_locked(it->second, q_norm.data(), n_query_tokens, q_int8.data(), q_scales.data(), q_sums.data());

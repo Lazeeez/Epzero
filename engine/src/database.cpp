@@ -323,6 +323,21 @@ void Database::retrain_nav(std::size_t new_nav_dim, std::size_t threads) {
   checkpoint_locked();
 }
 
+std::pair<double, double> Database::requantize(bool refine, std::size_t threads) {
+  std::lock_guard lock(write_lock_);
+  double before = 0.0;
+  double after = 0.0;
+  {
+    std::unique_lock exclusive(index_lock_);
+    before = index_->code_error(5000, threads);
+    index_->requantize(threads);
+    if (refine) index_->refine_links(threads);
+    after = index_->code_error(5000, threads);
+  }
+  checkpoint_locked();
+  return {before, after};
+}
+
 void Database::ensure_capacity(std::size_t extra) {
   if (index_->size() + extra <= params_.max_elements) return;
   compact_if_needed(/*force=*/true);
@@ -648,8 +663,37 @@ void Database::import_snapshot(std::uint64_t lsn, const std::string& bytes) {
   std::lock_guard lock(write_lock_);
   const fs::path dir(dir_);
   const fs::path snapshot = snapshot_path(dir, lsn);
-  write_file_atomically(snapshot, bytes.data(), bytes.size());
-  auto loaded = HnswIndex::load(snapshot.string());  // validates before anything is replaced
+  static std::atomic<std::uint64_t> import_seq{0};
+  const fs::path temp = dir / ("import-" + std::to_string(lsn) + "-" +
+                               std::to_string(import_seq.fetch_add(1, std::memory_order_relaxed)) + ".epzero.tmp");
+  struct TempGuard {
+    fs::path path;
+    bool active = true;
+    ~TempGuard() {
+      if (active) {
+        std::error_code ec;
+        fs::remove(path, ec);
+      }
+    }
+  } guard{temp};
+
+  {
+    const int fd = sys::open(temp, O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd < 0) fail("open " + temp.string());
+    try {
+      write_all(fd, bytes.data(), bytes.size());
+      sync_fd(fd);
+    } catch (...) {
+      sys::close(fd);
+      throw;
+    }
+    sys::close(fd);
+  }
+  // Validate the candidate snapshot before replacing any live on-disk snapshot file.
+  auto loaded = HnswIndex::load(temp.string());
+  fs::rename(temp, snapshot);
+  guard.active = false;
+  sync_path(dir, true);
   write_checkpoint_file(lsn);
 
   if (sys::truncate(wal_fd_, 0) != 0) fail("truncate wal.log");
@@ -853,6 +897,31 @@ void Database::checkpoint_locked() {
 std::uint64_t Database::last_lsn() const {
   std::lock_guard lock(write_lock_);
   return lsn_;
+}
+
+std::size_t Database::dim() const {
+  std::shared_lock lock(index_lock_);
+  return index_->params().dim;
+}
+
+HnswParams Database::params() const {
+  std::shared_lock lock(index_lock_);
+  return index_->params();
+}
+
+std::size_t Database::capacity() const {
+  std::shared_lock lock(index_lock_);
+  return index_->params().max_elements;
+}
+
+std::size_t Database::slot_count() const {
+  std::shared_lock lock(index_lock_);
+  return index_->size();
+}
+
+bool Database::trained() const {
+  std::shared_lock lock(index_lock_);
+  return index_->trained();
 }
 
 std::size_t Database::size() const {

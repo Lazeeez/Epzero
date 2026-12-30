@@ -599,9 +599,20 @@ std::vector<SearchResult> TextIndex::search_filtered(std::string_view query, std
     }
   };
 
+  std::unordered_map<std::uint32_t, double> term_weights;
+  auto add_term_weight = [&](std::uint32_t tid, double weight) {
+    if (live_df_[tid] == 0) return;
+    auto it = term_weights.find(tid);
+    if (it == term_weights.end()) {
+      term_weights.emplace(tid, weight);
+    } else if (weight > it->second) {
+      it->second = weight;
+    }
+  };
+
   for (const auto& token : parsed.exact_terms) {
     const auto it = term_ids_.find(token);
-    if (it != term_ids_.end()) score_term_id(it->second, 1.0);
+    if (it != term_ids_.end()) add_term_weight(it->second, 1.0);
   }
 
   for (const auto& pfx : parsed.prefixes) {
@@ -609,7 +620,7 @@ std::vector<SearchResult> TextIndex::search_filtered(std::string_view query, std
     for (const auto& [dict_term, tid] : term_ids_) {
       if (live_df_[tid] == 0) continue;
       if (dict_term.starts_with(pfx) || (!stemmed_pfx.empty() && dict_term.starts_with(stemmed_pfx))) {
-        score_term_id(tid, 1.0);
+        add_term_weight(tid, 1.0);
       }
     }
   }
@@ -617,7 +628,7 @@ std::vector<SearchResult> TextIndex::search_filtered(std::string_view query, std
   for (const auto& [ftok, max_ed] : parsed.fuzzy_terms) {
     const auto exact_it = term_ids_.find(ftok);
     if (exact_it != term_ids_.end() && live_df_[exact_it->second] > 0) {
-      score_term_id(exact_it->second, 1.0);
+      add_term_weight(exact_it->second, 1.0);
     }
     const std::size_t pfx_req = std::min(opts.prefix_len, ftok.size());
     for (const auto& [dict_term, tid] : term_ids_) {
@@ -627,9 +638,15 @@ std::vector<SearchResult> TextIndex::search_filtered(std::string_view query, std
       }
       const std::size_t ed = bounded_edit_distance(ftok, dict_term, max_ed);
       if (ed <= max_ed) {
-        score_term_id(tid, 1.0 / (1.0 + static_cast<double>(ed)));
+        add_term_weight(tid, 1.0 / (1.0 + static_cast<double>(ed)));
       }
     }
+  }
+
+  std::vector<std::pair<std::uint32_t, double>> unique_terms(term_weights.begin(), term_weights.end());
+  std::sort(unique_terms.begin(), unique_terms.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  for (const auto& [tid, weight] : unique_terms) {
+    score_term_id(tid, weight);
   }
 
   std::vector<SearchResult> results;
@@ -810,8 +827,16 @@ TextIndex TextIndex::load(const std::string& path) {
 
 std::vector<SearchResult> fuse_rankings(const std::vector<std::vector<SearchResult>>& lists, std::size_t k, double rrf_k,
                                         const std::vector<double>& weights) {
+  if (!std::isfinite(rrf_k) || rrf_k < 0.0) {
+    throw std::invalid_argument("fuse_rankings: rrf_k must be finite and >= 0");
+  }
   if (!weights.empty() && weights.size() != lists.size()) {
     throw std::invalid_argument("fuse_rankings: one weight per list");
+  }
+  for (double w : weights) {
+    if (!std::isfinite(w)) {
+      throw std::invalid_argument("fuse_rankings: weights must be finite");
+    }
   }
   std::unordered_map<std::uint64_t, double> scores;
   for (std::size_t l = 0; l < lists.size(); ++l) {

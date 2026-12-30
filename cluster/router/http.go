@@ -5,7 +5,9 @@ package router
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -33,7 +35,7 @@ func (r *Router) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/multivector/search", r.handleSearchMultiVector)
 	mux.HandleFunc("POST /v1/binary/upsert", r.authorized(r.handleUpsertBinary))
 	mux.HandleFunc("POST /v1/binary/search", r.handleSearchBinary)
-	mux.HandleFunc("GET /v1/admin/health", r.handleAdminHealth)
+	mux.HandleFunc("GET /v1/admin/health", r.authorized(r.handleAdminHealth))
 	mux.HandleFunc("POST /v1/admin/compact", r.authorized(r.handleAdminCompact))
 	mux.HandleFunc("POST /v1/admin/retrain-nav", r.authorized(r.handleAdminRetrainNav))
 	mux.HandleFunc("POST /v1/admin/refine-links", r.authorized(r.handleAdminRefineLinks))
@@ -71,8 +73,8 @@ func (r *Router) cors(next http.Handler) http.Handler {
 
 func (r *Router) authorized(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		token := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
-		if r.cfg.Token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(r.cfg.Token)) != 1 {
+		token, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
+		if !ok || r.cfg.Token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(r.cfg.Token)) != 1 {
 			writeError(w, http.StatusUnauthorized, fmt.Errorf("a valid bearer token is required"))
 			return
 		}
@@ -196,7 +198,7 @@ func (r *Router) handleAdminCompact(w http.ResponseWriter, req *http.Request) {
 		Threads int  `json:"threads"`
 		Shrink  bool `json:"shrink_capacity"`
 	}{}
-	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 4096)).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 4096)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -218,7 +220,7 @@ func (r *Router) handleAdminRetrainNav(w http.ResponseWriter, req *http.Request)
 		NavDim  int  `json:"nav_dim"`
 		Threads int  `json:"threads"`
 	}{}
-	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 4096)).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 4096)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -242,7 +244,7 @@ func (r *Router) handleAdminRefineLinks(w http.ResponseWriter, req *http.Request
 		Around  bool   `json:"around"`
 		Threads int    `json:"threads"`
 	}{}
-	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 4096)).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 4096)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}

@@ -762,7 +762,13 @@ class Index {
   }
 
   void add_int8(const Int8Array& data, const py::object& labels, float scale, std::size_t threads) {
-    const std::size_t dim = index_->params().dim;
+    std::size_t dim = 0;
+    std::size_t current_size = 0;
+    {
+      const auto lock = reading();
+      dim = index_->params().dim;
+      current_size = index_->size();
+    }
     std::size_t n = 0;
     if (data.ndim() == 1 && static_cast<std::size_t>(data.shape(0)) == dim) {
       n = 1;
@@ -771,10 +777,29 @@ class Index {
     } else {
       throw std::invalid_argument("expected int8 array of shape (n, " + std::to_string(dim) + ")");
     }
-    const auto ids = labels_of(labels, n, index_->size());
+    const auto ids = labels_of(labels, n, current_size);
     const std::int8_t* ptr = data.data();
     py::gil_scoped_release release;
-    const auto lock = reading();
+    struct InflightGuard {
+      std::atomic<std::size_t>& counter;
+      std::size_t count;
+      ~InflightGuard() { counter.fetch_sub(count, std::memory_order_release); }
+    };
+    std::shared_lock lock(sync_->lock);
+    const std::size_t inflight_after = sync_->inflight.fetch_add(n, std::memory_order_acq_rel) + n;
+    InflightGuard guard{sync_->inflight, n};
+    if (index_->size() + inflight_after > index_->params().max_elements) {
+      lock.unlock();
+      {
+        std::unique_lock growing(sync_->lock);
+        const std::size_t needed = index_->size() + sync_->inflight.load(std::memory_order_acquire);
+        const std::size_t capacity = index_->params().max_elements;
+        if (needed > capacity) {
+          index_->reserve(std::max(needed, 2 * capacity));
+        }
+      }
+      lock.lock();
+    }
     epzero::parallel_for(0, n, threads, [&](std::size_t i) { index_->add_int8(ids[i], ptr + i * dim, scale); });
   }
 
@@ -1333,7 +1358,14 @@ class Database {
                        bool auto_grow) {
     epzero::DatabaseOptions options;
     options.sync = parse_sync(sync);
-    options.checkpoint_bytes = static_cast<std::size_t>(checkpoint_mb * 1024 * 1024);
+    if (!std::isfinite(checkpoint_mb) || checkpoint_mb < 0.0) {
+      throw std::invalid_argument("checkpoint_mb must be finite and >= 0");
+    }
+    const double max_mb = static_cast<double>(std::numeric_limits<std::size_t>::max() >> 20);
+    if (checkpoint_mb > max_mb) {
+      throw std::invalid_argument("checkpoint_mb is too large");
+    }
+    options.checkpoint_bytes = static_cast<std::size_t>(checkpoint_mb * 1024.0 * 1024.0);
     options.auto_grow = auto_grow;
     const auto params = make_params(dim, metric, max_elements, M, ef_construction, 42, quantization, keep_vectors,
                                     nav_dim, false, fast_build, half_vectors, extra_backlinks, code_bits, nav_rotate);
@@ -1343,7 +1375,7 @@ class Database {
 
   void train(const FloatArray& data, std::size_t threads) {
     std::size_t n;
-    const float* rows = rows_of(data, db_->index().params().dim, n);
+    const float* rows = rows_of(data, db_->dim(), n);
     py::gil_scoped_release release;
     db_->train(rows, n, threads);
   }
@@ -1354,12 +1386,24 @@ class Database {
     db_->retrain_nav(new_nav, threads);
   }
 
+  py::dict requantize(bool refine, std::size_t threads) {
+    std::pair<double, double> errs;
+    {
+      py::gil_scoped_release release;
+      errs = db_->requantize(refine, threads);
+    }
+    py::dict out;
+    out["code_error_before"] = errs.first;
+    out["code_error_after"] = errs.second;
+    return out;
+  }
+
   // Inserts or replaces rows; a batch is one log write and one fsync.
   void upsert(const FloatArray& data, const py::object& labels, std::size_t threads) {
-    const std::size_t dim = db_->index().params().dim;
+    const std::size_t dim = db_->dim();
     std::size_t n;
     const float* rows = rows_of(data, dim, n);
-    const auto ids = labels_of(labels, n, db_->index().size());
+    const auto ids = labels_of(labels, n, db_->slot_count());
     py::gil_scoped_release release;
     if (n == 1) {
       db_->upsert(ids[0], rows);
@@ -1376,7 +1420,7 @@ class Database {
   py::tuple search(const FloatArray& queries, std::size_t k, std::size_t ef, std::size_t rerank, float rerank_z,
                    std::size_t patience, std::size_t threads, const py::object& filter,
                    const std::string& strategy) const {
-    const std::size_t dim = db_->index().params().dim;
+    const std::size_t dim = db_->dim();
     std::size_t n;
     const float* rows = rows_of(queries, dim, n);
     std::vector<std::uint64_t> allowed;
@@ -1481,7 +1525,7 @@ class Database {
   }
 
   py::object get_vector(std::uint64_t label) const {
-    const std::size_t dim = db_->index().params().dim;
+    const std::size_t dim = db_->dim();
     FloatArray out(static_cast<py::ssize_t>(dim));
     bool found = false;
     {
@@ -2503,6 +2547,8 @@ PYBIND11_MODULE(_core, m) {
       .def("train", &Database::train, py::arg("data"), py::arg("threads") = 0)
       .def("retrain_nav", &Database::retrain_nav, py::arg("nav_dim") = py::none(), py::arg("threads") = 0,
            "Refit SQ8 principal directions and code ranges in place and checkpoint durably.")
+      .def("requantize", &Database::requantize, py::arg("refine") = false, py::arg("threads") = 0,
+           "Refit SQ8 8-bit code ranges on live vectors (optionally reconnecting links) and checkpoint durably.")
       .def("upsert", &Database::upsert, py::arg("data"), py::arg("labels") = py::none(), py::arg("threads") = 0)
       .def("remove", &Database::remove, py::arg("label"))
       .def("search", &Database::search, py::arg("queries"), py::arg("k") = 10, py::arg("ef") = 64,
@@ -2532,11 +2578,11 @@ PYBIND11_MODULE(_core, m) {
       .def("flush", &Database::flush, "Make every write so far durable (group commit).")
       .def("checkpoint", &Database::checkpoint, "Snapshot the index and truncate the log.")
       .def("recovery", &Database::recovery, "What the last open() recovered.")
-      .def_property_readonly("dim", [](const Database& self) { return self.raw().index().params().dim; })
+      .def_property_readonly("dim", [](const Database& self) { return self.raw().dim(); })
       .def_property_readonly("deleted_count", [](const Database& self) { return self.raw().deleted_count(); })
       .def_property_readonly("memory_bytes", [](const Database& self) { return self.raw().memory_bytes(); })
-      .def_property_readonly("capacity", [](const Database& self) { return self.raw().index().params().max_elements; })
-      .def_property_readonly("params", [](const Database& self) { return params_dict(self.raw().index().params()); })
+      .def_property_readonly("capacity", [](const Database& self) { return self.raw().capacity(); })
+      .def_property_readonly("params", [](const Database& self) { return params_dict(self.raw().params()); })
       .def("__contains__", [](const Database& self, std::uint64_t label) { return self.raw().contains(label); })
       .def("live_labels", [](const Database& self) { return self.raw().live_labels(); }, py::call_guard<py::gil_scoped_release>())
       .def("__len__", [](const Database& self) { return self.raw().size(); })

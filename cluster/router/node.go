@@ -23,6 +23,7 @@ type Node interface {
 	Upsert(ctx context.Context, shard int, epoch uint64, labels []uint64, vectors []float32) (replicated bool, err error)
 	Remove(ctx context.Context, shard int, epoch uint64, label uint64) (replicated bool, err error)
 	Crash(ctx context.Context, token string) error
+	Close() error
 }
 
 // Role is a node's part in serving one shard.

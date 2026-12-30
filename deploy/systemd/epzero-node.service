@@ -8,7 +8,8 @@ User=epzero
 Group=epzero
 EnvironmentFile=/etc/epzero/node.env
 ExecStart=/opt/epzero/bin/epzero-node --listen 0.0.0.0:7000 --advertise ${EPZERO_ADVERTISE} --name ${EPZERO_NAME} \
-    --data /var/lib/epzero/data --dim 512 --metric cosine --max 60000 --token-file /etc/epzero/token --sync always
+    --data /var/lib/epzero/data --dim 512 --metric cosine --max 60000 --token-file /etc/epzero/token \
+    --auth-token-file /etc/epzero/token --min-in-sync-replicas 1 --sync always
 # A crash (including the chaos endpoint) is recovered from the write-ahead log on restart.
 Restart=always
 RestartSec=8

@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import math
 import os
 import re
 import shutil
@@ -168,11 +169,14 @@ class _CollectionBundle:
 class CollectionRegistry:
     """Thread-safe multi-collection store rooted at ``data_dir``."""
 
+    _INDEG_CACHE_TTL = 30.0  # seconds: avoids O(N*M) full-graph scans on every /metrics scrape
+
     def __init__(self, data_dir: str):
         self.data_dir = os.path.abspath(data_dir)
         os.makedirs(self.data_dir, exist_ok=True)
         self._lock = threading.RLock()
         self._bundles: dict[str, _CollectionBundle] = {}
+        self._indeg_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._discover_existing()
 
     def _discover_existing(self) -> None:
@@ -218,9 +222,28 @@ class CollectionRegistry:
             return [self._info(b) for b in self._bundles.values()]
 
     def in_degree_metrics(self) -> list[tuple[str, dict[str, Any]]]:
+        now = time.monotonic()
         with self._lock:
             bundles = list(self._bundles.values())
-        return [(b.name, b.collection.in_degree_stats()) for b in bundles]
+            cached = dict(self._indeg_cache)
+        rows: list[tuple[str, dict[str, Any]]] = []
+        for b in bundles:
+            entry = cached.get(b.name)
+            if entry is not None and (now - entry[0]) < self._INDEG_CACHE_TTL:
+                rows.append((b.name, entry[1]))
+                continue
+            try:
+                with b.lock:
+                    if b.collection.index is None:
+                        continue
+                    stats = b.collection.in_degree_stats()
+            except Exception:
+                continue
+            with self._lock:
+                if b.name in self._bundles:
+                    self._indeg_cache[b.name] = (time.monotonic(), stats)
+            rows.append((b.name, stats))
+        return rows
 
     def get(self, name: str) -> _CollectionBundle:
         with self._lock:
@@ -231,16 +254,21 @@ class CollectionRegistry:
     def delete(self, name: str) -> None:
         with self._lock:
             bundle = self._bundles.pop(name, None)
+            self._indeg_cache.pop(name, None)
             if bundle is None:
                 raise _CollectionNotFound(f"collection '{name}' not found")
+        with bundle.lock:
             bundle.close()
             shutil.rmtree(bundle.folder, ignore_errors=True)
 
     def close(self) -> None:
         with self._lock:
-            for bundle in self._bundles.values():
-                bundle.close()
+            bundles = list(self._bundles.values())
             self._bundles.clear()
+            self._indeg_cache.clear()
+        for bundle in bundles:
+            with bundle.lock:
+                bundle.close()
 
     @staticmethod
     def _info(bundle: _CollectionBundle) -> dict[str, Any]:
@@ -433,8 +461,14 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
 
         def _common_headers(self) -> None:
             self.send_header("X-Request-ID", getattr(self, "_request_id", "") or uuid.uuid4().hex)
-            # A body left unread would be parsed as the next request on this keep-alive connection.
-            if int(self.headers.get("Content-Length") or 0) > 0 and not getattr(self, "_body_read", False):
+            # A body left unread (or invalid framing) would corrupt keep-alive parsing on this socket.
+            close = bool(self.headers.get("Transfer-Encoding"))
+            if not close:
+                try:
+                    close = int(self.headers.get("Content-Length") or 0) != 0 and not getattr(self, "_body_read", False)
+                except ValueError:
+                    close = True
+            if close:
                 self.close_connection = True
                 self.send_header("Connection", "close")
 
@@ -475,6 +509,8 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
             return True
 
         def _read_json(self) -> dict[str, Any]:
+            if self.headers.get("Transfer-Encoding"):
+                raise ValueError("Transfer-Encoding is not supported")
             raw_len = self.headers.get("Content-Length", "0")
             try:
                 length = int(raw_len)
@@ -561,17 +597,47 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
             try:
                 body = self._read_json()
                 if path == "/collections":
+                    col_name = body.get("name")
+                    if not isinstance(col_name, str):
+                        raise ValueError("name must be a string")
+                    dim = body.get("dim")
+                    if not isinstance(dim, int) or isinstance(dim, bool) or dim < 1:
+                        raise ValueError("dim must be an integer >= 1")
+                    metric = body.get("metric", "cosine")
+                    if not isinstance(metric, str):
+                        raise ValueError("metric must be a string")
+                    text_flag = body.get("text", False)
+                    if not isinstance(text_flag, bool):
+                        raise ValueError("text must be a boolean")
+                    sparse_flag = body.get("sparse", False)
+                    if not isinstance(sparse_flag, bool):
+                        raise ValueError("sparse must be a boolean")
+                    mv_dim = body.get("multivector_dim", 0)
+                    if not isinstance(mv_dim, int) or isinstance(mv_dim, bool) or mv_dim < 0:
+                        raise ValueError("multivector_dim must be an integer >= 0")
+                    mv_sq8 = body.get("multivector_sq8", False)
+                    if not isinstance(mv_sq8, bool):
+                        raise ValueError("multivector_sq8 must be a boolean")
+                    quantization = body.get("quantization", "none")
+                    if not isinstance(quantization, str):
+                        raise ValueError("quantization must be a string")
+                    sync_mode = body.get("sync", "always")
+                    if not isinstance(sync_mode, str):
+                        raise ValueError("sync must be a string")
+                    embedding = body.get("embedding")
+                    if embedding is not None and not isinstance(embedding, dict):
+                        raise ValueError("embedding must be a JSON object")
                     info = registry.create(
-                        str(body["name"]),
-                        dim=int(body["dim"]),
-                        metric=str(body.get("metric", "cosine")),
-                        text=bool(body.get("text", False)),
-                        sparse=bool(body.get("sparse", False)),
-                        multivector_dim=int(body.get("multivector_dim", 0)),
-                        multivector_sq8=bool(body.get("multivector_sq8", False)),
-                        quantization=str(body.get("quantization", "none")),
-                        sync=str(body.get("sync", "always")),
-                        embedding=body.get("embedding"),
+                        col_name,
+                        dim=dim,
+                        metric=metric,
+                        text=text_flag,
+                        sparse=sparse_flag,
+                        multivector_dim=mv_dim,
+                        multivector_sq8=mv_sq8,
+                        quantization=quantization,
+                        sync=sync_mode,
+                        embedding=embedding,
                     )
                     self._send_json(HTTPStatus.CREATED, info)
                     return
@@ -580,8 +646,11 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
                     name, action = parts[2], parts[3]
                     bundle = registry.get(name)
                     with bundle.lock:
+                        if action in ("upsert", "delete"):
+                            ids = body.get("ids")
+                            if not isinstance(ids, list) or not all(isinstance(doc, str) for doc in ids):
+                                raise ValueError("ids must be an array of strings")
                         if action == "upsert":
-                            ids = [str(x) for x in body["ids"]]
                             vecs = np.asarray(body["vectors"], dtype=np.float32)
                             texts = body.get("texts")
                             metas = body.get("metadatas")
@@ -603,16 +672,35 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
                             return
 
                         if action == "delete":
-                            ids = [str(x) for x in body["ids"]]
                             removed = bundle.collection.remove(ids)
                             self._send_json(HTTPStatus.OK, {"removed": removed, "count": len(bundle.collection)}, _t0=t0)
                             return
 
                         if action == "search":
-                            k = int(body.get("k", 10))
-                            mode = str(body.get("mode", "dense"))
+                            raw_k = body.get("k", 10)
+                            if not isinstance(raw_k, int) or isinstance(raw_k, bool) or raw_k < 1:
+                                raise ValueError("k must be an integer >= 1")
+                            k = raw_k
+                            mode = body.get("mode", "dense")
+                            if not isinstance(mode, str) or mode not in ("dense", "keyword", "sparse", "hybrid", "multivector"):
+                                raise ValueError("mode must be one of 'dense', 'keyword', 'sparse', 'hybrid', 'multivector'")
                             where = body.get("where")
                             ef = body.get("ef")
+                            if ef is not None and (not isinstance(ef, int) or isinstance(ef, bool) or ef < 1):
+                                raise ValueError("ef must be an integer >= 1")
+                            raw_cands = body.get("candidates")
+                            if raw_cands is not None and (not isinstance(raw_cands, int) or isinstance(raw_cands, bool) or raw_cands < 1):
+                                raise ValueError("candidates must be an integer >= 1")
+                            rrf_k = body.get("rrf_k", 60.0)
+                            if not isinstance(rrf_k, (int, float)) or isinstance(rrf_k, bool) or not math.isfinite(rrf_k) or rrf_k < 0:
+                                raise ValueError("rrf_k must be finite and >= 0")
+
+                            def _weight(key: str) -> float:
+                                val = body.get(key, 1.0)
+                                if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val) or val < 0:
+                                    raise ValueError(f"{key} must be finite and >= 0")
+                                return float(val)
+
                             allowed = bundle.collection.metadata.select(where) if where is not None else None
                             if allowed is not None and len(allowed) == 0:
                                 self._send_json(HTTPStatus.OK, {"hits": []})
@@ -620,30 +708,39 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
 
                             rankings: list[list[int]] = []
                             weights: list[float] = []
-                            depth = max(k, int(body.get("candidates", 2 * k)))
+                            depth = max(k, raw_cands if raw_cands is not None else 2 * k)
 
                             if mode in ("dense", "hybrid") and "vector" in body:
-                                qv = np.asarray(body["vector"], dtype=np.float32).reshape(1, -1)
-                                run = bundle.collection.retrieve(
-                                    ["q"], vectors=qv, k=depth if mode == "hybrid" else k,
-                                    mode="dense", ef=None if ef is None else int(ef), where=where,
-                                )
+                                qv = np.ascontiguousarray(body["vector"], dtype=np.float32).reshape(1, -1)
+                                d_k = depth if mode == "hybrid" else k
+                                d_ef = max(64, d_k) if ef is None else max(ef, d_k)
+                                if bundle.collection.is_durable:
+                                    d_lbls, d_dists = bundle.collection.index.search(qv, k=d_k, ef=d_ef, filter=allowed)
+                                else:
+                                    flt = None if allowed is None else bundle.collection.index.filter(allowed)
+                                    d_lbls, d_dists = bundle.collection.index.search(qv, k=d_k, ef=d_ef, filter=flt)
+                                pairs = [(int(l), -float(d)) for l, d in zip(d_lbls[0].tolist(), d_dists[0].tolist())
+                                         if int(l) >= 0 and int(l) in bundle.collection._ids]
                                 if mode == "dense" and "query_tokens" not in body:
-                                    hits = [{"id": d, "score": s} for d, s in run["q"][:k]]
+                                    hits = [{"id": bundle.collection._ids[l], "score": s} for l, s in pairs[:k]]
                                     self._send_json(HTTPStatus.OK, {"hits": hits})
                                     return
-                                rankings.append([bundle.collection._labels[d] for d, _ in run["q"] if d in bundle.collection._labels])
-                                weights.append(float(body.get("vector_weight", 1.0)))
+                                rankings.append([l for l, _ in pairs])
+                                weights.append(_weight("vector_weight"))
 
-                            if mode in ("keyword", "hybrid") and "text" in body and bundle.collection.text is not None:
-                                lbls, scores = bundle.collection.text.search(str(body["text"]), k=depth if mode == "hybrid" else k, filter=allowed)
+                            if mode in ("keyword", "hybrid") and "text" in body:
+                                if bundle.collection.text is None:
+                                    raise ValueError("collection has no text index")
+                                if not isinstance(body["text"], str):
+                                    raise ValueError("text must be a string")
+                                lbls, scores = bundle.collection.text.search(body["text"], k=depth if mode == "hybrid" else k, filter=allowed)
                                 if mode == "keyword" and "query_tokens" not in body:
                                     hits = [{"id": bundle.collection._ids[int(l)], "score": float(s)}
                                             for l, s in zip(lbls.tolist(), scores.tolist()) if int(l) in bundle.collection._ids]
                                     self._send_json(HTTPStatus.OK, {"hits": hits[:k]})
                                     return
                                 rankings.append(lbls.tolist())
-                                weights.append(float(body.get("text_weight", 1.0)))
+                                weights.append(_weight("text_weight"))
 
                             if mode in ("sparse", "hybrid") and "sparse_query" in body:
                                 if bundle.sparse is None:
@@ -661,14 +758,14 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
                                     self._send_json(HTTPStatus.OK, {"hits": hits[:k]})
                                     return
                                 rankings.append(lbls.tolist())
-                                weights.append(float(body.get("sparse_weight", 1.0)))
+                                weights.append(_weight("sparse_weight"))
 
                             if "query_tokens" in body:
                                 if bundle.multivector is None:
                                     raise ValueError("collection has no multivector index")
                                 qt = np.asarray(body["query_tokens"], dtype=np.float32)
                                 if rankings:
-                                    fused_lbls, _ = fuse_rankings(rankings, k=depth, rrf_k=float(body.get("rrf_k", 60.0)), weights=weights)
+                                    fused_lbls, _ = fuse_rankings(rankings, k=depth, rrf_k=float(rrf_k), weights=weights)
                                     cand_filter = fused_lbls
                                 else:
                                     cand_filter = allowed
@@ -681,7 +778,7 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
                             if not rankings:
                                 raise ValueError(f"mode '{mode}' missing matching query payload")
                             fused_lbls, fused_scores = fuse_rankings(
-                                rankings, k=k, rrf_k=float(body.get("rrf_k", 60.0)), weights=weights
+                                rankings, k=k, rrf_k=float(rrf_k), weights=weights
                             )
                             hits = [{"id": bundle.collection._ids[int(l)], "score": float(s)}
                                     for l, s in zip(fused_lbls.tolist(), fused_scores.tolist()) if int(l) in bundle.collection._ids]
@@ -773,6 +870,9 @@ class EpzeroServer:
             self._httpd.socket = ctx.wrap_socket(self._httpd.socket, server_side=True)
         self.host, self.port = self._httpd.server_address
         self._thread: threading.Thread | None = None
+        self._serving_lock = threading.Lock()
+        self._serving = False
+        self._closed = False
 
     @property
     def url(self) -> str:
@@ -780,22 +880,39 @@ class EpzeroServer:
         return f"{scheme}://{self.host}:{self.port}"
 
     def start(self) -> None:
-        if self._thread is None:
+        with self._serving_lock:
+            if self._closed or self._thread is not None:
+                return
+            self._serving = True
             self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
             self._thread.start()
 
     def serve_forever(self) -> None:
+        with self._serving_lock:
+            if self._closed:
+                return
+            self._serving = True
         try:
             self._httpd.serve_forever()
         finally:
+            with self._serving_lock:
+                self._serving = False
             self.close()
 
     def close(self) -> None:
-        self._httpd.shutdown()
-        self._httpd.server_close()
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
+        with self._serving_lock:
+            if self._closed:
+                return
+            self._closed = True
+            was_serving = self._serving
+            self._serving = False
+            thread = self._thread
             self._thread = None
+        if was_serving:
+            self._httpd.shutdown()
+        self._httpd.server_close()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5.0)
         self.registry.close()
 
     def __enter__(self) -> EpzeroServer:

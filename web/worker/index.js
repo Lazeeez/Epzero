@@ -19,7 +19,12 @@ async function model(request, env, ctx, url) {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
   }
-  const key = decodeURIComponent(url.pathname.slice(1)); // "models/..."
+  let key;
+  try {
+    key = decodeURIComponent(url.pathname.slice(1)); // "models/..."
+  } catch {
+    return new Response("Bad request", { status: 400 });
+  }
   if (key.includes("..")) return new Response("Not found", { status: 404 });
 
   // Whole-file GETs are served from the edge cache when possible: the models never change under a
@@ -27,7 +32,7 @@ async function model(request, env, ctx, url) {
   const ranged = request.headers.has("Range");
   const whole = request.method === "GET" && !ranged;
   if (whole && key.endsWith(".onnx") && /\bbr\b/.test(request.headers.get("Accept-Encoding") ?? "")) {
-    const compressed = await brotli(request, env, key);
+    const compressed = await brotli(request, env, ctx, url, key);
     if (compressed) return compressed;
   }
   const cache = caches.default;
@@ -65,9 +70,16 @@ async function model(request, env, ctx, url) {
 
 // A model as brotli, for browsers that accept it: CI stores <file>.br next to each model, about 37%
 // smaller (the int8 weights cluster near zero). Sent as is (encodeBody "manual"), and the browser
-// decompresses it. Read from R2 each time rather than the edge cache, whose entries for the plain
-// file would otherwise answer first. Null when there's no compressed copy yet.
-async function brotli(request, env, key) {
+// decompresses it. Cached in the edge cache under a distinct `?encoding=br` synthetic key so it never
+// collides with uncompressed entries. Null when there's no compressed copy yet.
+async function brotli(request, env, ctx, url, key) {
+  const cache = caches.default;
+  const cacheUrl = new URL(url.toString());
+  cacheUrl.searchParams.set("encoding", "br");
+  const cacheKey = new Request(cacheUrl.toString(), { method: "GET" });
+  const hit = await cache.match(cacheKey);
+  if (hit) return hit;
+
   const object = await env.MODELS.get(`${key}.br`, { onlyIf: request.headers });
   if (object === null) return null;
   const headers = new Headers();
@@ -80,5 +92,7 @@ async function brotli(request, env, key) {
   headers.set("X-Content-Type-Options", "nosniff");
   if (!("body" in object)) return new Response(null, { status: 304, headers });
   headers.set("Content-Length", String(object.size));
-  return new Response(object.body, { headers, encodeBody: "manual" });
+  const response = new Response(object.body, { headers, encodeBody: "manual" });
+  ctx.waitUntil(cache.put(cacheKey, response.clone()));
+  return response;
 }

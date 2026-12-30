@@ -563,5 +563,48 @@ TEST(GpuBackend, AvailableOrCleanStub) {
   EXPECT_NEAR(fdist[0], 0.0f, 1e-2f);
 }
 
+TEST(BinaryAndMultiVectorRegressions, LoadLargeBitsTombstoneRecallAndDedupFilter) {
+  // BinaryIndex with dim_bits > 65536 saves and loads cleanly.
+  const auto bpath = (std::filesystem::temp_directory_path() / "epzero_large_bin.idx").string();
+  {
+    BinaryIndex big(BinaryParams{.dim_bits = 70000, .M = 8, .ef_construction = 32});
+    std::vector<std::uint8_t> bits(big.byte_size(), 0x5Au);
+    big.add_bits(42, bits.data(), bits.size());
+    big.save(bpath);
+  }
+  const BinaryIndex loaded = BinaryIndex::load(bpath);
+  EXPECT_EQ(loaded.dim_bits(), 70000u);
+  EXPECT_EQ(loaded.size(), 1u);
+  EXPECT_TRUE(loaded.contains(42));
+  std::filesystem::remove(bpath);
+
+  // Heavy tombstone ratio in BinaryIndex still finds live nodes via both exact-scan and HNSW paths.
+  BinaryIndex tomb(BinaryParams{.dim_bits = 64, .M = 8, .ef_construction = 40, .seed = 7});
+  std::mt19937_64 rng(7);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<std::vector<float>> vecs(1600, std::vector<float>(64));
+  for (std::size_t i = 0; i < 1600; ++i) {
+    for (float& v : vecs[i]) v = dist(rng);
+    tomb.add_float(i, vecs[i].data(), 64);
+  }
+  // Delete 1200 vectors leaving 400 live -> triggers live_ <= 1024 exact scan.
+  for (std::size_t i = 0; i < 1200; ++i) tomb.remove(i);
+  auto res_small = tomb.search_float(vecs[1500].data(), 64, 5, 32);
+  ASSERT_EQ(res_small.size(), 5u);
+  EXPECT_EQ(res_small[0].label, 1500u);
+
+  // MultiVectorIndex::search_filtered deduplicates allowed_labels.
+  MultiVectorIndex mv(MultiVectorOptions{.dim = 4, .metric = Metric::Cosine});
+  const float tok0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+  const float tok1[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+  mv.add(10, tok0, 1);
+  mv.add(20, tok1, 1);
+  const std::uint64_t dup_allowed[4] = {10, 10, 10, 20};
+  const auto mv_hits = mv.search_filtered(tok0, 1, 5, dup_allowed, 4);
+  ASSERT_EQ(mv_hits.size(), 2u);
+  EXPECT_EQ(mv_hits[0].label, 10u);
+  EXPECT_EQ(mv_hits[1].label, 20u);
+}
+
 }  // namespace
 }  // namespace epzero

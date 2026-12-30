@@ -1026,6 +1026,11 @@ class Collection:
             self.index.retrain_nav(nav_dim=nav_dim, threads=threads)
 
     @_serialized
+    def requantize(self, *, refine: bool = False, threads: int = 0) -> dict:
+        """Refits SQ8 8-bit code ranges on live vectors (and checkpoints if durable)."""
+        return self.index.requantize(refine=refine, threads=threads)
+
+    @_serialized
     def add(self, doc_ids: Sequence[str], vectors: np.ndarray, texts: Sequence[str] | None = None,
             metadatas: Sequence[dict] | None = None, *, sparse_vectors: Sequence | None = None,
             multivectors: Sequence | None = None, batch_id: str | None = None) -> bool:
@@ -1230,6 +1235,10 @@ class Collection:
                  binary_weight: float = 1.0, max_edits: int = 0) -> Run:
         """A run: for each query, the k best documents (skipping `offset` for pagination).
 
+        Query IDs must be unique after conversion to strings. With a binary index,
+        hybrid search uses both dense and Hamming rankings for supplied vectors.
+        Set ``binary_weight=0`` to skip the Hamming search.
+
         Supported modes:
         - ``"dense"``: HNSW dense vectors (``vectors``).
         - ``"keyword"``: BM25 full-text (``texts``, supports phrases, ``term*``, ``term~``, ``max_edits``).
@@ -1240,8 +1249,21 @@ class Collection:
           with optional stage-2 ColBERT MaxSim reranking when ``multivector_queries`` is also supplied.
         """
         query_ids = [str(q) for q in query_ids]
-        if offset < 0:
-            raise ValueError("offset must be >= 0")
+        if len(set(query_ids)) != len(query_ids):
+            raise ValueError("query_ids must be unique")
+        if not isinstance(k, int) or isinstance(k, bool) or k < 1:
+            raise ValueError("k must be an integer >= 1")
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            raise ValueError("offset must be an integer >= 0")
+        if not isinstance(rrf_k, (int, float)) or isinstance(rrf_k, bool) or not math.isfinite(rrf_k) or rrf_k < 0:
+            raise ValueError("rrf_k must be finite and >= 0")
+        w_list = list(weights)
+        vec_w = float(w_list[0]) if len(w_list) >= 1 else 1.0
+        txt_w = float(w_list[1]) if len(w_list) >= 2 else 1.0
+        for w_name, w_val in (("weights[0]", vec_w), ("weights[1]", txt_w),
+                              ("sparse_weight", sparse_weight), ("binary_weight", binary_weight)):
+            if not isinstance(w_val, (int, float)) or isinstance(w_val, bool) or not math.isfinite(w_val) or w_val < 0:
+                raise ValueError(f"{w_name} must be finite and >= 0")
         valid_modes = ("dense", "keyword", "sparse", "multivector", "binary", "hybrid")
         if mode not in valid_modes:
             raise ValueError("mode must be one of " + ", ".join(repr(m) for m in valid_modes))
@@ -1253,8 +1275,12 @@ class Collection:
             raise ValueError("mode 'sparse' needs sparse_queries and a collection with sparse=True")
         if mode == "multivector" and (multivector_queries is None or len(multivector_queries) != len(query_ids) or self.multivector is None):
             raise ValueError("mode 'multivector' needs multivector_queries and a collection with multivector_dim > 0")
+        if multivector_queries is not None and (len(multivector_queries) != len(query_ids) or self.multivector is None):
+            raise ValueError("multivector_queries needs one query per query id and a collection with multivector_dim > 0")
         if mode == "binary" and (vectors is None or len(vectors) != len(query_ids) or self.binary is None):
             raise ValueError("mode 'binary' needs query vectors and a collection with binary=True")
+        # A zero binary weight opts out of both the Hamming search and its fusion cost.
+        hybrid_binary = mode == "hybrid" and vectors is not None and self.binary is not None and binary_weight != 0
         if mode == "hybrid":
             if vectors is not None and len(vectors) != len(query_ids):
                 raise ValueError("vectors length must match query_ids")
@@ -1262,12 +1288,10 @@ class Collection:
                 raise ValueError("mode 'hybrid' with texts needs a collection built with texts and one text per query")
             if sparse_queries is not None and (len(sparse_queries) != len(query_ids) or self.sparse is None):
                 raise ValueError("mode 'hybrid' with sparse_queries needs a collection with sparse=True")
-            if multivector_queries is not None and (len(multivector_queries) != len(query_ids) or self.multivector is None):
-                raise ValueError("mode 'hybrid' with multivector_queries needs a collection with multivector_dim > 0")
             if vectors is None and texts is None and sparse_queries is None:
                 raise ValueError("mode 'hybrid' needs query texts, vectors, or sparse_queries")
-            if texts is None and sparse_queries is None and multivector_queries is None:
-                raise ValueError("mode 'hybrid' needs query texts (or sparse_queries / multivector_queries)")
+            if texts is None and sparse_queries is None and multivector_queries is None and not hybrid_binary:
+                raise ValueError("mode 'hybrid' needs query texts, sparse_queries, multivector_queries or a binary index")
         allowed = None
         if where is not None:
             allowed = self.metadata.select(where)
@@ -1289,14 +1313,10 @@ class Collection:
                                           ef=None if ef is None else max(ef, depth), filter=flt)
 
         bin_res = None
-        if mode == "binary":
+        if mode == "binary" or hybrid_binary:
             q_arr = np.ascontiguousarray(vectors, dtype=np.float32)
             bin_res = self.binary.search_float(q_arr, k=depth, ef=max(64, depth) if ef is None else max(ef, depth),
                                                filter=allowed, threads=threads)
-
-        w_list = list(weights)
-        vec_w = float(w_list[0]) if len(w_list) >= 1 else 1.0
-        txt_w = float(w_list[1]) if len(w_list) >= 2 else 1.0
 
         run: Run = {}
         for i, qid in enumerate(query_ids):
@@ -1323,12 +1343,12 @@ class Collection:
                     r_weights.append(vec_w)
                 if bin_res is not None:
                     rankings.append([int(l) for l in bin_res[0][i] if l >= 0])
-                    r_weights.append(binary_weight)
-                if texts is not None and self.text is not None:
+                    r_weights.append(float(binary_weight))
+                if mode in ("keyword", "hybrid") and texts is not None and self.text is not None:
                     kl, _ = self.text.search(texts[i], k=depth, filter=allowed, max_edits=max_edits)
                     rankings.append(kl.tolist())
                     r_weights.append(txt_w)
-                if sparse_queries is not None and self.sparse is not None:
+                if mode in ("sparse", "hybrid") and sparse_queries is not None and self.sparse is not None:
                     s_idx, s_val = _parse_sparse_item(sparse_queries[i])
                     sl, _ = self.sparse.search(s_idx, s_val, k=depth, filter=allowed)
                     rankings.append(sl.tolist())
@@ -1561,7 +1581,7 @@ def _measure(name: str, ranked: list[str], judged: dict[str, int]) -> float:
     if base == "R":
         return sum(1 for d in top if d in relevant) / len(relevant) if relevant else 0.0
     if base == "P":
-        return sum(1 for d in top if d in relevant) / depth
+        return sum(1 for d in top if d in relevant) / depth if depth > 0 else 0.0
     if base == "MAP":
         hits, total = 0, 0.0
         for i, d in enumerate(top):

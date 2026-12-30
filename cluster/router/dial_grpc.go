@@ -120,6 +120,13 @@ func (g grpcNode) Crash(ctx context.Context, token string) error {
 	return err
 }
 
+func (g grpcNode) Close() error {
+	if g.conn == nil {
+		return nil
+	}
+	return g.conn.Close()
+}
+
 func (g grpcNode) Health(ctx context.Context, shard, threads int) (*ShardHealth, error) {
 	raw, err := g.invokeRaw(ctx, "/epzero.v1.Node/Health", encodeHealthReq(uint32(shard), uint32(threads)))
 	if err != nil {

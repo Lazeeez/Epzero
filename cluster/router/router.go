@@ -229,6 +229,19 @@ func (r *Router) applyMap(shards []ShardMap, version int64) {
 // Leading reports whether this router is the leader, the one that changes the shard map.
 func (r *Router) Leading() bool { return r.leading.Load() }
 
+// Close closes underlying node client connections (such as gRPC ClientConns).
+func (r *Router) Close() error {
+	var errs []error
+	for _, name := range r.names {
+		if n := r.nodes[name]; n != nil && n.client != nil {
+			if err := n.client.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("node %s: %w", name, err))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (r *Router) event(kind, format string, args ...any) {
 	e := Event{Time: time.Now(), Kind: kind, Message: fmt.Sprintf(format, args...)}
 	r.log.Info(e.Message, "kind", kind)
@@ -306,12 +319,32 @@ func (r *Router) check(ctx context.Context, n *node) {
 		r.reconcile(ctx, n.cfg.Name)
 		return
 	}
-	// A node that lost its assignment (e.g. restarted between two health checks) reports no role.
+	// Verify every shard expected on this node matches its assigned role and epoch.
+	reported := make(map[int]ShardStatus, len(status.Shards))
 	for _, s := range status.Shards {
-		if s.Role == RoleNone {
-			r.reconcile(ctx, n.cfg.Name)
-			return
+		reported[s.Shard] = s
+	}
+	needsReconcile := false
+	r.mu.RLock()
+	for _, s := range r.shards {
+		var expectedRole Role
+		switch n.cfg.Name {
+		case s.Primary:
+			expectedRole = RolePrimary
+		case s.Replica:
+			expectedRole = RoleReplica
+		default:
+			continue
 		}
+		st, ok := reported[s.ID]
+		if !ok || st.Role != expectedRole || st.Epoch < s.Epoch {
+			needsReconcile = true
+			break
+		}
+	}
+	r.mu.RUnlock()
+	if needsReconcile {
+		r.reconcile(ctx, n.cfg.Name)
 	}
 }
 

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 
 #include "epzero/dataset.h"
@@ -252,6 +253,23 @@ TEST(Hybrid, SearchFilteredAndHybridFilteredRestrictNatively) {
   for (const auto& r : hits) {
     EXPECT_NE(std::find(allowed.begin(), allowed.end(), r.label), allowed.end());
   }
+}
+
+TEST(TextIndex, FuseRankingsValidatesParametersAndSearchDeduplicatesTerms) {
+  const std::vector<std::vector<SearchResult>> lists = {{{1, -1.0f}}, {{2, -1.0f}}};
+  EXPECT_THROW((void)fuse_rankings(lists, 5, -1.0, {1.0, 1.0}), std::invalid_argument);
+  EXPECT_THROW((void)fuse_rankings(lists, 5, std::numeric_limits<double>::quiet_NaN(), {1.0, 1.0}), std::invalid_argument);
+  EXPECT_THROW((void)fuse_rankings(lists, 5, 60.0, {std::numeric_limits<double>::quiet_NaN(), 1.0}), std::invalid_argument);
+  EXPECT_THROW((void)fuse_rankings(lists, 5, 60.0, {std::numeric_limits<double>::infinity(), 1.0}), std::invalid_argument);
+
+  TextIndex ti;
+  ti.add(1, "vector database engine");
+  ti.add(2, "relational table");
+  const auto single = ti.search("vector", 5);
+  const auto overlapped = ti.search("vector vect*", 5);
+  ASSERT_EQ(single.size(), 1u);
+  ASSERT_EQ(overlapped.size(), 1u);
+  EXPECT_NEAR(single[0].distance, overlapped[0].distance, 1e-6f);
 }
 
 }  // namespace

@@ -302,7 +302,7 @@ std::vector<SearchResult> SparseIndex::search_locked(const std::uint32_t* indice
       for (std::size_t i = 0; i <= pivot; ++i) {
         block_upper += cursors[i].block_upper_for(pivot_doc);
       }
-      if (heap.size() >= k && block_upper + 1e-5f < threshold) {
+      if (heap.size() >= k && block_upper * (1.0f + 1e-5f) + 1e-5f < threshold) {
         // Safe skip target (Ding & Suel BMW): cannot skip past the shallowest block boundary
         // among cursors 0..pivot, NOR past cursors[pivot + 1].doc() where another term becomes active.
         std::uint32_t next_doc = std::numeric_limits<std::uint32_t>::max();

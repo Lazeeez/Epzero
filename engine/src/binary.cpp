@@ -133,9 +133,9 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> BinaryIndex::search_layer_l
 
   const std::uint32_t d0 = hamming_words(q, data_.data() + static_cast<std::size_t>(entry) * words_, words_);
   std::priority_queue<Pair, std::vector<Pair>, std::greater<Pair>> candidates;
-  std::priority_queue<Pair> best;  // max-heap by distance
+  std::priority_queue<Pair> best;  // max-heap by distance (live nodes only)
   candidates.emplace(d0, entry);
-  best.emplace(d0, entry);
+  if (!deleted_[entry]) best.emplace(d0, entry);
 
   while (!candidates.empty()) {
     const auto [cd, u] = candidates.top();
@@ -148,8 +148,10 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> BinaryIndex::search_layer_l
       const std::uint32_t dv = hamming_words(q, data_.data() + static_cast<std::size_t>(v) * words_, words_);
       if (best.size() < ef || dv < best.top().first) {
         candidates.emplace(dv, v);
-        best.emplace(dv, v);
-        if (best.size() > ef) best.pop();
+        if (!deleted_[v]) {
+          best.emplace(dv, v);
+          if (best.size() > ef) best.pop();
+        }
       }
     }
   }
@@ -394,7 +396,7 @@ std::vector<SearchResult> BinaryIndex::search_words_locked(const std::uint64_t* 
   if (k == 0 || live_ == 0 || !has_entry_) return {};
 
   // Exact scan when small or when filtered selectivity is tight (binary popcount is blazingly fast).
-  bool use_exact = (labels_.size() <= 1024);
+  bool use_exact = (live_ <= 1024);
   if (allowed_slots != nullptr) {
     std::size_t allowed_cnt = 0;
     for (std::uint8_t a : *allowed_slots) allowed_cnt += a;
@@ -591,7 +593,7 @@ BinaryIndex BinaryIndex::load(const std::string& path) {
   if (read_pod<std::uint32_t>(in) != kVersion) throw std::runtime_error("unsupported binary index version");
   BinaryParams p;
   p.dim_bits = static_cast<std::size_t>(read_pod<std::uint64_t>(in));
-  if (p.dim_bits == 0 || p.dim_bits > 65536u) throw std::runtime_error("invalid dim_bits in binary index");
+  if (p.dim_bits == 0 || p.dim_bits > kMaxBits) throw std::runtime_error("invalid dim_bits in binary index");
   p.M = static_cast<std::size_t>(read_pod<std::uint64_t>(in));
   p.ef_construction = static_cast<std::size_t>(read_pod<std::uint64_t>(in));
   p.seed = read_pod<std::uint64_t>(in);

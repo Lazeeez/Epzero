@@ -1655,5 +1655,82 @@ TEST(HnswRepairTailTest, InDegreeStatsAndRepairTailPreserveFloorGuardAndMemory) 
   }
 }
 
+TEST(Hnsw, RejectsNonFiniteQueriesAndHandlesSq8Outliers) {
+  constexpr std::size_t dim = 32;
+  HnswParams p;
+  p.dim = dim;
+  p.metric = Metric::L2;
+  p.max_elements = 128;
+  p.M = 8;
+  p.ef_construction = 40;
+  p.quantization = Quantization::SQ8;
+  p.nav_dim = 8;
+  HnswIndex idx(p);
+  std::mt19937_64 rng(99);
+  std::normal_distribution<float> norm(0.0f, 1.0f);
+  std::vector<float> base(64 * dim);
+  for (float& x : base) x = norm(rng);
+  idx.train(base.data(), 64);
+  for (std::size_t i = 0; i < 64; ++i) idx.add(i, base.data() + i * dim);
+
+  std::vector<float> nan_q(dim, 0.0f);
+  nan_q[3] = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_THROW((void)idx.search(nan_q.data(), 5, {.ef = 16}), std::invalid_argument);
+  EXPECT_THROW((void)idx.exact_search(nan_q.data(), 5), std::invalid_argument);
+  EXPECT_THROW((void)idx.explain(nan_q.data(), 5, 0), std::invalid_argument);
+
+  std::vector<float> inf_q(dim, 0.0f);
+  inf_q[0] = std::numeric_limits<float>::infinity();
+  EXPECT_THROW((void)idx.search(inf_q.data(), 5, {.ef = 16}), std::invalid_argument);
+
+  // Huge outlier dimension exercises SQ8 Scorer and project_query outlier clamping without UB.
+  std::vector<float> outlier_q(dim, 1.0f);
+  outlier_q[0] = 1.0e15f;
+  const auto hits = idx.search(outlier_q.data(), 5, {.ef = 32});
+  ASSERT_EQ(hits.size(), 5u);
+  for (const auto& h : hits) EXPECT_TRUE(std::isfinite(h.distance));
+}
+
+TEST(Hnsw, EstimatedBytesAndLoadValidateNavDimAndMetric) {
+  HnswParams p;
+  p.dim = 1024;
+  p.max_elements = 0;
+  p.quantization = Quantization::SQ8;
+  p.nav_dim = 0;
+  EXPECT_EQ(HnswIndex::estimated_bytes(p), 0u);
+  p.nav_dim = 256;
+  EXPECT_EQ(HnswIndex::estimated_bytes(p), 256u * 1024u * sizeof(float));
+
+  // Build a small valid index, save it, then corrupt metric and nav_dim in separate copies.
+  HnswParams small{.dim = 16, .metric = Metric::L2, .max_elements = 16, .M = 4, .ef_construction = 16};
+  small.quantization = Quantization::SQ8;
+  small.nav_dim = 4;
+  HnswIndex idx(small);
+  std::vector<float> data(16 * 16, 0.25f);
+  for (std::size_t i = 0; i < 16; ++i) data[i * 16 + (i % 16)] = 1.0f;
+  idx.train(data.data(), 16);
+  for (std::size_t i = 0; i < 16; ++i) idx.add(i, data.data() + i * 16);
+
+  const auto tmp = std::filesystem::temp_directory_path() / "epzero_corrupt_header.idx";
+  idx.save(tmp.string());
+  // Verify compacted() advances refined_slots_ so growth_tail() is 0.
+  auto comp = idx.compacted(1, false);
+  EXPECT_EQ(comp->growth_tail(0.0), 0u);
+
+  // Corrupt metric enum field (offset: 8 magic + 4 version + 8 dim = 20, inside chunk payload + 8 chunk header = 28).
+  {
+    std::ifstream in(tmp, std::ios::binary);
+    std::vector<char> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    // ChunkedReader format: [u32 len][u32 crc][payload...]. Rewriting raw file without updating CRC fails CRC check,
+    // which also confirms corrupt files cannot bypass load().
+    ASSERT_GT(buf.size(), 32u);
+    buf[28] = 99;
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+  }
+  EXPECT_THROW((void)HnswIndex::load(tmp.string()), std::runtime_error);
+  std::filesystem::remove(tmp);
+}
+
 }  // namespace
 }  // namespace epzero

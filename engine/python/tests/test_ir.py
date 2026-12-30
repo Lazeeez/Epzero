@@ -7,6 +7,7 @@ import sys
 import numpy as np
 import pytest
 
+import epzero
 from epzero import ir
 
 
@@ -25,6 +26,25 @@ def collection():
     ids = [f"doc-{i}" for i in range(len(vectors))]
     texts = [f"{WORDS[i % 8]} {WORDS[(i // 8) % 8]} item{i}" for i in range(len(vectors))]
     return ir.Collection.build(ids, vectors, texts=texts, metric="l2", seed=1), vectors
+
+
+def test_duplicate_query_ids_after_normalization(collection):
+    c, vectors = collection
+    with pytest.raises(ValueError, match="query_ids must be unique"):
+        c.retrieve([1, "1"], vectors=vectors[:2])
+
+
+def test_hybrid_binary_weight_changes_ranking():
+    query = np.ones((1, 64), dtype=np.float32)
+    vectors = np.vstack([query, query])
+    vectors[0, 0] = -0.01  # Best cosine match, one sign differs.
+    vectors[1, 0] = 100  # All signs match, poor cosine match.
+    c = ir.Collection.build(["dense", "binary"], vectors, texts=["same", "same"], binary=True)
+    for weight, first in ((0, "dense"), (10, "binary")):
+        run = c.retrieve(["q"], vectors=query, texts=["same"], k=2, mode="hybrid", binary_weight=weight)
+        assert run["q"][0][0] == first
+    run = c.retrieve(["q"], vectors=query, k=2, mode="hybrid", binary_weight=10)
+    assert run["q"][0][0] == "binary"
 
 
 def test_dense_retrieval_finds_the_document_itself(collection):
@@ -197,6 +217,7 @@ import os, sys
 import numpy as np
 import epzero
 epzero.__path__.insert(0, sys.argv[3])
+import epzero
 from epzero import ir
 c = ir.Collection.load(sys.argv[1])
 c.add(["a"], np.array([[3, 2, 2, 2]], dtype=np.float32), texts=["replacement"])
@@ -373,3 +394,43 @@ def test_load_beir(tmp_path):
     corpus, queries, qrels = ir.load_beir(tmp_path)
     assert corpus == {"1": "T body", "2": "two"}
     assert queries == {"a": "first"} and qrels == {"a": {"1": 1}}
+
+
+def test_retrieve_validates_params_and_gates_modalities(tmp_path):
+    vecs = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float32)
+    mvs = [np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), np.array([[0.0, 1.0, 0.0, 0.0]], dtype=np.float32)]
+    col_no_mv = ir.Collection.build(["a", "b"], vecs, texts=["alpha", "beta"], metric="cosine")
+    with pytest.raises(ValueError, match="multivector_queries"):
+        col_no_mv.retrieve(["q"], vectors=vecs[:1], multivector_queries=[mvs[0]], mode="dense", k=1)
+    for bad in ({"k": 0}, {"k": True}, {"rrf_k": -1.0}, {"rrf_k": float("nan")},
+                {"weights": (float("nan"), 1.0)}, {"binary_weight": float("nan")}, {"sparse_weight": -0.5}):
+        with pytest.raises(ValueError):
+            col_no_mv.retrieve(["q"], vectors=vecs[:1], mode="dense", **bad)
+
+    # mode="dense" + multivector_queries must NOT leak texts into fusion.
+    col_mv = ir.Collection.build(["a", "b"], vecs, texts=["alpha", "beta"], multivectors=mvs, metric="cosine")
+    res = col_mv.retrieve(["q"], vectors=vecs[:1], texts=["beta"], multivector_queries=[mvs[0]], mode="dense", k=1)
+    assert res["q"][0][0] == "a"
+
+    # Empty run precision measure without @cut returns 0.0 rather than ZeroDivisionError.
+    assert ir.evaluate({}, {"q": {"a": 1}}, ["P"])["P"] == 0.0
+
+    # Database checkpoint_mb validation + requantize + Index.add_int8 auto-grow.
+    with pytest.raises(ValueError, match="checkpoint_mb"):
+        epzero.Database.open(tmp_path / "bad1", dim=4, checkpoint_mb=-1.0)
+    with pytest.raises(ValueError, match="checkpoint_mb"):
+        epzero.Database.open(tmp_path / "bad2", dim=4, checkpoint_mb=float("nan"))
+
+    rng = np.random.default_rng(7)
+    idx_i8 = epzero.Index(dim=8, metric="l2", max_elements=4)
+    i8_vecs = rng.integers(-100, 100, size=(20, 8), dtype=np.int8)
+    idx_i8.add_int8(i8_vecs)
+    assert len(idx_i8) == 20 and idx_i8.capacity >= 20
+
+    base = rng.standard_normal((32, 8)).astype(np.float32)
+    with ir.Collection.open(str(tmp_path / "dur_sq8"), dim=8, metric="l2", quantization="sq8") as dcol:
+        dcol.train(base[:16])
+        dcol.add([f"d{i}" for i in range(16)], base[:16])
+        dcol.add([f"d{i}" for i in range(16, 32)], base[16:] + 6.0)
+        rep = dcol.requantize(refine=True)
+        assert rep["code_error_before"] > rep["code_error_after"]

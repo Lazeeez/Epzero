@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <fstream>
@@ -550,6 +551,52 @@ TEST_F(DatabaseTest, ConcurrentGroupCommitCoalescesFsyncsAndIsolatesErrors) {
   EXPECT_EQ(reopened->recovery().replayed, kTotalValid);
   EXPECT_EQ(reopened->recovery().truncated_bytes, 0u);
 #endif
+}
+
+TEST_F(DatabaseTest, ImportSnapshotValidatesBeforeReplacingLiveSnapshot) {
+  {
+    auto db = Database::open(dir_.string(), params(/*max_elements=*/32));
+    db->upsert(1, row(1));
+    db->upsert(2, row(2));
+    db->checkpoint();
+    const std::uint64_t live_lsn = db->last_lsn();
+    EXPECT_THROW(db->import_snapshot(live_lsn, "not a valid epzero snapshot"), std::runtime_error);
+    EXPECT_EQ(db->size(), 2u);
+    EXPECT_TRUE(db->contains(1));
+    EXPECT_TRUE(db->contains(2));
+  }
+  auto reopened = Database::open(dir_.string(), params(/*max_elements=*/32));
+  EXPECT_EQ(reopened->size(), 2u);
+  EXPECT_TRUE(reopened->contains(1));
+  EXPECT_TRUE(reopened->contains(2));
+}
+
+TEST_F(DatabaseTest, RequantizeAndLockedAccessorsPersistDurably) {
+  HnswParams p = params(/*max_elements=*/128);
+  p.quantization = Quantization::SQ8;
+  {
+    auto db = Database::open(dir_.string(), p);
+    EXPECT_EQ(db->dim(), kDim);
+    EXPECT_EQ(db->capacity(), 128u);
+    EXPECT_FALSE(db->trained());
+    std::vector<float> init(40 * kDim);
+    for (std::size_t i = 0; i < 40; ++i) std::memcpy(init.data() + i * kDim, row(i), kDim * sizeof(float));
+    db->train(init.data(), 40);
+    EXPECT_TRUE(db->trained());
+    for (std::size_t i = 0; i < 40; ++i) db->upsert(i, row(i));
+    std::vector<float> drifted(kDim);
+    for (std::size_t i = 40; i < 80; ++i) {
+      for (std::size_t d = 0; d < kDim; ++d) drifted[d] = row(i)[d] + 8.0f;
+      db->upsert(i, drifted.data());
+    }
+    EXPECT_EQ(db->slot_count(), 80u);
+    const auto [before, after] = db->requantize(/*refine=*/true, /*threads=*/2);
+    EXPECT_GT(before, after);
+    EXPECT_LT(after, 0.01);
+  }
+  auto reopened = Database::open(dir_.string(), p);
+  EXPECT_EQ(reopened->size(), 80u);
+  EXPECT_LT(reopened->health().code_error, 0.01);
 }
 
 }  // namespace

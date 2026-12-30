@@ -107,6 +107,7 @@ func main() {
 		log.Error("starting router", "err", err)
 		os.Exit(1)
 	}
+	defer r.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	r.Bootstrap(ctx)

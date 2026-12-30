@@ -20,6 +20,21 @@ def _request(conn, method, path, body=None, headers=None):
     return resp, json.loads(resp.read() or b"null")
 
 
+def test_invalid_ids_never_mutate_documents(tmp_path):
+    with EpzeroServer(str(tmp_path / "srv"), host="127.0.0.1", port=0) as srv:
+        conn = _conn(srv)
+        assert _request(conn, "POST", "/collections", {"name": "c", "dim": 2})[0].status == 201
+        path = "/collections/c/"
+        original = {"ids": ["a", "b"], "vectors": [[1, 0], [0, 1]]}
+        assert _request(conn, "POST", path + "upsert", original)[0].status == 200
+        for ids in ("ab", {"a": 1, "b": 2}, ["a", 2], None):
+            for action in ("upsert", "delete"):
+                resp, error = _request(conn, "POST", path + action, {"ids": ids, "vectors": [[0, 1], [1, 0]]})
+                assert resp.status == 400 and error["code"] == "invalid_request"
+        _, result = _request(conn, "POST", path + "search", {"vector": [1, 0], "k": 2})
+        assert [hit["id"] for hit in result["hits"]] == ["a", "b"]
+
+
 def test_request_ids_and_error_codes(tmp_path):
     with EpzeroServer(str(tmp_path / "srv"), host="127.0.0.1", port=0) as srv:
         conn = _conn(srv)
@@ -101,3 +116,57 @@ def test_retry_rejects_ambiguous_keys_before_upsert(tmp_path):
             assert _request(conn, "POST", path, dict(body, batch_id=bad), headers)[0].status == 400
         assert _request(conn, "POST", path, body, headers)[1]["applied"] is True
         assert _request(conn, "POST", path, dict(body, batch_id="abc"))[1]["applied"] is False
+
+
+def test_malformed_content_length_and_transfer_encoding_return_400_and_close(tmp_path):
+    with EpzeroServer(str(tmp_path / "srv"), host="127.0.0.1", port=0) as srv:
+        for bad_hdr in (b"Content-Length: notanumber\r\n", b"Transfer-Encoding: chunked\r\n"):
+            with socket.create_connection((srv.host, srv.port), timeout=5) as s:
+                s.sendall(b"POST /collections HTTP/1.1\r\nHost: x\r\n" + bad_hdr + b"\r\n")
+                resp = s.recv(4096).decode("utf-8", errors="replace")
+            assert resp.startswith("HTTP/1.1 400 ")
+            assert "Connection: close" in resp
+
+
+def test_collection_create_and_search_strict_validation(tmp_path):
+    with EpzeroServer(str(tmp_path / "srv"), host="127.0.0.1", port=0) as srv:
+        conn = _conn(srv)
+        for bad_create in (
+            {"name": 123, "dim": 2},
+            {"name": "c1", "dim": True},
+            {"name": "c2", "dim": 0},
+            {"name": "c3", "dim": 2, "text": "false"},
+            {"name": "c4", "dim": 2, "sparse": "true"},
+        ):
+            resp, err = _request(conn, "POST", "/collections", bad_create)
+            assert resp.status == 400 and err["code"] == "invalid_request"
+
+        assert _request(conn, "POST", "/collections", {"name": "c", "dim": 2})[0].status == 201
+        assert _request(conn, "POST", "/collections/c/upsert", {"ids": ["a"], "vectors": [[1, 0]]})[0].status == 200
+        for bad_search in (
+            {"vector": [1, 0], "k": 0},
+            {"vector": [1, 0], "k": -1},
+            {"vector": [1, 0], "k": True},
+            {"vector": [1, 0], "mode": "bogus"},
+            {"mode": "keyword", "text": "hello"},
+        ):
+            resp, err = _request(conn, "POST", "/collections/c/search", bad_search)
+            assert resp.status == 400 and err["code"] == "invalid_request"
+
+
+def test_unstarted_server_close_does_not_deadlock(tmp_path):
+    srv = EpzeroServer(str(tmp_path / "srv"), host="127.0.0.1", port=0)
+    srv.close()
+    srv.close()  # idempotent
+
+
+def test_in_degree_metrics_cached_and_delete_safe(tmp_path):
+    with EpzeroServer(str(tmp_path / "srv"), host="127.0.0.1", port=0) as srv:
+        conn = _conn(srv)
+        assert _request(conn, "POST", "/collections", {"name": "c", "dim": 2})[0].status == 201
+        assert _request(conn, "POST", "/collections/c/upsert", {"ids": ["a", "b"], "vectors": [[1, 0], [0, 1]]})[0].status == 200
+        first = srv.registry.in_degree_metrics()
+        second = srv.registry.in_degree_metrics()
+        assert first == second and len(first) == 1
+        assert _request(conn, "DELETE", "/collections/c")[0].status == 200
+        assert srv.registry.in_degree_metrics() == []
