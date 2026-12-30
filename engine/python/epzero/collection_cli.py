@@ -85,10 +85,38 @@ def _validate(path, dimensions):
             "keyword_search": text is not None}
 
 
+def _check_journal(path: Path):
+    """Scan a closed document or legacy sidecar journal without opening its collection."""
+    before = path.stat()
+    reader = ir._WalReader(path)
+    status = "ok"
+    try:
+        for _ in reader:
+            pass
+    except ValueError as error:
+        status = "corrupt"
+        reason = str(error)
+    else:
+        if reader.truncated_bytes:
+            status = "incomplete"
+            reason = "incomplete final frame"
+    after = path.stat()
+    if (before.st_ino != after.st_ino or before.st_dev != after.st_dev
+            or before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns):
+        raise OSError("journal changed during the scan, retry on a closed copy")
+    report = {"status": status, "records": reader.count, "bytes": before.st_size,
+              "valid_bytes": reader.valid_bytes, "unverified_bytes": before.st_size - reader.valid_bytes}
+    if status != "ok":
+        report.update(error=reason, offset=reader.valid_bytes)
+    return report
+
+
 def parser():
     root = argparse.ArgumentParser(prog="epzero-collection", description=__doc__)
     root.add_argument("--version", action="version", version=f"%(prog)s {__edition__} {__version__}")
     commands = root.add_subparsers(dest="command", required=True)
+    journal = commands.add_parser("check-journal", help="check document or legacy sidecar frames without recovery")
+    journal.add_argument("path", type=Path, help="path to docs.wal or sidecars.wal in a closed collection")
     validate = commands.add_parser("validate", help="check document JSONL without creating a collection")
     validate.add_argument("documents", type=Path)
     validate.add_argument("--dimensions", type=int, help="require this vector width for every row")
@@ -135,7 +163,11 @@ def parser():
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
-        if args.command == "validate":
+        if args.command == "check-journal":
+            output = _check_journal(args.path)
+            print(json.dumps(output, indent=2))
+            return 0 if output["status"] == "ok" else 1
+        elif args.command == "validate":
             output = _validate(args.documents, args.dimensions)
         elif args.command in ("embed", "encode-query"):
             from .ingest import local_encoder, encode_jsonl, checked_vectors

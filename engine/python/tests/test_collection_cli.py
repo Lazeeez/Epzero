@@ -13,6 +13,38 @@ def write(path, rows):
     path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
 
 
+@pytest.mark.parametrize("name", ["docs.wal", "sidecars.wal"])
+def test_check_journal_read_only_cli(tmp_path, name):
+    journal = tmp_path / name
+    frame = ir._frame_wal_record({"seq": 1, "op": "remove", "labels": [123]})
+    second = ir._frame_wal_record({"seq": 2, "op": "remove", "labels": [456]})
+    # Use the checkout even when pytest is running against an installed native wheel.
+    cmd = [sys.executable, "-c", "import epzero,sys; epzero.__path__.insert(0,sys.argv.pop(1)); "
+           "sys.modules.pop('epzero.ir', None); epzero.__dict__.pop('ir', None); "
+           "sys.modules.pop('epzero.collection_cli', None); epzero.__dict__.pop('collection_cli', None); "
+           "from epzero.collection_cli import main; sys.exit(main())",
+           str(Path(ir.__file__).parent), "check-journal", str(journal)]
+    assert subprocess.run(cmd, capture_output=True).returncode == 2
+    assert not list(tmp_path.iterdir())
+    for tail, status in [
+        (b"", "ok"), (second[:3], "incomplete"), (second[:-1], "incomplete"),
+        (second[:-1] + b"!" + second, "corrupt"),
+    ]:
+        data = frame + tail
+        journal.write_bytes(data)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        assert result.returncode == (0 if status == "ok" else 1), result.stderr
+        report = json.loads(result.stdout)
+        assert report["status"] == status
+        assert report["records"] == 1
+        assert report["valid_bytes"] == len(frame)
+        assert report["unverified_bytes"] == len(tail)
+        if tail:
+            assert report["offset"] == len(frame)
+        assert journal.read_bytes() == data
+        assert list(tmp_path.iterdir()) == [journal]
+
+
 def test_lifecycle_and_failed_update_leave_readable_collection(tmp_path, capsys):
     source, folder = tmp_path / "docs.jsonl", tmp_path / "collection"
     write(source, [dict(id="a", vector=[1, 0], text="alpha"), dict(id="b", vector=[0, 1], text="beta")])

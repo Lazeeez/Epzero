@@ -218,31 +218,45 @@ def _frame_wal_record(payload: dict) -> bytes:
     return struct.pack("<II", len(raw), crc) + raw
 
 
-def _read_wal_records(path: str) -> tuple[list[dict], int, int]:
-    """Reads framed CRC32 WAL records, returning (records, valid_bytes, truncated_bytes)."""
-    if not os.path.exists(path):
-        return [], 0, 0
-    with open(path, "rb") as f:
-        data = f.read()
-    pos = 0
-    records = []
-    n = len(data)
-    while pos + 8 <= n:
-        length, crc = struct.unpack_from("<II", data, pos)
-        if pos + 8 + length > n:
-            break
-        raw = data[pos + 8:pos + 8 + length]
-        if (zlib.crc32(raw) & 0xFFFFFFFF) != crc:
-            break
+class _WalReader:
+    """Replay one CRC32 frame at a time. Only incomplete final frames are torn."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.count = self.valid_bytes = self.truncated_bytes = 0
+
+    def __iter__(self):
+        self.count = self.valid_bytes = self.truncated_bytes = 0
         try:
-            obj = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"invalid JSON in checksummed journal record at byte {pos}") from exc
-        if not isinstance(obj, dict):
-            raise ValueError(f"invalid checksummed journal record at byte {pos}")
-        records.append(obj)
-        pos += 8 + length
-    return records, pos, n - pos
+            stream = open(self.path, "rb")
+        except FileNotFoundError:
+            return
+        with stream:
+            size = os.fstat(stream.fileno()).st_size
+            while size - self.valid_bytes >= 8:
+                pos = self.valid_bytes
+                header = stream.read(8)
+                if len(header) != 8:
+                    raise OSError(f"short journal header read at byte {pos}")
+                length, crc = struct.unpack("<II", header)
+                if length > size - pos - 8:
+                    break
+                raw = stream.read(length)
+                if len(raw) != length:
+                    raise OSError(f"short journal read at byte {pos}")
+                if (zlib.crc32(raw) & 0xFFFFFFFF) != crc:
+                    raise ValueError(f"journal checksum mismatch at byte {pos}, log left unchanged")
+                try:
+                    obj = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ValueError(f"invalid JSON in checksummed journal record at byte {pos}") from exc
+                if not isinstance(obj, dict):
+                    raise ValueError(f"invalid checksummed journal record at byte {pos}")
+                self.valid_bytes += 8 + length
+                self.count += 1
+                del raw
+                yield obj
+            self.truncated_bytes = size - self.valid_bytes
 
 
 def _check_add_record(rec: dict) -> None:
@@ -482,7 +496,7 @@ class Collection:
             col._wal_seq = checkpoint_seq
             col._checkpoint_bytes = int(checkpoint_mb * (1 << 20)) if checkpoint_mb > 0 else 0
             col._batches = batches
-            records, valid_bytes, truncated = _read_wal_records(wal_path)
+            records = _WalReader(wal_path)
             replayed = 0
             rejected_legacy_adds = 0
             retired = set()
@@ -579,7 +593,7 @@ class Collection:
                 extra = [lbl for lbl in db.live_labels() if lbl not in col._ids]
                 if any(lbl < col._next_label and lbl not in retired for lbl in extra):
                     raise ValueError("stored vectors have no corresponding document history, check the collection backup")
-                if ("has_checkpoint" not in cfg and not records and not os.path.isfile(docs_snap)
+                if ("has_checkpoint" not in cfg and not records.count and not os.path.isfile(docs_snap)
                         and db.recovery()["loaded_snapshot"]):
                     raise ValueError("legacy vector snapshot has no document history, check the collection backup")
                 for lbl in extra:
@@ -590,6 +604,7 @@ class Collection:
             flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0)
             wal_fd = os.open(wal_path, flags, 0o644)
             col._wal_fd = wal_fd
+            valid_bytes, truncated = records.valid_bytes, records.truncated_bytes
             if truncated > 0:
                 os.ftruncate(wal_fd, valid_bytes)
                 os.fsync(wal_fd)
@@ -646,7 +661,7 @@ class Collection:
         if mv_dim:
             self.multivector = MultiVectorIndex.load(mv_path) if os.path.exists(mv_path) else MultiVectorIndex(
                 mv_dim, metric="cosine", quantize_sq8=bool(legacy.get("multivector_sq8")))
-        records, _, torn = _read_wal_records(os.path.join(root, "sidecars.wal"))
+        records = _WalReader(os.path.join(root, "sidecars.wal"))
         for rec in records:
             op, label = rec["op"], int(rec["label"])
             if op == "sparse_add" and self.sparse is not None:
@@ -676,7 +691,7 @@ class Collection:
             "multivector_metric": "cosine", "multivector_sq8": bool(legacy.get("multivector_sq8")),
         })
         self._recovery["legacy_server_sidecars"] = {
-            "records": len(records), "ignored_tail_bytes": torn, "stale_entries_removed": stale,
+            "records": records.count, "ignored_tail_bytes": records.truncated_bytes, "stale_entries_removed": stale,
         }
 
     def _append_wal(self, payload: dict) -> None:

@@ -20,6 +20,26 @@ HTTP 500 for journal I/O errors. Clients needing exactly-once retries still need
 Close the Collection before moving its folder. A separately retained `collection.index` also owns
 the native vector journal and should be released before moving or deleting the folder on Windows.
 
+Recovery reads one record at a time. An incomplete final record in `docs.wal` can be truncated.
+If a complete record in `docs.wal` or the legacy `sidecars.wal` fails its checksum, opening stops
+and preserves the journal. Keep a copy of the folder and restore from a verified backup before
+resuming writes. Discarding the remainder could lose valid records after the damaged one.
+
+### Check a journal before reopening
+
+Stop the writer and copy the folder. Run the following command against the copy.
+
+```sh
+epzero-collection check-journal trial-copy/docs/docs.wal
+```
+
+The command reads one frame at a time and never starts recovery. It also accepts a legacy
+`sidecars.wal`. Exit code 0 means all frames passed the length, checksum and JSON object checks,
+including an empty journal. Code 1 reports `incomplete` or `corrupt` with the first affected byte
+offset, the number of verified records and the unverified byte count. Code 2 indicates an input
+or I/O error. The unverified region may include intact later writes. Keep it for investigation.
+This check does not validate document semantics, native vector logs or consistency with snapshots.
+
 ## Upgrading a 1.2.1 REST folder
 
 1. Stop the old writer and copy the entire collection folder to a backup, including `vectors/`,

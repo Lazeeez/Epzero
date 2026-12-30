@@ -21,6 +21,38 @@ def _record(payload):
     return struct.pack("<II", len(raw), zlib.crc32(raw)) + raw
 
 
+def test_journal_is_lazy_and_accounts_for_torn_tail(tmp_path):
+    path = tmp_path / "test.wal"
+    first = _record({"seq": 1})
+    second = _record({"seq": 2})
+    path.write_bytes(first + second + struct.pack("<II", 0xffffffff, 0))
+    reader = ir._WalReader(path)
+    records = iter(reader)
+    assert next(records) == {"seq": 1}
+    assert (reader.count, reader.valid_bytes) == (1, len(first))
+    assert list(records) == [{"seq": 2}]
+    assert (reader.count, reader.valid_bytes, reader.truncated_bytes) == (2, len(first + second), 8)
+
+
+def test_corrupt_complete_frame_preserves_later_writes(tmp_path):
+    with Collection.open(str(tmp_path), dim=2) as col:
+        col.add(["a"], [[1, 0]])
+        col.add(["b"], [[0, 1]])
+        col.add(["c"], [[1, 1]])
+    path = tmp_path / "docs.wal"
+    original = path.read_bytes()
+    damaged = bytearray(original)
+    offset = 8 + struct.unpack_from("<I", original)[0]
+    damaged[offset + 4] ^= 1
+    path.write_bytes(damaged)
+    with pytest.raises(ValueError, match=f"checksum mismatch at byte {offset}"):
+        Collection.open(str(tmp_path))
+    assert path.read_bytes() == damaged
+    path.write_bytes(original)
+    with Collection.open(str(tmp_path)) as col:
+        assert all(key in col for key in ("a", "b", "c"))
+
+
 def _post(server, path, body):
     req = urllib.request.Request(server.url + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
     try:
