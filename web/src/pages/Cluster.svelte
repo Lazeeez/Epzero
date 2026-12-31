@@ -252,18 +252,18 @@
   }
   .grid {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 340px;
-    gap: 20px;
+    grid-template-columns: minmax(0, 1fr) 360px;
+    gap: 24px;
     align-items: start;
   }
   .stage {
     position: relative;
-    padding: 20px;
+    padding: 24px;
   }
   .boot {
-    position: absolute;
-    top: 16px;
-    left: 16px;
+    position: relative;
+    z-index: 2;
+    margin-bottom: 14px;
     display: inline-flex;
     align-items: center;
     gap: 10px;
@@ -292,16 +292,16 @@
   }
   .side {
     display: grid;
-    gap: 16px;
+    gap: 20px;
   }
   .panel {
-    padding: 16px;
+    padding: 22px 24px;
   }
   .tiles {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 14px 12px;
-    margin-bottom: 12px;
+    gap: 18px 16px;
+    margin-bottom: 16px;
   }
   .tile {
     display: grid;
@@ -333,36 +333,39 @@
   }
   .controls {
     display: grid;
-    gap: 12px;
+    gap: 16px;
   }
   .row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
   }
   .row strong {
     display: block;
-    font-size: 14px;
+    font-size: 14.5px;
   }
   .row small {
     color: var(--muted);
-    font-size: 12px;
+    font-size: 12.5px;
   }
   .seg {
     display: inline-flex;
-    padding: 3px;
+    gap: 4px;
+    padding: 4px;
     border: 1px solid var(--border);
     border-radius: 10px;
     background: var(--surface);
   }
   .seg button {
-    padding: 6px 12px;
+    min-height: 34px;
+    padding: 7px 14px;
     border: 0;
     border-radius: 7px;
     background: none;
     color: var(--text-2);
-    font-size: 13px;
+    font-size: 13.5px;
     cursor: pointer;
   }
   .seg button.on {
@@ -373,13 +376,13 @@
   .hint {
     margin: 0;
     color: var(--text-2);
-    font-size: 13px;
-    line-height: 1.5;
+    font-size: 13.5px;
+    line-height: 1.6;
   }
   .switch {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
     font-size: 14px;
     cursor: pointer;
   }
@@ -389,9 +392,9 @@
     accent-color: var(--accent);
   }
   .small {
-    height: 34px;
-    padding: 0 12px;
-    font-size: 13px;
+    height: 38px;
+    padding: 0 16px;
+    font-size: 13.5px;
   }
   .verify {
     width: 100%;
@@ -415,12 +418,12 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     align-items: stretch;
-    gap: 20px;
-    margin-top: 20px;
+    gap: 24px;
+    margin-top: 24px;
   }
   h2 {
-    margin: 0 0 12px;
-    font-size: 16px;
+    margin: 0 0 16px;
+    font-size: 17px;
   }
   .log ol {
     display: grid;
@@ -468,13 +471,13 @@
   }
   .how ul {
     display: grid;
-    gap: 12px;
+    gap: 16px;
     margin: 0;
     padding: 0;
     list-style: none;
     color: var(--text-2);
-    font-size: 14px;
-    line-height: 1.55;
+    font-size: 14.5px;
+    line-height: 1.65;
   }
   .how b {
     color: var(--text);
@@ -495,14 +498,9 @@
     .stage {
       padding: 12px;
     }
-    /* Over the starting nodes, rather than in a band of its own that would stay empty once they run. */
     .boot {
-      top: 50%;
-      left: 50%;
-      transform: translate(-50%, -50%);
-      width: max-content;
-      max-width: calc(100% - 24px);
-      box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.6);
+      width: auto;
+      max-width: 100%;
     }
     .log li {
       grid-template-columns: 1fr auto;

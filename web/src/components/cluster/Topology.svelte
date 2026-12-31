@@ -226,8 +226,8 @@
   }
   .node {
     box-sizing: border-box;
-    width: min(calc(var(--slot) - 12px), 210px);
-    padding: 10px;
+    width: min(calc(var(--slot) - 10px), 232px);
+    padding: 14px;
     background: var(--surface-solid);
     transition: border-color 0.3s, opacity 0.3s;
   }
@@ -246,18 +246,18 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
-    margin-bottom: 8px;
+    gap: 8px;
+    margin-bottom: 10px;
   }
   header strong {
-    font: 600 13px var(--mono);
+    font: 600 13.5px var(--mono);
   }
   .pill {
-    padding: 2px 8px;
+    padding: 3px 9px;
     border-radius: 99px;
     background: var(--accent-wash);
     color: var(--good);
-    font-size: 11.5px;
+    font-size: 12px;
     white-space: nowrap;
   }
   .pill.pending {
@@ -280,20 +280,20 @@
   .copies {
     display: flex;
     flex-wrap: wrap;
-    gap: 4px;
-    min-height: 22px; /* one row of chips, there before they arrive */
-    margin: 0 0 8px;
+    gap: 6px;
+    min-height: 26px; /* one row of chips, there before they arrive */
+    margin: 0 0 12px;
     padding: 0;
     list-style: none;
   }
   .copies li {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    padding: 2px 6px;
+    gap: 5px;
+    padding: 3px 8px;
     border: 1px solid var(--border);
     border-radius: 6px;
-    font: 11px var(--mono);
+    font: 11.5px var(--mono);
     color: var(--text-2);
   }
   .copies li.primary {
@@ -313,17 +313,18 @@
   }
   .actions {
     display: flex;
-    gap: 4px;
+    gap: 7px;
   }
   .actions button {
     flex: 1;
-    min-height: 30px;
-    padding: 0 4px;
+    min-height: 36px;
+    padding: 0 8px;
     border: 1px solid var(--border-strong);
     border-radius: 8px;
     background: var(--surface);
     color: var(--text);
-    font-size: 12px;
+    font-size: 12.5px;
+    font-weight: 500;
     cursor: pointer;
   }
   .actions button:hover:not(:disabled) {
@@ -343,13 +344,13 @@
   }
   /* Under 740px a row of four would squeeze each node below its buttons' width (and the old
      min-height forced the diagram past the panel's edge): the nodes go two by two instead. */
-  @container topology (max-width: 739px) {
+  @container topology (max-width: 860px) {
     .topology {
       aspect-ratio: auto;
       min-height: 0;
       display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
     }
     svg {
       display: none;
@@ -365,10 +366,14 @@
       width: auto;
       transform: none;
     }
-    /* Thumb-sized buttons: the whole row is the node's width, so they grow down instead. */
     .actions button {
-      min-height: 38px;
+      min-height: 40px;
       font-size: 13px;
+    }
+  }
+  @container topology (max-width: 480px) {
+    .topology {
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 </style>

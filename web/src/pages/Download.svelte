@@ -521,57 +521,59 @@ epzero-collection query ./documents --mode keyword --text 'saving documents' --k
   .features {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 16px;
-    margin: 28px 0 0;
+    gap: 22px;
+    margin: 34px 0 0;
     padding: 0;
     list-style: none;
   }
   .feature {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 12px;
     min-width: 0;
-    padding: 22px;
+    padding: 28px;
   }
   .feature h3 {
     margin: 4px 0 0;
-    font-size: 18px;
+    font-size: 18.5px;
+    line-height: 1.3;
     letter-spacing: -0.02em;
   }
   .feature p {
     margin: 0;
     color: var(--text-2);
-    font-size: 14.5px;
-    line-height: 1.6;
+    font-size: 15px;
+    line-height: 1.68;
   }
   .feature .figure {
     margin-top: auto;
-    padding-top: 12px;
+    padding-top: 14px;
     border-top: 1px solid var(--border);
     color: var(--text);
-    font: 500 12.5px/1.5 var(--mono);
+    font: 500 13px/1.55 var(--mono);
     overflow-wrap: anywhere;
   }
   .feature .tag {
     align-self: flex-start;
   }
   .panel {
-    padding: clamp(18px, 3vw, 28px);
+    padding: clamp(22px, 3.2vw, 34px);
     background: color-mix(in srgb, var(--surface-solid) 72%, transparent);
   }
   .code-panel {
-    margin-top: 28px;
+    margin-top: 32px;
   }
   .tabs {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
-    margin-bottom: 18px;
+    gap: 10px;
+    margin-bottom: 24px;
   }
   .tabs button {
     display: inline-flex;
     align-items: center;
-    padding: 8px 13px;
+    min-height: 40px;
+    padding: 9px 16px;
     border: 1px solid var(--border);
     border-radius: 10px;
     background: transparent;
@@ -656,13 +658,13 @@ epzero-collection query ./documents --mode keyword --text 'saving documents' --k
   .editions {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 16px;
+    gap: 22px;
   }
   .edition {
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    padding: 26px;
+    gap: 16px;
+    padding: 32px;
   }
   .edition .tag {
     align-self: flex-start;
@@ -767,13 +769,13 @@ epzero-collection query ./documents --mode keyword --text 'saving documents' --k
     }
     .tabs {
       flex-wrap: wrap;
-      gap: 6px;
-      margin-bottom: 14px;
+      gap: 8px;
+      margin-bottom: 18px;
     }
     .tabs button {
-      padding: 6px 10px;
-      font-size: 12.5px;
-      min-height: 36px;
+      padding: 8px 13px;
+      font-size: 13px;
+      min-height: 40px;
     }
     pre {
       padding: 46px 14px 16px;
