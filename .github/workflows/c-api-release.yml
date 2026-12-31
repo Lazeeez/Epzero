@@ -32,7 +32,7 @@ jobs:
         include:
           - { os: ubuntu-24.04, target: linux-x64, lib: libepzero_c.so }
           - { os: ubuntu-24.04-arm, target: linux-arm64, lib: libepzero_c.so }
-          - { os: macos-14, target: macos-arm64, lib: libepzero_c.dylib }
+          - { os: macos-15, target: macos-arm64, lib: libepzero_c.dylib }
           - { os: windows-2022, target: windows-x64, lib: epzero_c.dll }
     steps:
       - uses: actions/checkout@v4
