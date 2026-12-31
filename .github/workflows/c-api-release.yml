@@ -48,8 +48,8 @@ jobs:
         shell: bash
         run: |
           cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DEPZERO_BUILD_NODE=OFF -DEPZERO_BUILD_BENCH=OFF -DEPZERO_BUILD_C_API=ON
-          cmake --build build --target epzero_c c_api_test
-          ctest --test-dir build -R c_api_test --output-on-failure
+          cmake --build build --target epzero_c epzero_tests
+          ctest --test-dir build -R CApiTest --output-on-failure
       - name: Test Go cgo bindings (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -93,6 +93,6 @@ jobs:
           context: .
           file: deploy/Dockerfile
           push: ${{ startsWith(github.ref, 'refs/tags/v') }}
-          tags: ghcr.io/${{ github.repository }}/cluster:${{ github.ref_name }}
+          tags: ghcr.io/lazeeez/epzero/cluster:${{ github.ref_name }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

@@ -766,19 +766,14 @@ epzero-collection query ./documents --mode keyword --text 'saving documents' --k
       overflow-x: auto;
     }
     .tabs {
-      flex-wrap: nowrap;
-      overflow-x: auto;
-      padding-bottom: 6px;
+      flex-wrap: wrap;
+      gap: 6px;
       margin-bottom: 14px;
-      scrollbar-width: none;
-      -webkit-overflow-scrolling: touch;
-    }
-    .tabs::-webkit-scrollbar {
-      display: none;
     }
     .tabs button {
-      flex: 0 0 auto;
-      min-height: 40px;
+      padding: 6px 10px;
+      font-size: 12.5px;
+      min-height: 36px;
     }
     pre {
       padding: 46px 14px 16px;

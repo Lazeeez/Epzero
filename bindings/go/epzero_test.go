@@ -124,4 +124,23 @@ func TestDurableHybridStoreLifecycle(t *testing.T) {
 	if reopened.Count() != 1 {
 		t.Fatalf("expected 1 doc after compact, got %d", reopened.Count())
 	}
+
+	// Verify batch upsert in a single C FFI call
+	batchErr := reopened.UpsertBatch(
+		[]uint64{10, 11},
+		[]float32{0, 0, 1, 0, 0, 0, 0, 1},
+		4,
+		[]string{"batch doc alpha", "batch doc beta ERR_BATCH_99"},
+		[]string{`{"batch":1}`, `{"batch":2}`},
+	)
+	if batchErr != nil {
+		t.Fatalf("UpsertBatch failed: %v", batchErr)
+	}
+	if reopened.Count() != 3 {
+		t.Fatalf("expected 3 docs after UpsertBatch, got %d", reopened.Count())
+	}
+	bhits, err := reopened.SearchHybrid([]float32{0, 0, 0, 1}, "ERR_BATCH_99", 2, 32, 1.0, 2.0, 60.0)
+	if err != nil || len(bhits) == 0 || bhits[0].Label != 11 {
+		t.Fatalf("expected label 11 from UpsertBatch hybrid search, got %+v err=%v", bhits, err)
+	}
 }

@@ -158,6 +158,19 @@ EPZERO_API int epzero_store_upsert(epzero_store_t* store,
                                    const char*     text_utf8,
                                    const char*     metadata_json_utf8);
 
+/* Batch-inserts or replaces `count` documents in a single lock & WAL write pass.
+ * `vectors` is a contiguous row-major array of `count * dim` floats.
+ * `texts_utf8` and `metadatas_json_utf8` may be NULL or arrays of `count` pointers
+ * (individual entries may also be NULL).
+ */
+EPZERO_API int epzero_store_upsert_batch(epzero_store_t*    store,
+                                         size_t             count,
+                                         const uint64_t*    labels,
+                                         const float*       vectors,
+                                         uint32_t           dim,
+                                         const char* const* texts_utf8,
+                                         const char* const* metadatas_json_utf8);
+
 /* Removes `label` from vector, text, and metadata stores. Idempotent (returns EPZERO_OK). */
 EPZERO_API int epzero_store_remove(epzero_store_t* store, uint64_t label);
 

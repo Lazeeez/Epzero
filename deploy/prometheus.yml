@@ -1,0 +1,8 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: epzero-router
+    static_configs:
+      - targets: ["epzero-router:8080"]
+    metrics_path: /metrics

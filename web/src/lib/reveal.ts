@@ -20,6 +20,10 @@ function shared(): IntersectionObserver {
 export function reveal(node: HTMLElement, delay = 0) {
   node.dataset.reveal = "";
   if (delay) node.style.setProperty("--reveal-delay", `${delay}s`);
+  if (typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    node.classList.add("revealed");
+    return { destroy() {} };
+  }
   shared().observe(node);
   return {
     destroy() {

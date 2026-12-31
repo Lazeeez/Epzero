@@ -240,6 +240,59 @@ func (s *Store) Upsert(label uint64, vector []float32, text, metadataJSON string
 	return nil
 }
 
+// UpsertBatch inserts or replaces multiple documents in one native C API call.
+func (s *Store) UpsertBatch(labels []uint64, vectors []float32, dim uint32, texts []string, metadatas []string) error {
+	if s.ptr == nil {
+		return errors.New("epzero: store closed")
+	}
+	n := len(labels)
+	if n == 0 {
+		return nil
+	}
+	if uint64(len(vectors)) != uint64(n)*uint64(dim) {
+		return errors.New("epzero: vectors length must equal len(labels)*dim")
+	}
+	cLabels := make([]C.uint64_t, n)
+	for i, l := range labels {
+		cLabels[i] = C.uint64_t(l)
+	}
+	var cTextsPtr **C.char
+	if len(texts) == n {
+		cTexts := make([]*C.char, n)
+		for i, txt := range texts {
+			if txt != "" {
+				cTexts[i] = C.CString(txt)
+				defer C.free(unsafe.Pointer(cTexts[i]))
+			}
+		}
+		cTextsPtr = &cTexts[0]
+	}
+	var cMetasPtr **C.char
+	if len(metadatas) == n {
+		cMetas := make([]*C.char, n)
+		for i, m := range metadatas {
+			if m != "" {
+				cMetas[i] = C.CString(m)
+				defer C.free(unsafe.Pointer(cMetas[i]))
+			}
+		}
+		cMetasPtr = &cMetas[0]
+	}
+	rc := C.epzero_store_upsert_batch(
+		s.ptr,
+		C.size_t(n),
+		&cLabels[0],
+		(*C.float)(unsafe.Pointer(&vectors[0])),
+		C.uint32_t(dim),
+		cTextsPtr,
+		cMetasPtr,
+	)
+	if rc != C.EPZERO_OK {
+		return lastError("epzero_store_upsert_batch failed", rc)
+	}
+	return nil
+}
+
 // Remove deletes label from dense, BM25, and metadata stores.
 func (s *Store) Remove(label uint64) error {
 	if s.ptr == nil {

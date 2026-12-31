@@ -857,6 +857,82 @@ EPZERO_API int epzero_store_upsert(epzero_store_t* store,
   }
 }
 
+EPZERO_API int epzero_store_upsert_batch(epzero_store_t*    store,
+                                         size_t             count,
+                                         const uint64_t*    labels,
+                                         const float*       vectors,
+                                         uint32_t           dim,
+                                         const char* const* texts_utf8,
+                                         const char* const* metadatas_json_utf8) {
+  clear_error();
+  try {
+    if (!store || !store->db) {
+      set_error("store handle must not be null");
+      return EPZERO_ERR_INVALID_ARG;
+    }
+    if (count == 0) return EPZERO_OK;
+    if (!labels || !vectors) {
+      set_error("labels and vectors must not be null when count > 0");
+      return EPZERO_ERR_INVALID_ARG;
+    }
+    if (dim != store->db->dim()) {
+      set_error("vector dimension mismatch");
+      return EPZERO_ERR_INVALID_ARG;
+    }
+
+    std::lock_guard wlock(store->write_mu);
+    std::vector<std::uint8_t> batch_frames;
+    batch_frames.reserve(count * 64);
+
+    for (std::size_t i = 0; i < count; ++i) {
+      const float* vec = vectors + i * static_cast<std::size_t>(dim);
+      for (uint32_t d = 0; d < dim; ++d) {
+        if (!std::isfinite(vec[d])) {
+          set_error("vector contains NaN or Inf");
+          return EPZERO_ERR_INVALID_ARG;
+        }
+      }
+      const std::string_view text_sv = (texts_utf8 && texts_utf8[i]) ? std::string_view(texts_utf8[i]) : std::string_view();
+      const std::string_view meta_sv =
+          (metadatas_json_utf8 && metadatas_json_utf8[i]) ? std::string_view(metadatas_json_utf8[i]) : std::string_view();
+      encode_doc_upsert_frame(batch_frames, labels[i], text_sv, meta_sv);
+    }
+
+    store->append_docs_wal_locked(batch_frames);
+    for (std::size_t i = 0; i < count; ++i) {
+      const float* vec = vectors + i * static_cast<std::size_t>(dim);
+      store->db->upsert(labels[i], vec);
+    }
+    {
+      std::unique_lock dlock(store->doc_mu);
+      for (std::size_t i = 0; i < count; ++i) {
+        const std::string_view text_sv = (texts_utf8 && texts_utf8[i]) ? std::string_view(texts_utf8[i]) : std::string_view();
+        const std::string_view meta_sv =
+            (metadatas_json_utf8 && metadatas_json_utf8[i]) ? std::string_view(metadatas_json_utf8[i]) : std::string_view();
+        store->docs[labels[i]] = DocEntry{std::string(text_sv), std::string(meta_sv)};
+      }
+    }
+    if (store->enable_text && store->text) {
+      for (std::size_t i = 0; i < count; ++i) {
+        const std::string_view text_sv = (texts_utf8 && texts_utf8[i]) ? std::string_view(texts_utf8[i]) : std::string_view();
+        if (text_sv.empty()) {
+          store->text->remove(labels[i]);
+        } else {
+          store->text->add(labels[i], text_sv);
+        }
+      }
+    }
+    store->docs_wal_ops += (count > 0 ? count - 1 : 0);
+    store->maybe_checkpoint_docs_locked();
+    return EPZERO_OK;
+  } catch (const std::exception& e) {
+    return map_exception(e);
+  } catch (...) {
+    set_error("unknown internal error");
+    return EPZERO_ERR_INTERNAL;
+  }
+}
+
 EPZERO_API int epzero_store_remove(epzero_store_t* store, uint64_t label) {
   clear_error();
   try {

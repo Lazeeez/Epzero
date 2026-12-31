@@ -1,0 +1,50 @@
+{
+  "title": "Epzero Cluster — Router & Search Observability",
+  "uid": "epzero-cluster-v1",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Search QPS",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 0 },
+      "targets": [{ "expr": "rate(epzero_searches_total[1m])", "legendFormat": "searches/s" }]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Search Latency p99 (ms)",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 0 },
+      "targets": [{ "expr": "histogram_quantile(0.99, rate(epzero_search_latency_ms_bucket[1m]))", "legendFormat": "p99 ms" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Healthy Data Nodes",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 0 },
+      "targets": [{ "expr": "sum(epzero_node_up)", "legendFormat": "nodes up" }]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Writes / sec & Failovers",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "rate(epzero_writes_total[1m])", "legendFormat": "writes/s" },
+        { "expr": "increase(epzero_failovers_total[5m])", "legendFormat": "failovers (5m)" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Partial Responses & Hedged Reads",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        { "expr": "rate(epzero_partial_searches_total[1m])", "legendFormat": "partial/s" },
+        { "expr": "rate(epzero_hedges_total[1m])", "legendFormat": "hedges/s" }
+      ]
+    }
+  ]
+}
