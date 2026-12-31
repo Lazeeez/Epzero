@@ -96,3 +96,30 @@ jobs:
           tags: ghcr.io/lazeeez/epzero/cluster:${{ github.ref_name }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  github-release:
+    name: Attach C11 artifacts to GitHub Release
+    needs: [c-api, docker]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: epzero_c-*
+          path: artifacts
+      - name: Archive per-platform C11 bundles and checksums
+        run: |
+          mkdir -p release-files
+          for dir in artifacts/epzero_c-*; do
+            name=$(basename "$dir")
+            tar -czf "release-files/${name}-${GITHUB_REF_NAME}.tar.gz" -C "$dir" .
+          done
+          (cd release-files && sha256sum *.tar.gz) > release-files/epzero_c-SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-files/*.tar.gz
+            release-files/epzero_c-SHA256SUMS.txt

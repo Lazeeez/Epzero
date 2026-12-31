@@ -46,7 +46,7 @@ std::vector<float> make_unit_vec(std::mt19937& rng, uint32_t dim) {
 
 TEST(CApiTest, VersionAndMetadata) {
   EXPECT_EQ(epzero_c_api_version(), static_cast<uint32_t>(EPZERO_C_API_VERSION));
-  EXPECT_STREQ(epzero_version(), "1.4.0");
+  EXPECT_STREQ(epzero_version(), "1.4.1");
   epzero_string_free(nullptr);
   epzero_index_free(nullptr);
   epzero_store_close(nullptr);
