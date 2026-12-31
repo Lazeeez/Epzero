@@ -223,6 +223,11 @@
           lossy links. It found two bugs, both now fixed: a retried write could be applied twice, and a replica could keep serving stale
           reads after a lost forward.
         </li>
+        <li>
+          <b>Run the real 3-node cluster locally in one command.</b> <code>deploy/docker-compose.yml</code> boots three C++20
+          <code>epzero-node</code> instances (with append-only CRC32C <code>sidecars.wal</code> torn-tail recovery), <code>etcd</code>,
+          and <code>epzero-router</code> ready for live traffic.
+        </li>
       </ul>
     </div>
   </section>

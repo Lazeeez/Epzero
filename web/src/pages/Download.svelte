@@ -10,6 +10,18 @@
   const NEW = "1.4";
   const features = [
     {
+      title: "Embed from C, Go, Rust, or C#",
+      since: "1.4",
+      text: "Link the stable C11 ABI (epzero_c) with 27 exported symbols for standalone HNSW or durable hybrid HNSW+BM25+metadata stores—zero Python runtime required.",
+      figure: "epzero_c.h · libepzero_c.so · epzero_c.dll",
+    },
+    {
+      title: "Append-only sidecar WAL & Docker cluster",
+      since: "1.4",
+      text: "Spin up a 3-node replicated cluster with etcd and epzero-router in one Docker Compose command, backed by crash-safe CRC32C sidecar WALs.",
+      figure: "deploy/docker-compose.yml · sidecars.wal",
+    },
+    {
       title: "Repair arrival-starved tails",
       since: "1.4",
       text: "Inspect layer-0 in-degree health without queries using in_degree_stats(), and repair newly inserted tail nodes in place with bounded zero-memory repair_tail().",
@@ -219,6 +231,33 @@ pipeline = Pipeline()
 pipeline.add_component("retriever", EpzeroEmbeddingRetriever(document_store=store, top_k=5))
 pipeline.run({"retriever": {"query_embedding": embedding,
                             "filters": {"field": "meta.lang", "operator": "==", "value": "en"}}})`,
+    },
+    {
+      id: "c-api",
+      name: "C11 / Polyglot",
+      since: "1.4",
+      note: "Embed Epzero directly from C, C++, C# P/Invoke, Go (cgo), or Rust via the versioned C11 ABI without Python.",
+      code: `#include "epzero/epzero_c.h"
+
+epzero_store_t* s = epzero_store_open(
+    "./my-store", 384, EPZERO_METRIC_COSINE, 0, 16, 200, EPZERO_SYNC_BATCH, 1);
+epzero_store_upsert(s, 1, vec, 384, "checkout error E-1042", "{\\"lang\\":\\"en\\"}");
+
+uint64_t ids[5]; float scores[5]; size_t n = 0;
+epzero_store_search_hybrid(s, q, 384, "E-1042", 5, 64, 1.0, 1.0, 60.0, ids, scores, &n);
+epzero_store_close(s);`,
+    },
+    {
+      id: "docker-cluster",
+      name: "Docker cluster",
+      since: "1.4",
+      note: "Launch a local 3-node C++ cluster with etcd, epzero-router, shared Bearer auth, and append-only CRC32C sidecar WALs.",
+      code: `docker compose -f deploy/docker-compose.yml up --build -d
+
+# Wait for router health, then search across 3 replicated nodes
+curl -sf http://localhost:8080/healthz
+curl -sf -H "Authorization: Bearer epzero-dev-token" \\
+  http://localhost:8080/collections`,
     },
     {
       id: "cli",

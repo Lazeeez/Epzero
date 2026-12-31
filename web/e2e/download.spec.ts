@@ -17,8 +17,12 @@ test("download page: reached from the header, code for every workflow, copyable"
 
   // The code tabs: by click and by arrow keys.
   const tabs = page.getByRole("tab");
-  await expect(tabs).toHaveCount(13);
+  await expect(tabs).toHaveCount(15);
   await expect(page.getByRole("tabpanel")).toContainText("epzero.build(vectors");
+  await page.getByRole("tab", { name: /C11 \/ Polyglot/ }).click();
+  await expect(page.getByRole("tabpanel")).toContainText("epzero_store_search_hybrid");
+  await page.getByRole("tab", { name: /Docker cluster/ }).click();
+  await expect(page.getByRole("tabpanel")).toContainText("deploy/docker-compose.yml");
   await page.getByRole("tab", { name: /Keep it accurate/ }).click();
   await expect(page.getByRole("tabpanel")).toContainText("epzero.auto_maintain(index");
   await page.keyboard.press("ArrowRight");

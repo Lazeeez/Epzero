@@ -1,0 +1,10 @@
+[package]
+name = "epzero-c"
+version = "1.4.0"
+edition = "2021"
+description = "Safe Rust bindings over Epzero's stable C11 ABI (epzero_c.h)"
+license = "Apache-2.0"
+
+[lib]
+name = "epzero_c"
+path = "src/lib.rs"
