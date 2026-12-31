@@ -34,6 +34,29 @@ def test_journal_is_lazy_and_accounts_for_torn_tail(tmp_path):
     assert (reader.count, reader.valid_bytes, reader.truncated_bytes) == (2, len(first + second), 8)
 
 
+def test_replace_and_retire_one_frame_with_durable_retry(tmp_path):
+    batch = dict(doc_ids=["a"], vectors=[[1, 1]], texts=["current"], batch_id="update")
+    with Collection.open(str(tmp_path), dim=2, text=True) as col:
+        col.add(["a", "b", "keep"], [[1, 0], [0, 1], [1, 1]], texts=["old", "tail", "unrelated"])
+        with pytest.raises(TypeError, match="retire_ids"):
+            col.add(**batch, retire_ids="b")
+        with pytest.raises(ValueError, match="disjoint"):
+            col.add(**batch, retire_ids=["a"])
+        with pytest.raises(ValueError, match="finite"):
+            col.add(["a"], [[float("nan"), 1]], texts=["invalid"], retire_ids=["b"])
+        assert "a" in col and "b" in col
+        assert col.add(**batch, retire_ids=["b", "missing", "b"])
+        assert len(list(ir._WalReader(tmp_path / "docs.wal"))) == 2
+    with Collection.open(str(tmp_path)) as col:
+        assert "a" in col and "b" not in col and "keep" in col
+        assert not col.retrieve(["q"], texts=["tail"], mode="keyword", k=3)["q"]
+        col.add(["b"], [[0, 1]], texts=["reintroduced"])
+        assert not col.add(**batch, retire_ids=["missing", "b"])
+        with pytest.raises(ValueError, match="different contents"):
+            col.add(**batch, retire_ids=["keep"])
+        assert "b" in col and "keep" in col
+
+
 def test_corrupt_complete_frame_preserves_later_writes(tmp_path):
     with Collection.open(str(tmp_path), dim=2) as col:
         col.add(["a"], [[1, 0]])

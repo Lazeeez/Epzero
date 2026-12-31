@@ -128,7 +128,7 @@ def _write_batches(root: str, batches: OrderedDict[str, str]) -> dict:
         return {"file": name, "sha256": hashlib.sha256(f.read()).hexdigest()}
 
 
-def _batch_digest(doc_ids, vectors, texts, metadatas, sparse, multivectors) -> str:
+def _batch_digest(doc_ids, vectors, texts, metadatas, sparse, multivectors, retire_ids=()) -> str:
     """A digest of a batch's contents, so a retried batch_id can be told from a reused one."""
     h = hashlib.sha256()
     h.update(json.dumps(doc_ids, ensure_ascii=False).encode("utf-8"))
@@ -136,6 +136,9 @@ def _batch_digest(doc_ids, vectors, texts, metadatas, sparse, multivectors) -> s
     sp = None if sparse is None else [None if x is None else [x[0].tolist(), x[1].tolist()] for x in sparse]
     mv = None if multivectors is None else [None if x is None else x.tolist() for x in multivectors]
     h.update(json.dumps([texts, metadatas, sp, mv], sort_keys=True, ensure_ascii=False, default=repr).encode("utf-8"))
+    # Preserve existing retry receipts for ordinary upserts.
+    if retire_ids:
+        h.update(json.dumps({"retire_ids": sorted(retire_ids)}, ensure_ascii=False).encode("utf-8"))
     return h.hexdigest()
 
 
@@ -1048,11 +1051,15 @@ class Collection:
     @_serialized
     def add(self, doc_ids: Sequence[str], vectors: np.ndarray, texts: Sequence[str] | None = None,
             metadatas: Sequence[dict] | None = None, *, sparse_vectors: Sequence | None = None,
-            multivectors: Sequence | None = None, batch_id: str | None = None) -> bool:
+            multivectors: Sequence | None = None, batch_id: str | None = None,
+            retire_ids: Iterable[str] = ()) -> bool:
         """Adds documents; an id already present is replaced. The index grows as needed.
 
         Input is validated before mutation, and old documents remain live until their replacements
         have been indexed. A failed native insertion is cleaned up, but may leave graph tombstones.
+
+        `retire_ids` removes obsolete documents in the same publication as a nonempty
+        replacement batch. Missing IDs are ignored. Use remove() for deletion alone.
 
         `batch_id` makes a retry safe: a batch id seen before with the same contents is not applied
         again (returns False), and with different contents raises ValueError. Durable collections keep
@@ -1064,6 +1071,11 @@ class Collection:
             raise ValueError(f"expected an array of shape (n, {self.index.dim})")
         if len(vectors) != len(doc_ids) or len(set(doc_ids)) != len(doc_ids):
             raise ValueError("one vector per unique document id")
+        if isinstance(retire_ids, (str, bytes)):
+            raise TypeError("retire_ids must be a collection of document ids")
+        retire_ids = list(dict.fromkeys(str(d) for d in retire_ids))
+        if retire_ids and (not doc_ids or not set(retire_ids).isdisjoint(doc_ids)):
+            raise ValueError("retire_ids requires a nonempty batch with disjoint document ids")
         if not np.isfinite(vectors).all():
             raise ValueError("vectors must be finite")
         if (texts is None) != (self.text is None):
@@ -1105,7 +1117,7 @@ class Collection:
         if batch_id is not None:
             if not isinstance(batch_id, str) or not 0 < len(batch_id) <= 256:
                 raise ValueError("batch_id must be a non-empty string of at most 256 characters")
-            digest = _batch_digest(doc_ids, vectors, texts, parsed_metas, parsed_sparse, parsed_mv)
+            digest = _batch_digest(doc_ids, vectors, texts, parsed_metas, parsed_sparse, parsed_mv, retire_ids)
             known = self._batches.get(batch_id)
             if known is not None:
                 if known != digest:
@@ -1123,6 +1135,9 @@ class Collection:
             raise OverflowError("collection label space exhausted")
         labels = np.arange(len(doc_ids), dtype=np.int64) + first
         replaced_labels = [self._labels[d] for d in doc_ids if d in self._labels]
+        # Replay already retires every label in this add frame. Include obsolete
+        # chunks here so no separate remove can be lost after publication.
+        replaced_labels.extend(self._labels[d] for d in retire_ids if d in self._labels)
         # Reserve labels even if native insertion fails partway through: tombstoned labels must
         # never be reused. Keeping the old labels live also protects failed replacements.
         self._next_label += len(doc_ids)
@@ -1335,11 +1350,25 @@ class Collection:
 
         run: Run = {}
         for i, qid in enumerate(query_ids):
-            if mode == "dense" and not use_rerank_mv:
-                pairs = [(int(l), -float(d)) for l, d in zip(*[x[i] for x in dense]) if l >= 0]
-            elif mode == "binary" and not use_rerank_mv:
-                pairs = [(int(l), -float(d)) for l, d in zip(*[x[i] for x in bin_res]) if l >= 0]
-            elif mode == "keyword" and not use_rerank_mv:
+            if mode in ("dense", "binary") and not use_rerank_mv:
+                # Convert a row at once instead of boxing each NumPy scalar twice.
+                # Count only live labels toward the offset, including on padded rows.
+                labels, distances = dense if mode == "dense" else bin_res
+                page = []
+                skip = offset
+                for label, distance in zip(labels[i].tolist(), distances[i].tolist()):
+                    doc = self._ids.get(label)
+                    if doc is None:
+                        continue
+                    if skip:
+                        skip -= 1
+                    else:
+                        page.append((doc, -float(distance)))
+                        if len(page) == k:
+                            break
+                run[qid] = page
+                continue
+            if mode == "keyword" and not use_rerank_mv:
                 kl, ks = self.text.search(texts[i], k=depth, filter=allowed, max_edits=max_edits)
                 pairs = list(zip(kl.tolist(), ks.tolist()))
             elif mode == "sparse" and not use_rerank_mv:
@@ -1354,10 +1383,10 @@ class Collection:
                 rankings: list[list[int]] = []
                 r_weights: list[float] = []
                 if dense is not None:
-                    rankings.append([int(l) for l in dense[0][i] if l >= 0])
+                    rankings.append([label for label in dense[0][i].tolist() if label >= 0])
                     r_weights.append(vec_w)
                 if bin_res is not None:
-                    rankings.append([int(l) for l in bin_res[0][i] if l >= 0])
+                    rankings.append([label for label in bin_res[0][i].tolist() if label >= 0])
                     r_weights.append(float(binary_weight))
                 if mode in ("keyword", "hybrid") and texts is not None and self.text is not None:
                     kl, _ = self.text.search(texts[i], k=depth, filter=allowed, max_edits=max_edits)

@@ -25,6 +25,20 @@ If a complete record in `docs.wal` or the legacy `sidecars.wal` fails its checks
 and preserves the journal. Keep a copy of the folder and restore from a verified backup before
 resuming writes. Discarding the remainder could lose valid records after the damaged one.
 
+### Replace a document that now has fewer chunks
+
+Pass obsolete IDs to `add` so the shorter version and the removal of old chunks
+share one document journal record. In this example the old version had three chunks.
+
+```python
+docs.add(["guide#0"], vectors, texts=["Revised guide"],
+         retire_ids=["guide#1", "guide#2"], batch_id="guide-revision-7")
+```
+
+The new batch must contain at least one document and its IDs must be disjoint from
+`retire_ids`. Missing IDs are harmless. Retries must name the same set of obsolete IDs,
+even after those IDs have been removed. Use `remove` when deleting the entire document.
+
 ### Check a journal before reopening
 
 Stop the writer and copy the folder. Run the following command against the copy.

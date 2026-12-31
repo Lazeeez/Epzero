@@ -56,6 +56,22 @@ def test_dense_retrieval_finds_the_document_itself(collection):
     assert scores == sorted(scores, reverse=True)  # higher is better, as TREC expects
 
 
+@pytest.mark.parametrize("mode", ["dense", "binary"])
+def test_distance_pages_ignore_padding_and_retired_labels(mode):
+    vectors = clustered(8, dim=64)
+    c = ir.Collection.build([str(i) for i in range(8)], vectors, binary=True)
+    c.remove(["3", "5"])
+    queries = ["a", "b"]
+    args = dict(query_ids=queries, vectors=vectors[:2], mode=mode, ef=64)
+    full = c.retrieve(k=12, **args)
+    page = c.retrieve(k=8, offset=4, **args)
+    for q in queries:
+        assert {doc for doc, _ in full[q]} == {"0", "1", "2", "4", "6", "7"}
+        assert page[q] == full[q][4:]
+        assert all(type(score) is float for _, score in page[q])
+    assert c.retrieve(k=2, offset=8, **args) == {"a": [], "b": []}
+
+
 def test_keyword_and_hybrid(collection):
     c, vectors = collection
     keyword = c.retrieve(["q"], texts=["item123"], k=5, mode="keyword")
