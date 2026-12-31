@@ -10,13 +10,23 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -26,6 +36,7 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "epzero/binary.h"
 #include "epzero/database.h"
@@ -74,6 +85,189 @@ bool constant_time_equal(std::string_view a, std::string_view b) noexcept {
   return diff == 0;
 }
 
+// Low-level crash-safe file helpers for the append-only sidecar WAL.
+namespace wal_sys {
+#if defined(_WIN32)
+using offset_t = long long;
+inline int open(const fs::path& path, int flags) {
+  return ::_wopen(path.c_str(), flags | _O_BINARY, _S_IREAD | _S_IWRITE);
+}
+inline long long write(int fd, const void* data, std::size_t size) {
+  return ::_write(fd, data, static_cast<unsigned>(std::min<std::size_t>(size, 1u << 30)));
+}
+inline long long read(int fd, void* data, std::size_t size) {
+  return ::_read(fd, data, static_cast<unsigned>(std::min<std::size_t>(size, 1u << 30)));
+}
+inline int sync(int fd) { return ::_commit(fd); }
+inline int truncate(int fd, offset_t size) { return ::_chsize_s(fd, size) == 0 ? 0 : -1; }
+inline offset_t seek(int fd, offset_t at) { return ::_lseeki64(fd, at, SEEK_SET); }
+inline int close(int fd) { return ::_close(fd); }
+#else
+using offset_t = off_t;
+inline int open(const fs::path& path, int flags) { return ::open(path.c_str(), flags, 0644); }
+inline long long write(int fd, const void* data, std::size_t size) { return ::write(fd, data, size); }
+inline long long read(int fd, void* data, std::size_t size) { return ::read(fd, data, size); }
+inline int sync(int fd) {
+#if defined(__linux__)
+  return ::fdatasync(fd);
+#else
+  return ::fsync(fd);
+#endif
+}
+inline int truncate(int fd, offset_t size) { return ::ftruncate(fd, size); }
+inline offset_t seek(int fd, offset_t at) { return ::lseek(fd, at, SEEK_SET); }
+inline int close(int fd) { return ::close(fd); }
+#endif
+
+[[noreturn]] void fail(const std::string& what) {
+  throw std::runtime_error(what + ": " + std::strerror(errno));
+}
+
+void write_all(int fd, const void* data, std::size_t size) {
+  const auto* p = static_cast<const std::uint8_t*>(data);
+  while (size > 0) {
+    const long long n = write(fd, p, size);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      fail("sidecar WAL write failed");
+    }
+    p += n;
+    size -= static_cast<std::size_t>(n);
+  }
+}
+
+void sync_fd(int fd) {
+  if (sync(fd) != 0) fail("sidecar WAL fsync failed");
+}
+
+void sync_file(const fs::path& path) {
+#if defined(_WIN32)
+  const int fd = open(path, O_RDWR);
+#else
+  const int fd = open(path, O_RDONLY);
+#endif
+  if (fd < 0) return;
+  (void)sync(fd);
+  close(fd);
+}
+
+void sync_dir(const fs::path& dir) {
+#if defined(_WIN32)
+  (void)dir;
+#else
+  const int fd = open(dir, O_RDONLY | O_DIRECTORY);
+  if (fd < 0) return;
+  (void)sync(fd);
+  close(fd);
+#endif
+}
+
+std::vector<std::uint8_t> read_all(int fd, std::size_t size) {
+  std::vector<std::uint8_t> out(size);
+  if (seek(fd, 0) < 0) fail("sidecar WAL seek failed");
+  std::size_t done = 0;
+  while (done < size) {
+    const long long n = read(fd, out.data() + done, size - done);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      fail("sidecar WAL read failed");
+    }
+    if (n == 0) {
+      out.resize(done);
+      break;
+    }
+    done += static_cast<std::size_t>(n);
+  }
+  return out;
+}
+}  // namespace wal_sys
+
+// Append-only CRC32C-framed sidecar WAL record types:
+//   [u32 payload_len][u32 crc32c(payload)][u8 op][payload...]
+enum class SidecarOp : std::uint8_t {
+  SparseAdd = 1,       // [u64 label][u32 count][count * u32 indices][count * f32 values]
+  MultiVectorAdd = 2,  // [u64 label][u32 num_tokens][u32 dim][num_tokens * dim * f32 tokens]
+  BinaryAdd = 3,       // [u64 label][u32 dim][dim * f32 vector]
+  Remove = 4,          // [u64 label]
+};
+
+constexpr std::size_t kSidecarWalHeaderBytes = 8;
+constexpr std::size_t kSidecarWalMaxBytes = std::size_t{16} << 20;  // 16 MiB checkpoint threshold
+constexpr std::size_t kSidecarWalMaxOps = 4096;                     // ops checkpoint threshold
+
+template <typename T>
+void put_pod(std::vector<std::uint8_t>& out, const T& val) {
+  const auto* p = reinterpret_cast<const std::uint8_t*>(&val);
+  out.insert(out.end(), p, p + sizeof(T));
+}
+
+void finalize_sidecar_frame(std::vector<std::uint8_t>& out, std::size_t frame_start) {
+  const std::size_t payload_len = out.size() - frame_start - kSidecarWalHeaderBytes;
+  if (payload_len > 0x7fffffffu) throw std::length_error("sidecar WAL frame exceeds size limit");
+  const auto len32 = static_cast<std::uint32_t>(payload_len);
+  const std::uint32_t crc = epzero::crc32c(out.data() + frame_start + kSidecarWalHeaderBytes, payload_len);
+  std::memcpy(out.data() + frame_start, &len32, 4);
+  std::memcpy(out.data() + frame_start + 4, &crc, 4);
+}
+
+void encode_sidecar_sparse_add(std::vector<std::uint8_t>& out, std::uint64_t label,
+                               const std::uint32_t* indices, const float* values, std::size_t count) {
+  const std::size_t start = out.size();
+  put_pod(out, std::uint32_t{0});
+  put_pod(out, std::uint32_t{0});
+  put_pod(out, static_cast<std::uint8_t>(SidecarOp::SparseAdd));
+  put_pod(out, label);
+  put_pod(out, static_cast<std::uint32_t>(count));
+  if (count > 0) {
+    const auto* ip = reinterpret_cast<const std::uint8_t*>(indices);
+    out.insert(out.end(), ip, ip + count * sizeof(std::uint32_t));
+    const auto* vp = reinterpret_cast<const std::uint8_t*>(values);
+    out.insert(out.end(), vp, vp + count * sizeof(float));
+  }
+  finalize_sidecar_frame(out, start);
+}
+
+void encode_sidecar_mv_add(std::vector<std::uint8_t>& out, std::uint64_t label,
+                           std::uint32_t num_tokens, std::uint32_t dim, const float* tokens) {
+  const std::size_t start = out.size();
+  put_pod(out, std::uint32_t{0});
+  put_pod(out, std::uint32_t{0});
+  put_pod(out, static_cast<std::uint8_t>(SidecarOp::MultiVectorAdd));
+  put_pod(out, label);
+  put_pod(out, num_tokens);
+  put_pod(out, dim);
+  const std::size_t total = static_cast<std::size_t>(num_tokens) * dim;
+  if (total > 0) {
+    const auto* tp = reinterpret_cast<const std::uint8_t*>(tokens);
+    out.insert(out.end(), tp, tp + total * sizeof(float));
+  }
+  finalize_sidecar_frame(out, start);
+}
+
+void encode_sidecar_bin_add(std::vector<std::uint8_t>& out, std::uint64_t label,
+                            std::uint32_t dim, const float* vec) {
+  const std::size_t start = out.size();
+  put_pod(out, std::uint32_t{0});
+  put_pod(out, std::uint32_t{0});
+  put_pod(out, static_cast<std::uint8_t>(SidecarOp::BinaryAdd));
+  put_pod(out, label);
+  put_pod(out, dim);
+  if (dim > 0) {
+    const auto* vp = reinterpret_cast<const std::uint8_t*>(vec);
+    out.insert(out.end(), vp, vp + static_cast<std::size_t>(dim) * sizeof(float));
+  }
+  finalize_sidecar_frame(out, start);
+}
+
+void encode_sidecar_remove(std::vector<std::uint8_t>& out, std::uint64_t label) {
+  const std::size_t start = out.size();
+  put_pod(out, std::uint32_t{0});
+  put_pod(out, std::uint32_t{0});
+  put_pod(out, static_cast<std::uint8_t>(SidecarOp::Remove));
+  put_pod(out, label);
+  finalize_sidecar_frame(out, start);
+}
+
 pb::Record to_proto(const epzero::LogRecord& r) {
   pb::Record out;
   out.set_type(static_cast<std::uint32_t>(r.type));
@@ -98,7 +292,8 @@ struct Assignment {
 
 class Shard {
  public:
-  Shard(std::uint32_t id, const Config& config) : id_(id), dir_(fs::path(config.data) / ("shard-" + std::to_string(id))) {
+  Shard(std::uint32_t id, const Config& config)
+      : id_(id), dir_(fs::path(config.data) / ("shard-" + std::to_string(id))), sync_(config.sync) {
     epzero::DatabaseOptions options;
     options.sync = config.sync;
     options.auto_grow = config.auto_grow;
@@ -120,12 +315,17 @@ class Shard {
             .dim = config.multivector_dim, .metric = config.params.metric, .quantize_sq8 = config.multivector_sq8});
       }
     }
+    open_and_replay_sidecar_wal();
     std::ifstream in(dir_ / "ASSIGNMENT");
     int role = 0;
     if (in >> role >> assignment_.epoch) {
       assignment_.role = static_cast<pb::Role>(role);
       in >> assignment_.peer;
     }
+  }
+
+  ~Shard() {
+    if (sidecar_wal_fd_ >= 0) wal_sys::close(sidecar_wal_fd_);
   }
 
   std::uint32_t id() const { return id_; }
@@ -136,19 +336,85 @@ class Shard {
   void save_sparse() const {
     const fs::path tmp = dir_ / "sparse.epzero.tmp";
     sparse_.save(tmp.string());
+    wal_sys::sync_file(tmp);
     fs::rename(tmp, dir_ / "sparse.epzero");
   }
   void save_multivector() const {
     if (!multivector_) return;
     const fs::path tmp = dir_ / "multivector.epzero.tmp";
     multivector_->save(tmp.string());
+    wal_sys::sync_file(tmp);
     fs::rename(tmp, dir_ / "multivector.epzero");
   }
   void save_binary() const {
     if (!binary_) return;
     const fs::path tmp = dir_ / "binary.epzero.tmp";
     binary_->save(tmp.string());
+    wal_sys::sync_file(tmp);
     fs::rename(tmp, dir_ / "binary.epzero");
+  }
+  // Caller holds unique_lock(sidecar_mu).
+  void append_sidecar_wal_locked(const std::vector<std::uint8_t>& bytes, std::size_t ops) {
+    if (bytes.empty()) return;
+    wal_sys::write_all(sidecar_wal_fd_, bytes.data(), bytes.size());
+    sidecar_wal_bytes_ += bytes.size();
+    sidecar_wal_ops_ += ops;
+    if (sync_ == epzero::SyncMode::Always) {
+      wal_sys::sync_fd(sidecar_wal_fd_);
+    }
+  }
+  void mark_sparse_dirty_locked() noexcept { sparse_dirty_ = true; }
+  void mark_multivector_dirty_locked() noexcept { mv_dirty_ = true; }
+  void mark_binary_dirty_locked() noexcept { binary_dirty_ = true; }
+  bool has_uncheckpointed_sidecars_locked() const noexcept {
+    return sidecar_wal_bytes_ > 0 || sparse_dirty_ || mv_dirty_ || binary_dirty_;
+  }
+  void checkpoint_sidecars_locked(bool compact_structures = false) {
+    if (compact_structures) {
+      if (sparse_.size() > 0 || sparse_dirty_) {
+        sparse_ = sparse_.compacted();
+        sparse_dirty_ = true;
+      }
+      if (multivector_ && (multivector_->size() > 0 || mv_dirty_)) {
+        *multivector_ = multivector_->compacted();
+        mv_dirty_ = true;
+      }
+      if (binary_ && (binary_->size() > 0 || binary_dirty_)) {
+        *binary_ = binary_->compacted();
+        binary_dirty_ = true;
+      }
+    }
+    if (sparse_dirty_) {
+      save_sparse();
+      sparse_dirty_ = false;
+    }
+    if (mv_dirty_) {
+      save_multivector();
+      mv_dirty_ = false;
+    }
+    if (binary_dirty_) {
+      save_binary();
+      binary_dirty_ = false;
+    }
+    wal_sys::sync_dir(dir_);
+    reset_sidecar_wal_locked();
+  }
+  void maybe_checkpoint_sidecars_locked() {
+    if (sidecar_wal_bytes_ >= kSidecarWalMaxBytes || sidecar_wal_ops_ >= kSidecarWalMaxOps) {
+      checkpoint_sidecars_locked(false);
+    }
+  }
+  void reset_sidecar_wal_locked() {
+    if (sidecar_wal_fd_ >= 0) {
+      if (wal_sys::truncate(sidecar_wal_fd_, 0) != 0) wal_sys::fail("truncate sidecars.wal");
+      if (wal_sys::seek(sidecar_wal_fd_, 0) < 0) wal_sys::fail("seek sidecars.wal");
+      wal_sys::sync_fd(sidecar_wal_fd_);
+    }
+    sidecar_wal_bytes_ = 0;
+    sidecar_wal_ops_ = 0;
+    sparse_dirty_ = false;
+    mv_dirty_ = false;
+    binary_dirty_ = false;
   }
   std::string export_sidecar_file(const char* filename) const {
     const fs::path p = dir_ / filename;
@@ -177,6 +443,7 @@ class Shard {
       if (!out) throw std::runtime_error("failed writing temp sparse snapshot");
     }
     auto loaded = epzero::SparseIndex::load(tmp.string());
+    wal_sys::sync_file(tmp);
     fs::rename(tmp, dir_ / "sparse.epzero");
     guard.active = false;
     sparse_ = std::move(loaded);
@@ -203,6 +470,7 @@ class Shard {
       if (!out) throw std::runtime_error("failed writing temp multivector snapshot");
     }
     auto loaded = std::make_unique<epzero::MultiVectorIndex>(epzero::MultiVectorIndex::load(tmp.string()));
+    wal_sys::sync_file(tmp);
     fs::rename(tmp, dir_ / "multivector.epzero");
     guard.active = false;
     multivector_ = std::move(loaded);
@@ -229,15 +497,32 @@ class Shard {
       if (!out) throw std::runtime_error("failed writing temp binary snapshot");
     }
     auto loaded = std::make_unique<epzero::BinaryIndex>(epzero::BinaryIndex::load(tmp.string()));
+    wal_sys::sync_file(tmp);
     fs::rename(tmp, dir_ / "binary.epzero");
     guard.active = false;
     binary_ = std::move(loaded);
   }
   void remove_from_sidecars(std::uint64_t label) {
     std::unique_lock slock(sidecar_mu);
-    if (sparse_.remove(label)) save_sparse();
-    if (multivector_ && multivector_->remove(label)) save_multivector();
-    if (binary_ && binary_->remove(label)) save_binary();
+    bool removed_any = false;
+    if (sparse_.remove(label)) {
+      removed_any = true;
+      sparse_dirty_ = true;
+    }
+    if (multivector_ && multivector_->remove(label)) {
+      removed_any = true;
+      mv_dirty_ = true;
+    }
+    if (binary_ && binary_->remove(label)) {
+      removed_any = true;
+      binary_dirty_ = true;
+    }
+    if (removed_any) {
+      std::vector<std::uint8_t> wal_buf;
+      encode_sidecar_remove(wal_buf, label);
+      append_sidecar_wal_locked(wal_buf, 1);
+      maybe_checkpoint_sidecars_locked();
+    }
   }
 
   std::mutex mu;                      // writes, role changes and forwarding, in log order
@@ -268,12 +553,109 @@ class Shard {
   }
 
  private:
+  void open_and_replay_sidecar_wal() {
+    const fs::path wal_path = dir_ / "sidecars.wal";
+    sidecar_wal_fd_ = wal_sys::open(wal_path, O_RDWR | O_CREAT);
+    if (sidecar_wal_fd_ < 0) wal_sys::fail("open " + wal_path.string());
+    const auto fsize = static_cast<std::size_t>(fs::file_size(wal_path));
+    const auto bytes = wal_sys::read_all(sidecar_wal_fd_, fsize);
+
+    std::size_t pos = 0;
+    std::size_t ops = 0;
+    while (pos + kSidecarWalHeaderBytes <= bytes.size()) {
+      std::uint32_t length = 0;
+      std::uint32_t crc = 0;
+      std::memcpy(&length, bytes.data() + pos, 4);
+      std::memcpy(&crc, bytes.data() + pos + 4, 4);
+      if (length < 9 || pos + kSidecarWalHeaderBytes + length > bytes.size()) break;
+      const std::uint8_t* payload = bytes.data() + pos + kSidecarWalHeaderBytes;
+      if (epzero::crc32c(payload, length) != crc) break;
+
+      const auto op = static_cast<SidecarOp>(payload[0]);
+      std::uint64_t label = 0;
+      std::memcpy(&label, payload + 1, 8);
+      bool ok = false;
+      if (op == SidecarOp::SparseAdd && length >= 13) {
+        std::uint32_t count = 0;
+        std::memcpy(&count, payload + 9, 4);
+        const std::size_t expected = 13 + static_cast<std::size_t>(count) * (sizeof(std::uint32_t) + sizeof(float));
+        if (expected == length) {
+          std::vector<std::uint32_t> indices(count);
+          std::vector<float> values(count);
+          if (count > 0) {
+            std::memcpy(indices.data(), payload + 13, count * sizeof(std::uint32_t));
+            std::memcpy(values.data(), payload + 13 + count * sizeof(std::uint32_t), count * sizeof(float));
+          }
+          sparse_.add(label, indices.data(), values.data(), count);
+          sparse_dirty_ = true;
+          ok = true;
+        }
+      } else if (op == SidecarOp::MultiVectorAdd && length >= 17) {
+        std::uint32_t num_tokens = 0;
+        std::uint32_t dim = 0;
+        std::memcpy(&num_tokens, payload + 9, 4);
+        std::memcpy(&dim, payload + 13, 4);
+        const std::size_t floats = static_cast<std::size_t>(num_tokens) * dim;
+        const std::size_t expected = 17 + floats * sizeof(float);
+        if (expected == length && num_tokens > 0 && dim > 0) {
+          if (multivector_ && multivector_->dim() == dim) {
+            std::vector<float> tokens(floats);
+            std::memcpy(tokens.data(), payload + 17, floats * sizeof(float));
+            multivector_->add(label, tokens.data(), num_tokens);
+            mv_dirty_ = true;
+          }
+          ok = true;
+        }
+      } else if (op == SidecarOp::BinaryAdd && length >= 13) {
+        std::uint32_t dim = 0;
+        std::memcpy(&dim, payload + 9, 4);
+        const std::size_t expected = 13 + static_cast<std::size_t>(dim) * sizeof(float);
+        if (expected == length && dim > 0) {
+          if (binary_ && binary_->dim_bits() == dim) {
+            std::vector<float> vec(dim);
+            std::memcpy(vec.data(), payload + 13, dim * sizeof(float));
+            binary_->add_float(label, vec.data(), dim);
+            binary_dirty_ = true;
+          }
+          ok = true;
+        }
+      } else if (op == SidecarOp::Remove && length == 9) {
+        if (sparse_.remove(label)) sparse_dirty_ = true;
+        if (multivector_ && multivector_->remove(label)) mv_dirty_ = true;
+        if (binary_ && binary_->remove(label)) binary_dirty_ = true;
+        ok = true;
+      }
+      if (!ok) break;
+      pos += kSidecarWalHeaderBytes + length;
+      ++ops;
+    }
+
+    if (pos < bytes.size()) {
+      if (wal_sys::truncate(sidecar_wal_fd_, static_cast<wal_sys::offset_t>(pos)) != 0) {
+        wal_sys::fail("truncate " + wal_path.string());
+      }
+      wal_sys::sync_fd(sidecar_wal_fd_);
+    }
+    if (wal_sys::seek(sidecar_wal_fd_, static_cast<wal_sys::offset_t>(pos)) < 0) {
+      wal_sys::fail("seek " + wal_path.string());
+    }
+    sidecar_wal_bytes_ = pos;
+    sidecar_wal_ops_ = ops;
+  }
+
   std::uint32_t id_;
   fs::path dir_;
+  epzero::SyncMode sync_;
   std::unique_ptr<epzero::Database> db_;
   epzero::SparseIndex sparse_;
   std::unique_ptr<epzero::MultiVectorIndex> multivector_;
   std::unique_ptr<epzero::BinaryIndex> binary_;
+  int sidecar_wal_fd_ = -1;
+  std::size_t sidecar_wal_bytes_ = 0;
+  std::size_t sidecar_wal_ops_ = 0;
+  bool sparse_dirty_ = false;
+  bool mv_dirty_ = false;
+  bool binary_dirty_ = false;
   mutable std::mutex assignment_mu_;
   Assignment assignment_;
 };
@@ -456,7 +838,8 @@ class NodeService final : public pb::Node::Service {
         reply->set_snapshot(std::move(bytes));
       }
       {
-        std::shared_lock slock(s->sidecar_mu);
+        std::unique_lock slock(s->sidecar_mu);
+        if (s->has_uncheckpointed_sidecars_locked()) s->checkpoint_sidecars_locked(false);
         if (auto sp = s->export_sidecar_file("sparse.epzero"); !sp.empty()) reply->set_sparse_snapshot(std::move(sp));
         if (auto mv = s->export_sidecar_file("multivector.epzero"); !mv.empty()) reply->set_multivector_snapshot(std::move(mv));
         if (auto bn = s->export_sidecar_file("binary.epzero"); !bn.empty()) reply->set_binary_snapshot(std::move(bn));
@@ -565,6 +948,8 @@ class NodeService final : public pb::Node::Service {
     if (grpc::Status st = check_primary(*s, req->epoch()); !st.ok()) return st;
     try {
       reply->set_removed(s->db().compact(req->threads(), req->shrink_capacity()));
+      std::unique_lock slock(s->sidecar_mu);
+      s->checkpoint_sidecars_locked(/*compact_structures=*/true);
     } catch (const std::exception& e) {
       return {StatusCode::INTERNAL, e.what()};
     }
@@ -612,14 +997,26 @@ class NodeService final : public pb::Node::Service {
     {
       std::unique_lock sidecar_lock(s->sidecar_mu);
       try {
+        std::vector<std::uint8_t> wal_buf;
         for (const auto& item : req->items()) {
           if (item.indices_size() != item.values_size()) {
             return {StatusCode::INVALID_ARGUMENT, "sparse indices and values must have equal length"};
           }
+          for (float v : item.values()) {
+            if (!std::isfinite(v)) return {StatusCode::INVALID_ARGUMENT, "sparse value is not finite"};
+          }
+          encode_sidecar_sparse_add(wal_buf, item.label(), item.indices().data(), item.values().data(),
+                                    static_cast<std::size_t>(item.indices_size()));
+        }
+        s->append_sidecar_wal_locked(wal_buf, static_cast<std::size_t>(req->items_size()));
+        for (const auto& item : req->items()) {
           s->sparse().add(item.label(), item.indices().data(), item.values().data(),
                           static_cast<std::size_t>(item.indices_size()));
         }
-        s->save_sparse();
+        if (req->items_size() > 0) {
+          s->mark_sparse_dirty_locked();
+          s->maybe_checkpoint_sidecars_locked();
+        }
       } catch (const std::exception& e) {
         return {StatusCode::INVALID_ARGUMENT, e.what()};
       }
@@ -681,13 +1078,25 @@ class NodeService final : public pb::Node::Service {
       std::unique_lock sidecar_lock(s->sidecar_mu);
       const std::size_t mv_dim = s->multivector()->dim();
       try {
+        std::vector<std::uint8_t> wal_buf;
         for (const auto& item : req->items()) {
           if (item.num_tokens() == 0 || static_cast<std::size_t>(item.tokens_size()) != item.num_tokens() * mv_dim) {
             return {StatusCode::INVALID_ARGUMENT, "multivector tokens length must equal num_tokens * mv_dim"};
           }
+          for (float v : item.tokens()) {
+            if (!std::isfinite(v)) return {StatusCode::INVALID_ARGUMENT, "multivector token is not finite"};
+          }
+          encode_sidecar_mv_add(wal_buf, item.label(), item.num_tokens(), static_cast<std::uint32_t>(mv_dim),
+                                item.tokens().data());
+        }
+        s->append_sidecar_wal_locked(wal_buf, static_cast<std::size_t>(req->items_size()));
+        for (const auto& item : req->items()) {
           s->multivector()->add(item.label(), item.tokens().data(), item.num_tokens());
         }
-        s->save_multivector();
+        if (req->items_size() > 0) {
+          s->mark_multivector_dirty_locked();
+          s->maybe_checkpoint_sidecars_locked();
+        }
       } catch (const std::exception& e) {
         return {StatusCode::INVALID_ARGUMENT, e.what()};
       }
@@ -753,10 +1162,19 @@ class NodeService final : public pb::Node::Service {
     {
       std::unique_lock sidecar_lock(s->sidecar_mu);
       try {
+        std::vector<std::uint8_t> wal_buf;
+        for (std::size_t i = 0; i < n; ++i) {
+          encode_sidecar_bin_add(wal_buf, req->labels(static_cast<int>(i)), static_cast<std::uint32_t>(dim),
+                                 req->vectors().data() + i * dim);
+        }
+        s->append_sidecar_wal_locked(wal_buf, n);
         for (std::size_t i = 0; i < n; ++i) {
           s->binary().add_float(req->labels(static_cast<int>(i)), req->vectors().data() + i * dim, dim);
         }
-        s->save_binary();
+        if (n > 0) {
+          s->mark_binary_dirty_locked();
+          s->maybe_checkpoint_sidecars_locked();
+        }
       } catch (const std::exception& e) {
         return {StatusCode::INVALID_ARGUMENT, e.what()};
       }
@@ -818,16 +1236,18 @@ class NodeService final : public pb::Node::Service {
     std::uint64_t applied = 0;
     std::unique_lock sidecar_lock(s->sidecar_mu);
     try {
+      std::vector<std::uint8_t> wal_buf;
       if (req->sparse_items_size() > 0) {
         for (const auto& item : req->sparse_items()) {
           if (item.indices_size() != item.values_size()) {
             return {StatusCode::INVALID_ARGUMENT, "sparse indices and values length mismatch"};
           }
-          s->sparse().add(item.label(), item.indices().data(), item.values().data(),
-                          static_cast<std::size_t>(item.indices_size()));
-          ++applied;
+          for (float v : item.values()) {
+            if (!std::isfinite(v)) return {StatusCode::INVALID_ARGUMENT, "sparse value is not finite"};
+          }
+          encode_sidecar_sparse_add(wal_buf, item.label(), item.indices().data(), item.values().data(),
+                                    static_cast<std::size_t>(item.indices_size()));
         }
-        s->save_sparse();
       }
       if (req->multivector_items_size() > 0 && s->multivector()) {
         const std::size_t mv_dim = s->multivector()->dim();
@@ -835,10 +1255,12 @@ class NodeService final : public pb::Node::Service {
           if (item.num_tokens() == 0 || static_cast<std::size_t>(item.tokens_size()) != item.num_tokens() * mv_dim) {
             return {StatusCode::INVALID_ARGUMENT, "multivector tokens length mismatch"};
           }
-          s->multivector()->add(item.label(), item.tokens().data(), item.num_tokens());
-          ++applied;
+          for (float v : item.tokens()) {
+            if (!std::isfinite(v)) return {StatusCode::INVALID_ARGUMENT, "multivector token is not finite"};
+          }
+          encode_sidecar_mv_add(wal_buf, item.label(), item.num_tokens(), static_cast<std::uint32_t>(mv_dim),
+                                item.tokens().data());
         }
-        s->save_multivector();
       }
       if (req->binary_labels_size() > 0) {
         const std::size_t dim = config_.params.dim;
@@ -847,11 +1269,41 @@ class NodeService final : public pb::Node::Service {
           return {StatusCode::INVALID_ARGUMENT, "binary vectors length mismatch"};
         }
         for (std::size_t i = 0; i < n; ++i) {
+          encode_sidecar_bin_add(wal_buf, req->binary_labels(static_cast<int>(i)), static_cast<std::uint32_t>(dim),
+                                 req->binary_vectors().data() + i * dim);
+        }
+      }
+      const std::size_t total_ops =
+          static_cast<std::size_t>(req->sparse_items_size()) +
+          (s->multivector() ? static_cast<std::size_t>(req->multivector_items_size()) : 0) +
+          static_cast<std::size_t>(req->binary_labels_size());
+      s->append_sidecar_wal_locked(wal_buf, total_ops);
+
+      if (req->sparse_items_size() > 0) {
+        for (const auto& item : req->sparse_items()) {
+          s->sparse().add(item.label(), item.indices().data(), item.values().data(),
+                          static_cast<std::size_t>(item.indices_size()));
+          ++applied;
+        }
+        s->mark_sparse_dirty_locked();
+      }
+      if (req->multivector_items_size() > 0 && s->multivector()) {
+        for (const auto& item : req->multivector_items()) {
+          s->multivector()->add(item.label(), item.tokens().data(), item.num_tokens());
+          ++applied;
+        }
+        s->mark_multivector_dirty_locked();
+      }
+      if (req->binary_labels_size() > 0) {
+        const std::size_t dim = config_.params.dim;
+        const std::size_t n = static_cast<std::size_t>(req->binary_labels_size());
+        for (std::size_t i = 0; i < n; ++i) {
           s->binary().add_float(req->binary_labels(static_cast<int>(i)), req->binary_vectors().data() + i * dim, dim);
           ++applied;
         }
-        s->save_binary();
+        s->mark_binary_dirty_locked();
       }
+      if (applied > 0) s->maybe_checkpoint_sidecars_locked();
     } catch (const std::exception& e) {
       return {StatusCode::INTERNAL, e.what()};
     }
@@ -1011,9 +1463,20 @@ class NodeService final : public pb::Node::Service {
               s->db().apply(records);
               {
                 std::unique_lock slock(s->sidecar_mu);
-                if (!reply.sparse_snapshot().empty()) s->import_sparse_snapshot(reply.sparse_snapshot());
-                if (!reply.multivector_snapshot().empty()) s->import_multivector_snapshot(reply.multivector_snapshot());
-                if (!reply.binary_snapshot().empty()) s->import_binary_snapshot(reply.binary_snapshot());
+                bool imported_any = false;
+                if (!reply.sparse_snapshot().empty()) {
+                  s->import_sparse_snapshot(reply.sparse_snapshot());
+                  imported_any = true;
+                }
+                if (!reply.multivector_snapshot().empty()) {
+                  s->import_multivector_snapshot(reply.multivector_snapshot());
+                  imported_any = true;
+                }
+                if (!reply.binary_snapshot().empty()) {
+                  s->import_binary_snapshot(reply.binary_snapshot());
+                  imported_any = true;
+                }
+                if (imported_any) s->reset_sidecar_wal_locked();
               }
               s->force_snapshot = false;
               s->in_sync = true;

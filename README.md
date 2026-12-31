@@ -53,6 +53,7 @@ Run `epzero-collection --version` to confirm the installed edition and version. 
 | Add filters, keywords or reranking | [Python recipes](docs/python-recipes.md) |
 | Handle updates, retries and backups | [Collection deployment](docs/collection-deployment.md) |
 | Check recall on live traffic | [Recall monitoring](docs/recall-guard.md) |
+| Run a 3-node cluster locally | [Docker cluster quickstart](docs/cluster-quickstart.md) |
 | Make a first contribution | [Pick a task and run its checks](CONTRIBUTING.md) |
 
 ## Release benchmarks

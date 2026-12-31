@@ -1,0 +1,158 @@
+# 1-command local Epzero cluster:
+#   3x epzero-node (primary + replica per shard, CRC32C WAL) + etcd + epzero-router (-min-isr 1)
+#
+# Quickstart:
+#   docker compose -f deploy/docker-compose.yml up --build
+#
+# Override vector dimension or auth token:
+#   EPZERO_DIM=384 EPZERO_TOKEN=my-secret docker compose -f deploy/docker-compose.yml up --build
+
+x-node-common: &node-common
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+    target: node
+  environment:
+    EPZERO_TOKEN: ${EPZERO_TOKEN:-epzero-dev-token}
+    EPZERO_DIM: ${EPZERO_DIM:-4}
+    EPZERO_METRIC: ${EPZERO_METRIC:-cosine}
+    EPZERO_MAX: ${EPZERO_MAX:-200000}
+  healthcheck:
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/7000"]
+    interval: 3s
+    timeout: 2s
+    retries: 20
+    start_period: 3s
+  restart: unless-stopped
+
+services:
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.17
+    command:
+      - etcd
+      - --name=etcd0
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd:2379
+      - --data-dir=/etcd-data
+    volumes:
+      - etcd-data:/etcd-data
+    healthcheck:
+      test: ["CMD", "etcdctl", "--endpoints=http://127.0.0.1:2379", "endpoint", "health"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  node1:
+    <<: *node-common
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        printf '%s\n' "$$EPZERO_TOKEN" > /tmp/token
+        exec /usr/local/bin/epzero-node \
+          --listen 0.0.0.0:7000 \
+          --advertise node1:7000 \
+          --name node1 \
+          --data /var/lib/epzero/data \
+          --dim "$$EPZERO_DIM" \
+          --metric "$$EPZERO_METRIC" \
+          --max "$$EPZERO_MAX" \
+          --sync always \
+          --min-in-sync-replicas 1 \
+          --auth-token "$$EPZERO_TOKEN" \
+          --token-file /tmp/token
+    volumes:
+      - node1-data:/var/lib/epzero/data
+
+  node2:
+    <<: *node-common
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        printf '%s\n' "$$EPZERO_TOKEN" > /tmp/token
+        exec /usr/local/bin/epzero-node \
+          --listen 0.0.0.0:7000 \
+          --advertise node2:7000 \
+          --name node2 \
+          --data /var/lib/epzero/data \
+          --dim "$$EPZERO_DIM" \
+          --metric "$$EPZERO_METRIC" \
+          --max "$$EPZERO_MAX" \
+          --sync always \
+          --min-in-sync-replicas 1 \
+          --auth-token "$$EPZERO_TOKEN" \
+          --token-file /tmp/token
+    volumes:
+      - node2-data:/var/lib/epzero/data
+
+  node3:
+    <<: *node-common
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        printf '%s\n' "$$EPZERO_TOKEN" > /tmp/token
+        exec /usr/local/bin/epzero-node \
+          --listen 0.0.0.0:7000 \
+          --advertise node3:7000 \
+          --name node3 \
+          --data /var/lib/epzero/data \
+          --dim "$$EPZERO_DIM" \
+          --metric "$$EPZERO_METRIC" \
+          --max "$$EPZERO_MAX" \
+          --sync always \
+          --min-in-sync-replicas 1 \
+          --auth-token "$$EPZERO_TOKEN" \
+          --token-file /tmp/token
+    volumes:
+      - node3-data:/var/lib/epzero/data
+
+  router:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: router
+    environment:
+      EPZERO_TOKEN: ${EPZERO_TOKEN:-epzero-dev-token}
+      EPZERO_DIM: ${EPZERO_DIM:-4}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        printf '%s\n' "$$EPZERO_TOKEN" > /tmp/token
+        exec /usr/local/bin/epzero-router \
+          -listen :8080 \
+          -nodes node1=node1:7000,node2=node2:7000,node3=node3:7000 \
+          -dim "$$EPZERO_DIM" \
+          -etcd etcd:2379 \
+          -cluster local \
+          -id router-1 \
+          -min-isr 1 \
+          -token-file /tmp/token \
+          -node-auth-token-file /tmp/token
+    ports:
+      - "${EPZERO_HTTP_PORT:-8080}:8080"
+    depends_on:
+      etcd:
+        condition: service_healthy
+      node1:
+        condition: service_healthy
+      node2:
+        condition: service_healthy
+      node3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/healthz"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+      start_period: 3s
+    restart: unless-stopped
+
+volumes:
+  etcd-data:
+  node1-data:
+  node2-data:
+  node3-data:

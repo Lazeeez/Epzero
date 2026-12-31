@@ -1,0 +1,316 @@
+#include "epzero/epzero_c.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace fs = std::filesystem;
+
+struct TempDir {
+  fs::path path;
+  explicit TempDir(const char* name) {
+    path = fs::temp_directory_path() / (std::string("epzero_c_api_") + name + "_" + std::to_string(std::rand()));
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    fs::create_directories(path);
+  }
+  ~TempDir() {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+  }
+};
+
+std::vector<float> make_unit_vec(std::mt19937& rng, uint32_t dim) {
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<float> v(dim);
+  float norm = 0.0f;
+  for (uint32_t i = 0; i < dim; ++i) {
+    v[i] = dist(rng);
+    norm += v[i] * v[i];
+  }
+  norm = std::sqrt(std::max(norm, 1e-12f));
+  for (float& x : v) x /= norm;
+  return v;
+}
+
+TEST(CApiTest, VersionAndMetadata) {
+  EXPECT_EQ(epzero_c_api_version(), static_cast<uint32_t>(EPZERO_C_API_VERSION));
+  EXPECT_STREQ(epzero_version(), "1.4.0");
+  epzero_string_free(nullptr);
+  epzero_index_free(nullptr);
+  epzero_store_close(nullptr);
+}
+
+TEST(CApiTest, NullAndInvalidArgsSetLastError) {
+  EXPECT_EQ(epzero_index_create(0, EPZERO_METRIC_L2, 100, 16, 100), nullptr);
+  EXPECT_STRNE(epzero_last_error(), "");
+
+  EXPECT_EQ(epzero_index_create(8, 99, 100, 16, 100), nullptr);
+  EXPECT_STRNE(epzero_last_error(), "");
+
+  EXPECT_EQ(epzero_index_create(8, EPZERO_METRIC_L2, 0, 16, 100), nullptr);
+  EXPECT_STRNE(epzero_last_error(), "");
+
+  EXPECT_EQ(epzero_index_load(nullptr), nullptr);
+  EXPECT_STRNE(epzero_last_error(), "");
+
+  EXPECT_EQ(epzero_index_load(""), nullptr);
+  EXPECT_STRNE(epzero_last_error(), "");
+
+  EXPECT_NE(epzero_index_save(nullptr, "x"), EPZERO_OK);
+  EXPECT_STRNE(epzero_last_error(), "");
+
+  float dummy[4] = {1, 0, 0, 0};
+  uint64_t out_l[2];
+  float out_d[2];
+  size_t out_n = 0;
+
+  EXPECT_NE(epzero_index_add(nullptr, 1, dummy, 4), EPZERO_OK);
+  EXPECT_NE(epzero_index_remove(nullptr, 1), EPZERO_OK);
+  EXPECT_NE(epzero_index_search(nullptr, dummy, 4, 2, 32, out_l, out_d, &out_n), EPZERO_OK);
+  EXPECT_EQ(epzero_index_size(nullptr), 0u);
+  EXPECT_EQ(epzero_index_in_degree_stats_json(nullptr), nullptr);
+  EXPECT_NE(epzero_index_repair_tail(nullptr, 10, 64, nullptr), EPZERO_OK);
+
+  EXPECT_EQ(epzero_store_open(nullptr, 4, EPZERO_METRIC_COSINE, 64, 16, 100, EPZERO_SYNC_ALWAYS, 1), nullptr);
+  EXPECT_EQ(epzero_store_open("/tmp/nonexistent", 0, EPZERO_METRIC_COSINE, 64, 16, 100, EPZERO_SYNC_ALWAYS, 1), nullptr);
+  EXPECT_EQ(epzero_store_open("/tmp/nonexistent", 4, 42, 64, 16, 100, EPZERO_SYNC_ALWAYS, 1), nullptr);
+  EXPECT_EQ(epzero_store_open("/tmp/nonexistent", 4, EPZERO_METRIC_COSINE, 64, 16, 100, 99, 1), nullptr);
+  EXPECT_STRNE(epzero_last_error(), "");
+
+  EXPECT_NE(epzero_store_upsert(nullptr, 1, dummy, 4, "hi", "{}"), EPZERO_OK);
+  EXPECT_NE(epzero_store_remove(nullptr, 1), EPZERO_OK);
+  EXPECT_NE(epzero_store_search_dense(nullptr, dummy, 4, 2, 32, out_l, out_d, &out_n), EPZERO_OK);
+  EXPECT_NE(epzero_store_search_hybrid(nullptr, dummy, 4, "hi", 2, 32, 1.0, 1.0, 60.0, out_l, out_d, &out_n), EPZERO_OK);
+  EXPECT_NE(epzero_store_get_vector(nullptr, 1, dummy, 4), EPZERO_OK);
+  EXPECT_EQ(epzero_store_get_metadata_json(nullptr, 1), nullptr);
+  EXPECT_NE(epzero_store_live_labels(nullptr, out_l, 2, &out_n), EPZERO_OK);
+  EXPECT_EQ(epzero_store_count(nullptr), 0u);
+  EXPECT_NE(epzero_store_flush(nullptr), EPZERO_OK);
+  EXPECT_NE(epzero_store_compact(nullptr), EPZERO_OK);
+  EXPECT_EQ(epzero_store_health_json(nullptr), nullptr);
+}
+
+TEST(CApiTest, StandaloneIndexLifecycleSaveLoadStatsAndRepair) {
+  TempDir tmp("index");
+  const uint32_t dim = 16;
+  const size_t n = 200;
+
+  epzero_index_t* idx = epzero_index_create(dim, EPZERO_METRIC_COSINE, n + 16, 12, 100);
+  ASSERT_NE(idx, nullptr) << epzero_last_error();
+
+  std::mt19937 rng(12345);
+  std::vector<std::vector<float>> vecs;
+  vecs.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    vecs.push_back(make_unit_vec(rng, dim));
+    ASSERT_EQ(epzero_index_add(idx, 1000 + i, vecs[i].data(), dim), EPZERO_OK) << epzero_last_error();
+  }
+  EXPECT_EQ(epzero_index_size(idx), n);
+
+  // Dimension mismatch fails cleanly
+  EXPECT_EQ(epzero_index_add(idx, 9999, vecs[0].data(), dim - 1), EPZERO_ERR_INVALID_ARG);
+  EXPECT_STRNE(epzero_last_error(), "");
+
+  // Search finds exact self match
+  uint64_t labels[5] = {};
+  float dists[5] = {};
+  size_t count = 0;
+  ASSERT_EQ(epzero_index_search(idx, vecs[42].data(), dim, 5, 64, labels, dists, &count), EPZERO_OK);
+  ASSERT_EQ(count, 5u);
+  EXPECT_EQ(labels[0], 1042u);
+  EXPECT_NEAR(dists[0], 0.0f, 1e-4f);
+
+  // Remove + search no longer returns deleted label
+  ASSERT_EQ(epzero_index_remove(idx, 1042), EPZERO_OK);
+  EXPECT_EQ(epzero_index_size(idx), n - 1);
+  ASSERT_EQ(epzero_index_search(idx, vecs[42].data(), dim, 5, 64, labels, dists, &count), EPZERO_OK);
+  for (size_t i = 0; i < count; ++i) {
+    EXPECT_NE(labels[i], 1042u);
+  }
+
+  // In-degree stats JSON
+  char* stats_json = epzero_index_in_degree_stats_json(idx);
+  ASSERT_NE(stats_json, nullptr) << epzero_last_error();
+  std::string stats_str(stats_json);
+  epzero_string_free(stats_json);
+  EXPECT_NE(stats_str.find("\"live\":199"), std::string::npos) << stats_str;
+  EXPECT_NE(stats_str.find("\"tail_ratio\":"), std::string::npos) << stats_str;
+
+  // Tail repair
+  size_t repaired = 0;
+  ASSERT_EQ(epzero_index_repair_tail(idx, 20, 64, &repaired), EPZERO_OK) << epzero_last_error();
+  EXPECT_GT(repaired, 0u);
+  EXPECT_LE(repaired, 20u);
+
+  // Save & Load round-trip
+  const std::string save_path = (tmp.path / "idx.epzero").string();
+  ASSERT_EQ(epzero_index_save(idx, save_path.c_str()), EPZERO_OK) << epzero_last_error();
+  epzero_index_free(idx);
+
+  epzero_index_t* loaded = epzero_index_load(save_path.c_str());
+  ASSERT_NE(loaded, nullptr) << epzero_last_error();
+  EXPECT_EQ(epzero_index_size(loaded), n - 1);
+
+  ASSERT_EQ(epzero_index_search(loaded, vecs[7].data(), dim, 3, 64, labels, dists, &count), EPZERO_OK);
+  ASSERT_EQ(count, 3u);
+  EXPECT_EQ(labels[0], 1007u);
+  epzero_index_free(loaded);
+}
+
+TEST(CApiTest, DurableStoreHybridSearchMetadataWalRecoveryAndCompact) {
+  TempDir tmp("store");
+  const std::string dir = tmp.path.string();
+  const uint32_t dim = 4;
+
+  epzero_store_t* store = epzero_store_open(dir.c_str(), dim, EPZERO_METRIC_COSINE, 32, 16, 100, EPZERO_SYNC_ALWAYS, 1);
+  ASSERT_NE(store, nullptr) << epzero_last_error();
+
+  const float v1[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+  const float v2[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+  const float v3[4] = {0.0f, 0.0f, 1.0f, 0.0f};
+  const float v4[4] = {0.7f, 0.7f, 0.0f, 0.0f};
+
+  ASSERT_EQ(epzero_store_upsert(store, 10, v1, dim, "reset account password authentication", "{\"title\":\"Password\"}"),
+            EPZERO_OK) << epzero_last_error();
+  ASSERT_EQ(epzero_store_upsert(store, 20, v2, dim, "download billing invoice pdf receipt", "{\"title\":\"Invoice\"}"),
+            EPZERO_OK) << epzero_last_error();
+  ASSERT_EQ(epzero_store_upsert(store, 30, v3, dim, "track parcel shipping delivery status", "{\"title\":\"Parcel\"}"),
+            EPZERO_OK) << epzero_last_error();
+  ASSERT_EQ(epzero_store_upsert(store, 40, v4, dim, "billing password reset helper", "{\"title\":\"Both\"}"),
+            EPZERO_OK) << epzero_last_error();
+
+  // Reject NaN vector cleanly before mutating store
+  const float nan_vec[4] = {std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 0.0f};
+  EXPECT_EQ(epzero_store_upsert(store, 50, nan_vec, dim, "bad", "{}"), EPZERO_ERR_INVALID_ARG);
+  EXPECT_EQ(epzero_store_count(store), 4u);
+
+  // Dense search
+  uint64_t labels[4] = {};
+  float scores[4] = {};
+  size_t count = 0;
+  ASSERT_EQ(epzero_store_search_dense(store, v2, dim, 2, 32, labels, scores, &count), EPZERO_OK);
+  ASSERT_EQ(count, 2u);
+  EXPECT_EQ(labels[0], 20u);
+  EXPECT_NEAR(scores[0], 0.0f, 1e-4f);
+
+  // Hybrid search: vector close to v1, text asks for "invoice receipt" -> both dense & text contribute
+  ASSERT_EQ(epzero_store_search_hybrid(store, v2, dim, "invoice pdf receipt", 3, 32, 1.0, 1.5, 60.0,
+                                       labels, scores, &count),
+            EPZERO_OK) << epzero_last_error();
+  ASSERT_GE(count, 1u);
+  EXPECT_EQ(labels[0], 20u);
+  EXPECT_GT(scores[0], 0.0f);
+
+  // Keyword-only hybrid query (NULL vector)
+  ASSERT_EQ(epzero_store_search_hybrid(store, nullptr, dim, "parcel delivery", 2, 32, 1.0, 1.0, 60.0,
+                                       labels, scores, &count),
+            EPZERO_OK) << epzero_last_error();
+  ASSERT_EQ(count, 1u);
+  EXPECT_EQ(labels[0], 30u);
+
+  // Get vector & metadata round-trip
+  float got_vec[4] = {};
+  ASSERT_EQ(epzero_store_get_vector(store, 20, got_vec, dim), EPZERO_OK);
+  EXPECT_NEAR(got_vec[1], 1.0f, 1e-5f);
+  EXPECT_EQ(epzero_store_get_vector(store, 999, got_vec, dim), EPZERO_ERR_NOT_FOUND);
+
+  char* meta = epzero_store_get_metadata_json(store, 20);
+  ASSERT_NE(meta, nullptr);
+  EXPECT_STREQ(meta, "{\"title\":\"Invoice\"}");
+  epzero_string_free(meta);
+  EXPECT_EQ(epzero_store_get_metadata_json(store, 999), nullptr);
+
+  // Live labels
+  uint64_t live[8] = {};
+  size_t live_n = 0;
+  ASSERT_EQ(epzero_store_live_labels(store, live, 8, &live_n), EPZERO_OK);
+  ASSERT_EQ(live_n, 4u);
+  std::sort(live, live + live_n);
+  EXPECT_EQ(live[0], 10u);
+  EXPECT_EQ(live[1], 20u);
+  EXPECT_EQ(live[2], 30u);
+  EXPECT_EQ(live[3], 40u);
+
+  // Update metadata + remove one doc + flush
+  ASSERT_EQ(epzero_store_upsert(store, 10, v1, dim, "reset password v2", "{\"title\":\"PasswordV2\"}"), EPZERO_OK);
+  ASSERT_EQ(epzero_store_remove(store, 30), EPZERO_OK);
+  ASSERT_EQ(epzero_store_flush(store), EPZERO_OK);
+  EXPECT_EQ(epzero_store_count(store), 3u);
+
+  // Health JSON
+  char* health = epzero_store_health_json(store);
+  ASSERT_NE(health, nullptr) << epzero_last_error();
+  std::string health_str(health);
+  epzero_string_free(health);
+  EXPECT_NE(health_str.find("\"live\":3"), std::string::npos) << health_str;
+  EXPECT_NE(health_str.find("\"enable_text\":true"), std::string::npos) << health_str;
+  EXPECT_NE(health_str.find("\"in_degree\":"), std::string::npos) << health_str;
+
+  // Close without compacting, then simulate torn tail bytes appended to c_docs.wal & wal.log
+  epzero_store_close(store);
+  {
+    std::ofstream wal_docs(tmp.path / "c_docs.wal", std::ios::binary | std::ios::app);
+    const char garbage[7] = {'\x7f', '\x00', '\x00', '\x00', '\xde', '\xad', '\xbe'};
+    wal_docs.write(garbage, sizeof(garbage));
+  }
+  {
+    std::ofstream wal_vec(tmp.path / "wal.log", std::ios::binary | std::ios::app);
+    const char garbage[5] = {'\x10', '\x00', '\x00', '\x00', '\xaa'};
+    wal_vec.write(garbage, sizeof(garbage));
+  }
+
+  // Reopen: WAL recovery must restore exact live state and truncate torn tails
+  store = epzero_store_open(dir.c_str(), dim, EPZERO_METRIC_COSINE, 32, 16, 100, EPZERO_SYNC_BATCH, 1);
+  ASSERT_NE(store, nullptr) << epzero_last_error();
+  EXPECT_EQ(epzero_store_count(store), 3u);
+  EXPECT_EQ(epzero_store_get_metadata_json(store, 30), nullptr);
+
+  meta = epzero_store_get_metadata_json(store, 10);
+  ASSERT_NE(meta, nullptr);
+  EXPECT_STREQ(meta, "{\"title\":\"PasswordV2\"}");
+  epzero_string_free(meta);
+
+  ASSERT_EQ(epzero_store_search_hybrid(store, v1, dim, "password v2", 2, 32, 1.0, 1.0, 60.0,
+                                       labels, scores, &count),
+            EPZERO_OK);
+  ASSERT_GE(count, 1u);
+  EXPECT_EQ(labels[0], 10u);
+
+  // Compact: snapshots c_docs.snap, truncates c_docs.wal, reclaims tombstones
+  ASSERT_EQ(epzero_store_compact(store), EPZERO_OK) << epzero_last_error();
+  EXPECT_TRUE(fs::exists(tmp.path / "c_docs.snap"));
+  EXPECT_EQ(fs::file_size(tmp.path / "c_docs.wal"), 0u);
+  epzero_store_close(store);
+
+  // Reopen from compacted snapshots
+  store = epzero_store_open(dir.c_str(), dim, EPZERO_METRIC_COSINE, 32, 16, 100, EPZERO_SYNC_NONE, 1);
+  ASSERT_NE(store, nullptr) << epzero_last_error();
+  EXPECT_EQ(epzero_store_count(store), 3u);
+  meta = epzero_store_get_metadata_json(store, 40);
+  ASSERT_NE(meta, nullptr);
+  EXPECT_STREQ(meta, "{\"title\":\"Both\"}");
+  epzero_string_free(meta);
+
+  // Hybrid search still works after snapshot reload
+  ASSERT_EQ(epzero_store_search_hybrid(store, v2, dim, "invoice receipt", 2, 32, 1.0, 1.0, 60.0,
+                                       labels, scores, &count),
+            EPZERO_OK);
+  ASSERT_GE(count, 1u);
+  EXPECT_EQ(labels[0], 20u);
+
+  epzero_store_close(store);
+}
+
+}  // namespace

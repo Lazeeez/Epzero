@@ -267,3 +267,140 @@ func TestClusterFailoverAndRecovery(t *testing.T) {
 	})
 	t.Logf("events:\n%v", r.View().Events)
 }
+
+func TestSidecarWalCrashRecoveryAndCompact(t *testing.T) {
+	bin := os.Getenv("EPZERO_NODE_BIN")
+	if bin == "" {
+		t.Skip("set EPZERO_NODE_BIN to the epzero-node binary")
+	}
+	base := t.TempDir()
+	tokenFile := filepath.Join(base, "token")
+	os.WriteFile(tokenFile, []byte("test-token\n"), 0o600)
+
+	procs := make([]*proc, 3)
+	var nodes []NodeConfig
+	for i := range procs {
+		p := &proc{name: fmt.Sprintf("node%d", i+1), addr: fmt.Sprintf("127.0.0.1:%d", freePort(t)),
+			dir: filepath.Join(base, fmt.Sprintf("node%d", i+1))}
+		p.start(t, bin, tokenFile)
+		defer p.kill()
+		procs[i] = p
+		nodes = append(nodes, NodeConfig{Name: p.name, Addr: p.addr})
+	}
+
+	r, err := New(Config{Nodes: nodes, Dim: dim, Token: "test-token", StatePath: filepath.Join(base, "router.json"),
+		HealthInterval: 200 * time.Millisecond, Logger: slog.New(slog.NewTextHandler(os.Stderr, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.Run(ctx)
+	waitFor(t, "all replicas in sync", 20*time.Second, func() bool {
+		for _, s := range r.View().Shards {
+			if !s.ReplicaInSync {
+				return false
+			}
+		}
+		return true
+	})
+
+	// Upsert sparse and binary items across all shards; verify sidecars.wal records them.
+	sparseItems := []SparseItem{
+		{Label: 101, Indices: []uint32{1, 5, 9}, Values: []float32{2.0, 1.0, 0.5}},
+		{Label: 102, Indices: []uint32{2, 6, 10}, Values: []float32{1.5, 3.0, 0.5}},
+		{Label: 103, Indices: []uint32{3, 7, 11}, Values: []float32{1.0, 1.0, 4.0}},
+	}
+	if res, err := r.UpsertSparse(ctx, sparseItems); err != nil || !res.Replicated {
+		t.Fatalf("UpsertSparse: res=%+v err=%v", res, err)
+	}
+
+	binVecs := randomVectors(3, 99)
+	flatBin := make([]float32, 0, 3*dim)
+	for _, v := range binVecs {
+		flatBin = append(flatBin, v...)
+	}
+	if res, err := r.UpsertBinary(ctx, []uint64{101, 102, 103}, flatBin); err != nil || !res.Replicated {
+		t.Fatalf("UpsertBinary: res=%+v err=%v", res, err)
+	}
+
+	// Confirm sidecars.wal is non-empty on disk (append-only WAL active, not full snapshot rewrite).
+	walFiles, _ := filepath.Glob(filepath.Join(base, "node*", "shard-*", "sidecars.wal"))
+	nonEmptyWals := 0
+	for _, f := range walFiles {
+		if info, err := os.Stat(f); err == nil && info.Size() > 0 {
+			nonEmptyWals++
+		}
+	}
+	if nonEmptyWals == 0 {
+		t.Fatalf("expected non-empty sidecars.wal files after sidecar writes, found %v", walFiles)
+	}
+
+	// Crash node2 with SIGKILL, verify failover + search survives, then restart node2 to replay sidecars.wal.
+	procs[1].kill()
+	waitFor(t, "node2 down and failed over", 10*time.Second, func() bool {
+		if r.isUp("node2") {
+			return false
+		}
+		for _, s := range r.View().Shards {
+			if s.Primary == "node2" {
+				return false
+			}
+		}
+		return true
+	})
+
+	spRes, err := r.SearchSparse(ctx, []uint32{3, 7, 11}, []float32{1.0, 1.0, 4.0}, 3, nil)
+	if err != nil || len(spRes.Hits) == 0 || spRes.Hits[0].Label != 103 {
+		t.Fatalf("SearchSparse during outage: res=%+v err=%v", spRes, err)
+	}
+	binRes, err := r.SearchBinary(ctx, binVecs[1], 3, 64, nil)
+	if err != nil || len(binRes.Hits) == 0 || binRes.Hits[0].Label != 102 {
+		t.Fatalf("SearchBinary during outage: res=%+v err=%v", binRes, err)
+	}
+
+	// Append torn garbage to node2's sidecars.wal before restarting it to verify torn-tail recovery.
+	node2Wals, _ := filepath.Glob(filepath.Join(procs[1].dir, "shard-*", "sidecars.wal"))
+	for _, wf := range node2Wals {
+		f, err := os.OpenFile(wf, os.O_WRONLY|os.O_APPEND, 0o644)
+		if err == nil {
+			f.Write([]byte{0x7f, 0x00, 0x00, 0x00, 0xde, 0xad})
+			f.Close()
+		}
+	}
+
+	procs[1].start(t, bin, tokenFile)
+	waitFor(t, "node2 rejoined and replicas in sync", 30*time.Second, func() bool {
+		if !r.isUp("node2") {
+			return false
+		}
+		for _, s := range r.View().Shards {
+			if !s.ReplicaInSync {
+				return false
+			}
+		}
+		return true
+	})
+
+	// Remove label 103 (logs SIDECAR_REMOVE) and compact all shards (checkpoints snapshots + truncates sidecars.wal).
+	if _, err := r.Remove(ctx, 103); err != nil {
+		t.Fatalf("Remove 103: %v", err)
+	}
+	if _, err := r.Compact(ctx, -1, 0, false); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+
+	spRes, err = r.SearchSparse(ctx, []uint32{3, 7, 11}, []float32{1.0, 1.0, 4.0}, 3, nil)
+	if err != nil {
+		t.Fatalf("SearchSparse after remove+compact: %v", err)
+	}
+	for _, h := range spRes.Hits {
+		if h.Label == 103 {
+			t.Fatalf("label 103 still present in sparse index after remove+compact")
+		}
+	}
+	spRes, err = r.SearchSparse(ctx, []uint32{2, 6, 10}, []float32{1.5, 3.0, 0.5}, 3, nil)
+	if err != nil || len(spRes.Hits) == 0 || spRes.Hits[0].Label != 102 {
+		t.Fatalf("SearchSparse for 102 after compact: res=%+v err=%v", spRes, err)
+	}
+}

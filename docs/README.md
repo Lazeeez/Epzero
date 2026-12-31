@@ -19,7 +19,7 @@
 | Work from a terminal | [Build and query a local collection](python-recipes.md#local-collection-command) |
 | Prepare for production | [Known limitations](limitations.md) and [deployment, backups and upgrades](collection-deployment.md) |
 | Understand what survives a restart | [File formats and recovery](file-format.md) |
-| Understand distributed reads | [Cluster consistency](consistency.md) |
+| Understand distributed reads | [Cluster consistency](consistency.md) and [Docker cluster quickstart](cluster-quickstart.md) |
 | Track search quality as data changes | [Recall monitoring](recall-guard.md) |
 | Compare throughput and accuracy | [Measurement guide](performance.md), [results](scoreboard.md) and [verification commands](../BENCHMARKS.md) |
 | Check compatibility before upgrading | [Python support contract](python-1.0-contract.md) |
