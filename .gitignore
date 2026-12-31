@@ -62,3 +62,9 @@ build-ab/
 
 # Local profiling outputs must pass review before publication.
 /bench/results/
+
+# Native bindings build artifacts
+bindings/rust/target/
+bindings/csharp/**/bin/
+bindings/csharp/**/obj/
+*.nupkg

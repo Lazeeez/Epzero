@@ -9,6 +9,7 @@ on:
       - "engine/include/epzero/epzero_c.h"
       - "engine/src/epzero_c.cpp"
       - "bindings/**"
+      - "extensions/**"
       - "deploy/**"
       - ".github/workflows/c-api-release.yml"
   pull_request:
@@ -16,6 +17,7 @@ on:
       - "engine/include/epzero/epzero_c.h"
       - "engine/src/epzero_c.cpp"
       - "bindings/**"
+      - "extensions/**"
       - "deploy/**"
 
 permissions:
@@ -44,12 +46,15 @@ jobs:
         run: brew install ninja
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
-      - name: Build epzero_c and run C API tests
+      - name: Build epzero_c, sqlite_epzero, and run C API tests
         shell: bash
         run: |
-          cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DEPZERO_BUILD_NODE=OFF -DEPZERO_BUILD_BENCH=OFF -DEPZERO_BUILD_C_API=ON
-          cmake --build build --target epzero_c epzero_tests
+          cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DEPZERO_BUILD_NODE=OFF -DEPZERO_BUILD_BENCH=OFF -DEPZERO_BUILD_C_API=ON -DEPZERO_BUILD_SQLITE_EXT=ON
+          cmake --build build --target epzero_c sqlite_epzero epzero_tests
           ctest --test-dir build -R CApiTest --output-on-failure
+      - name: Test sqlite-epzero extension (Linux)
+        if: runner.os == 'Linux'
+        run: python3 extensions/sqlite/test_sqlite_epzero.py build/libsqlite_epzero.so
       - name: Test Go cgo bindings (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -60,6 +65,13 @@ jobs:
         run: |
           EPZERO_LIB_DIR="${{ github.workspace }}/build" \
             cargo test --manifest-path bindings/rust/Cargo.toml
+      - name: Test & pack C# Epzero.Native (.NET 8 on Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:EPZERO_C_LIB = "${{ github.workspace }}\build\epzero_c.dll"
+          dotnet test bindings/csharp/Epzero.Native.Tests/Epzero.Native.Tests.csproj -c Release
+          dotnet pack bindings/csharp/Epzero.Native/Epzero.Native.csproj -c Release -o dist/nuget
       - name: Package libepzero_c artifact
         shell: bash
         run: |
@@ -67,6 +79,9 @@ jobs:
           cp engine/include/epzero/epzero_c.h dist/include/epzero/
           cp build/${{ matrix.lib }} dist/lib/
           if [ -f build/epzero_c.lib ]; then cp build/epzero_c.lib dist/lib/; fi
+          for ext in build/libsqlite_epzero.so build/libsqlite_epzero.dylib build/sqlite_epzero.dll; do
+            if [ -f "$ext" ]; then cp "$ext" dist/lib/; fi
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: epzero_c-${{ matrix.target }}

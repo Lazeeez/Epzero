@@ -70,6 +70,15 @@ extern "C" {
         text_utf8: *const c_char,
         metadata_json_utf8: *const c_char,
     ) -> c_int;
+    fn epzero_store_upsert_batch(
+        store: *mut EpzeroStore,
+        count: usize,
+        labels: *const u64,
+        vectors: *const c_float,
+        dim: u32,
+        texts_utf8: *const *const c_char,
+        metadatas_json_utf8: *const *const c_char,
+    ) -> c_int;
     fn epzero_store_remove(store: *mut EpzeroStore, label: u64) -> c_int;
     fn epzero_store_search_dense(
         store: *mut EpzeroStore,
@@ -335,6 +344,96 @@ impl Store {
         if rc != 0 { Err(last_error(rc)) } else { Ok(()) }
     }
 
+    pub fn upsert_batch(
+        &mut self,
+        labels: &[u64],
+        vectors: &[f32],
+        dim: u32,
+        texts: Option<&[Option<&str>]>,
+        metadatas_json: Option<&[Option<&str>]>,
+    ) -> Result<(), EpzeroError> {
+        let count = labels.len();
+        if count == 0 {
+            return Ok(());
+        }
+        if dim == 0 || vectors.len() != count * (dim as usize) {
+            return Err(EpzeroError {
+                code: -1,
+                message: "vectors slice length must equal labels.len() * dim".into(),
+            });
+        }
+        let mut owned_texts: Vec<Option<CString>> = Vec::new();
+        let mut text_ptrs: Vec<*const c_char> = Vec::new();
+        let texts_ptr = if let Some(ts) = texts {
+            if ts.len() != count {
+                return Err(EpzeroError { code: -1, message: "texts length must equal labels.len()".into() });
+            }
+            owned_texts.reserve(count);
+            text_ptrs.reserve(count);
+            for t in ts {
+                match t {
+                    Some(s) => {
+                        let cs = CString::new(*s).map_err(|_| EpzeroError {
+                            code: -1,
+                            message: "text contains interior NUL".into(),
+                        })?;
+                        text_ptrs.push(cs.as_ptr());
+                        owned_texts.push(Some(cs));
+                    }
+                    None => {
+                        text_ptrs.push(ptr::null());
+                        owned_texts.push(None);
+                    }
+                }
+            }
+            text_ptrs.as_ptr()
+        } else {
+            ptr::null()
+        };
+
+        let mut owned_metas: Vec<Option<CString>> = Vec::new();
+        let mut meta_ptrs: Vec<*const c_char> = Vec::new();
+        let metas_ptr = if let Some(ms) = metadatas_json {
+            if ms.len() != count {
+                return Err(EpzeroError { code: -1, message: "metadatas_json length must equal labels.len()".into() });
+            }
+            owned_metas.reserve(count);
+            meta_ptrs.reserve(count);
+            for m in ms {
+                match m {
+                    Some(s) => {
+                        let cs = CString::new(*s).map_err(|_| EpzeroError {
+                            code: -1,
+                            message: "metadata contains interior NUL".into(),
+                        })?;
+                        meta_ptrs.push(cs.as_ptr());
+                        owned_metas.push(Some(cs));
+                    }
+                    None => {
+                        meta_ptrs.push(ptr::null());
+                        owned_metas.push(None);
+                    }
+                }
+            }
+            meta_ptrs.as_ptr()
+        } else {
+            ptr::null()
+        };
+
+        let rc = unsafe {
+            epzero_store_upsert_batch(
+                self.ptr,
+                count,
+                labels.as_ptr(),
+                vectors.as_ptr(),
+                dim,
+                texts_ptr,
+                metas_ptr,
+            )
+        };
+        if rc != 0 { Err(last_error(rc)) } else { Ok(()) }
+    }
+
     pub fn remove(&mut self, label: u64) -> Result<(), EpzeroError> {
         let rc = unsafe { epzero_store_remove(self.ptr, label) };
         if rc != 0 { Err(last_error(rc)) } else { Ok(()) }
@@ -473,6 +572,18 @@ mod tests {
                 .unwrap();
             assert_eq!(hits[0].label, 1);
             assert_eq!(store.metadata_json(1).unwrap(), r#"{"lang":"rust"}"#);
+
+            store
+                .upsert_batch(
+                    &[3, 4],
+                    &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    4,
+                    Some(&[Some("batch doc three"), Some("batch doc four")]),
+                    Some(&[Some(r#"{"batch":true}"#), None]),
+                )
+                .unwrap();
+            assert_eq!(store.len(), 4);
+            assert_eq!(store.metadata_json(3).unwrap(), r#"{"batch":true}"#);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -54,7 +54,7 @@ Run `epzero-collection --version` to confirm the installed edition and version. 
 | Handle updates, retries and backups | [Collection deployment](docs/collection-deployment.md) |
 | Check recall on live traffic | [Recall monitoring](docs/recall-guard.md) |
 | Run a 3-node cluster locally | [Docker cluster quickstart](docs/cluster-quickstart.md) (`deploy/prometheus.yml`, `deploy/grafana-dashboard.json`) |
-| Embed from C, C#, Go, or Rust | [C11 ABI (`epzero_c.h`)](engine/include/epzero/epzero_c.h) · [Go (`bindings/go`)](bindings/go/epzero.go) · [Rust (`bindings/rust`)](bindings/rust/src/lib.rs) |
+| Embed from C, C#, Go, Rust, or SQLite | [C11 ABI (`epzero_c.h`)](engine/include/epzero/epzero_c.h) · [C# (`Epzero.Native`)](bindings/csharp/Epzero.Native/README.md) · [Go (`bindings/go`)](bindings/go/epzero.go) · [Rust (`bindings/rust`)](bindings/rust/README.md) · [SQLite (`sqlite-epzero`)](extensions/sqlite/README.md) |
 | Make a first contribution | [Pick a task and run its checks](CONTRIBUTING.md) |
 
 ## Release benchmarks

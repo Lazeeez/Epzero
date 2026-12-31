@@ -75,6 +75,44 @@
   const now = $derived(snap ? Date.now() : 0);
 
   const pct = (x: number, digits = 1) => `${(x * 100).toFixed(digits)}%`;
+
+  // Live Prometheus /metrics exposition generated from the real Go WASM router snapshot.
+  let showMetrics = $state(false);
+  let copiedMetrics = $state(false);
+  const promMetrics = $derived.by(() => {
+    const lines = [
+      "# HELP epzero_router_qps Live search throughput (queries/sec, 10s window)",
+      "# TYPE epzero_router_qps gauge",
+      `epzero_router_qps ${qps.toFixed(2)}`,
+      "# HELP epzero_router_latency_ms Search latency quantiles in milliseconds",
+      "# TYPE epzero_router_latency_ms summary",
+      `epzero_router_latency_ms{quantile="0.50"} ${p50.toFixed(2)}`,
+      `epzero_router_latency_ms{quantile="0.99"} ${p99.toFixed(2)}`,
+      "# HELP epzero_router_exact_recall_ratio Share of complete queries matching exact top-10",
+      "# TYPE epzero_router_exact_recall_ratio gauge",
+      `epzero_router_exact_recall_ratio ${exact === null ? "0.0000" : exact.toFixed(4)}`,
+      "# HELP epzero_router_incomplete_ratio Share of searches missing a shard or failing",
+      "# TYPE epzero_router_incomplete_ratio gauge",
+      `epzero_router_incomplete_ratio ${partial.toFixed(4)}`,
+      "# HELP epzero_router_failovers_total Shard primary failovers observed in session",
+      "# TYPE epzero_router_failovers_total counter",
+      `epzero_router_failovers_total ${failovers}`,
+      "# HELP epzero_node_up Node health state (1=up, 0=down)",
+      "# TYPE epzero_node_up gauge",
+      ...nodes.map((n) => `epzero_node_up{node="${n.name}",slow_ms="${n.slow_ms}"} ${n.up ? 1 : 0}`),
+    ];
+    return lines.join("\n");
+  });
+
+  async function copyPromMetrics() {
+    try {
+      await navigator.clipboard.writeText(promMetrics);
+      copiedMetrics = true;
+      setTimeout(() => (copiedMetrics = false), 1600);
+    } catch {
+      copiedMetrics = false;
+    }
+  }
 </script>
 
 <div class="cluster">
@@ -203,6 +241,28 @@
       {:else}
         <p class="empty">Nothing yet: kill a node to see the router fail its shards over.</p>
       {/if}
+
+      <div class="prom-box">
+        <div class="prom-head">
+          <button class="btn btn-ghost small" type="button" aria-expanded={showMetrics} onclick={() => (showMetrics = !showMetrics)}>
+            {showMetrics ? "Hide live /metrics" : "Inspect live Prometheus /metrics"}
+          </button>
+          {#if showMetrics}
+            <button class="btn btn-ghost small" type="button" onclick={copyPromMetrics}>
+              {copiedMetrics ? "Copied ✓" : "Copy scrape"}
+            </button>
+          {/if}
+        </div>
+        {#if showMetrics}
+          <pre class="prom-pre" aria-label="Live Prometheus metrics scrape"><code>{promMetrics}</code></pre>
+          <p class="prom-foot">
+            Same exposition format served by <code>epzero-router /metrics</code>. Ready-to-run configs:{" "}
+            <a href="https://github.com/Lazeeez/Epzero/blob/main/deploy/prometheus.yml" target="_blank" rel="noopener">prometheus.yml</a>{" "}
+            ·{" "}
+            <a href="https://github.com/Lazeeez/Epzero/blob/main/deploy/grafana-dashboard.json" target="_blank" rel="noopener">grafana-dashboard.json</a>
+          </p>
+        {/if}
+      </div>
     </div>
 
     <div class="card panel how" use:reveal use:spotlight>
@@ -468,6 +528,46 @@
     margin: 0;
     color: var(--muted);
     font-size: 13px;
+  }
+  .prom-box {
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+    display: grid;
+    gap: 12px;
+  }
+  .prom-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .prom-pre {
+    margin: 0;
+    padding: 14px 16px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+    color: var(--text);
+    font: 12px/1.6 var(--mono);
+    overflow-x: auto;
+    max-height: 240px;
+  }
+  .prom-pre code {
+    background: none;
+    border: 0;
+    padding: 0;
+    font: inherit;
+    color: inherit;
+  }
+  .prom-foot {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--muted);
+  }
+  .prom-foot a {
+    color: var(--accent-strong);
   }
   .how ul {
     display: grid;
