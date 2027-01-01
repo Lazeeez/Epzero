@@ -11,9 +11,9 @@ import tempfile
 from pathlib import Path
 
 if __package__:
-    from .transactional_sync import SCHEMA, ProjectionBusy, drain, install, progress, search_committed
+    from .transactional_sync import SCHEMA, ProjectionBusy, drain, install, load_epzero, progress, search_committed
 else:
-    from transactional_sync import SCHEMA, ProjectionBusy, drain, install, progress, search_committed
+    from transactional_sync import SCHEMA, ProjectionBusy, drain, install, load_epzero, progress, search_committed
 
 
 def check_transactions(conn: sqlite3.Connection) -> None:
@@ -56,9 +56,7 @@ def check_concurrent_edits(ext_path: str, tmp: str, journal: str) -> None:
     writer = sqlite3.connect(database, timeout=0)
     try:
         conn.execute(f"PRAGMA journal_mode={journal}")
-        conn.enable_load_extension(True)
-        conn.load_extension(ext_path)
-        conn.enable_load_extension(False)
+        load_epzero(conn, ext_path)
         conn.execute("SELECT epzero_open('docs', ?, 4, 'cosine', 1)", (store,))
         conn.execute("CREATE TABLE documents (id INTEGER PRIMARY KEY, embedding TEXT NOT NULL, body TEXT NOT NULL)")
         conn.executemany("INSERT INTO documents VALUES (?, '[1,0,0,0]', 'old')", [(1,), (2,), (3,)])
@@ -142,8 +140,7 @@ def check_ack_crash(ext_path: str, tmp: str) -> None:
                             "--stop-before-ack", database, store], timeout=30)
     assert child.returncode == 73
     assert progress(reader) == (2, 0, 2)
-    conn.enable_load_extension(True)
-    conn.load_extension(ext_path)
+    load_epzero(conn, ext_path)
     assert conn.execute("SELECT epzero_open('docs', ?, 4, 'cosine', 1)", (store,)).fetchone()[0] == 1
     conn.execute("UPDATE documents SET body = 'revised' WHERE id = 1")
     assert progress(reader) == (2, 0, 2)
@@ -164,8 +161,7 @@ def main() -> None:
     ext_path = str(Path(sys.argv[1]).resolve())
     if sys.argv[2:3] == ["--stop-before-ack"]:
         conn = sqlite3.connect(sys.argv[3])
-        conn.enable_load_extension(True)
-        conn.load_extension(ext_path)
+        load_epzero(conn, ext_path)
         conn.execute("SELECT epzero_open('docs', ?, 4, 'cosine', 1)", (sys.argv[4],))
         conn.set_trace_callback(lambda sql: os._exit(73) if sql.startswith("DELETE FROM pending_vectors") else None)
         drain(conn, limit=1)
@@ -177,8 +173,13 @@ def main() -> None:
         check_ack_crash(ext_path, tmp)
         store_dir = str(Path(tmp) / "store")
         conn = sqlite3.connect(":memory:")
-        conn.enable_load_extension(True)
-        conn.load_extension(ext_path)
+        load_epzero(conn, ext_path)
+        try:
+            conn.execute("SELECT load_extension(?)", (ext_path,))
+        except sqlite3.OperationalError as exc:
+            assert "not authorized" in str(exc), exc
+        else:
+            raise AssertionError("extension loading was left enabled")
 
         ver = conn.execute("SELECT epzero_version()").fetchone()[0]
         assert ver == "1.4.1", f"unexpected version: {ver}"
@@ -237,8 +238,7 @@ def main() -> None:
 
         # Reopen in a fresh connection to verify crash-safe persistence
         conn2 = sqlite3.connect(":memory:")
-        conn2.enable_load_extension(True)
-        conn2.load_extension(ext_path)
+        load_epzero(conn2, ext_path)
         reopened = conn2.execute("SELECT epzero_open('docs', ?, 4, 'cosine', 1)", (store_dir,)).fetchone()[0]
         assert reopened == 2, f"expected 2 persisted docs after reopen, got {reopened}"
         conn2.close()

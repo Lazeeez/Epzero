@@ -49,21 +49,15 @@ jobs:
       - name: Build epzero_c, sqlite_epzero, and run C API tests
         shell: bash
         run: |
-          cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DEPZERO_BUILD_NODE=OFF -DEPZERO_BUILD_BENCH=OFF -DEPZERO_BUILD_C_API=ON -DEPZERO_BUILD_SQLITE_EXT=ON
+          # The packaged extension must never fall back to the runner's build tree.
+          rpath=()
+          case "$RUNNER_OS" in
+            Linux) rpath=(-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN') ;;
+            macOS) rpath=(-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH=@loader_path) ;;
+          esac
+          cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "${rpath[@]}" -DEPZERO_BUILD_NODE=OFF -DEPZERO_BUILD_BENCH=OFF -DEPZERO_BUILD_C_API=ON -DEPZERO_BUILD_SQLITE_EXT=ON
           cmake --build build --target epzero_c sqlite_epzero epzero_tests
           ctest --test-dir build -R CApiTest --output-on-failure
-      - name: Test Go cgo bindings (Linux)
-        if: runner.os == 'Linux'
-        env:
-          EPZERO_SQLITE_EXT: ${{ github.workspace }}/build/libsqlite_epzero.so
-        run: |
-          CGO_LDFLAGS="-L${{ github.workspace }}/build -Wl,-rpath,${{ github.workspace }}/build -lepzero_c" \
-            go test -C bindings/go -race -v ./...
-      - name: Test Rust bindings (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          EPZERO_LIB_DIR="${{ github.workspace }}/build" \
-            cargo test --manifest-path bindings/rust/Cargo.toml
       - name: Test & pack C# Epzero.Native (.NET 8 on Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -77,7 +71,13 @@ jobs:
           mkdir -p dist/include/epzero dist/lib dist/sqlite
           cp extensions/sqlite/{transactional_sync.py,test_sqlite_epzero.py,README.md} dist/sqlite/
           cp engine/include/epzero/epzero_c.h dist/include/epzero/
-          cp build/${{ matrix.lib }} dist/lib/
+          # Archives need both the linker's name and the loader's ABI name.
+          # Materialize symlinks so both survive artifact upload and extraction.
+          cp -L build/${{ matrix.lib }} dist/lib/
+          case "$RUNNER_OS" in
+            Linux) cp -L build/libepzero_c.so.1 dist/lib/ ;;
+            macOS) cp -L build/libepzero_c.1.dylib dist/lib/ ;;
+          esac
           if [ -f build/epzero_c.lib ]; then cp build/epzero_c.lib dist/lib/; fi
           for ext in build/libsqlite_epzero.so build/libsqlite_epzero.dylib build/sqlite_epzero.dll; do
             if [ -f "$ext" ]; then cp "$ext" dist/lib/; fi
@@ -88,13 +88,22 @@ jobs:
         run: |
           case "$RUNNER_OS" in
             Linux) python3 -B sqlite/test_sqlite_epzero.py lib/libsqlite_epzero.so ;;
-            Windows) PATH="$PWD/lib:$PATH" python -B sqlite/test_sqlite_epzero.py lib/sqlite_epzero.dll ;;
+            Windows) python -B sqlite/test_sqlite_epzero.py lib/sqlite_epzero.dll ;;
             macOS)
               # The system Python can omit support for loadable SQLite extensions.
               brew install python@3.12
               "$(brew --prefix python@3.12)/bin/python3.12" -B sqlite/test_sqlite_epzero.py lib/libsqlite_epzero.dylib
               ;;
           esac
+      - name: Test Go and Rust with packaged libraries (Linux)
+        if: runner.os == 'Linux'
+        env:
+          EPZERO_SQLITE_EXT: ${{ github.workspace }}/dist/lib/libsqlite_epzero.so
+          EPZERO_LIB_DIR: ${{ github.workspace }}/dist/lib
+        run: |
+          CGO_LDFLAGS="-L$EPZERO_LIB_DIR -Wl,-rpath,$EPZERO_LIB_DIR" \
+            go test -C bindings/go -race -v ./...
+          cargo test --manifest-path bindings/rust/Cargo.toml
       - uses: actions/upload-artifact@v4
         with:
           name: epzero_c-${{ matrix.target }}

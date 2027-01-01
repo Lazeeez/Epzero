@@ -12,18 +12,19 @@ For rollback-safe edits, use the [Python projection helper](transactional_sync.p
 with one consumer and a dedicated persistent index. The helper and its test
 are included in the `sqlite/` directory of C API builds from this revision.
 Put that directory on the Python import path. Use a SQLite build with
-extension loading enabled. On Windows put the bundle's `lib` directory on PATH.
+extension loading support. Keep the native libraries together in `lib/`.
+On Linux and macOS retain both the unversioned and versioned libraries
+(`libepzero_c.so.1` or `libepzero_c.1.dylib`). On Windows, `load_epzero`
+loads the adjacent `epzero_c.dll` without changing
+`PATH`. Only pass a trusted extension path. The helper disables extension
+loading after initialization.
 
 ```python
 import sqlite3
-from transactional_sync import install, search_committed
+from transactional_sync import install, load_epzero, search_committed
 
 conn = sqlite3.connect("documents.sqlite")
-conn.enable_load_extension(True)
-try:
-    conn.load_extension("./lib/libsqlite_epzero.so")  # Linux bundle
-finally:
-    conn.enable_load_extension(False)
+load_epzero(conn, "./lib/libsqlite_epzero.so")  # Linux. Use sqlite_epzero.dll on Windows.
 conn.execute("SELECT epzero_open('docs', './docs-index', 4, 'cosine', 1)")
 install(conn)
 with conn:

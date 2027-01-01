@@ -1,7 +1,25 @@
 """Single-consumer projection of committed SQLite documents into a 'docs' store."""
 
 import json
+import os
 import sqlite3
+from pathlib import Path
+
+
+def load_epzero(conn: sqlite3.Connection, extension: str) -> None:
+    """Load a trusted sqlite_epzero bundle and leave extension loading disabled."""
+    path = Path(extension).resolve(strict=True)
+    if os.name == "nt":
+        import ctypes
+
+        # Store Python may ignore PATH when SQLite resolves DLL dependencies.
+        # Keep the adjacent C runtime loaded until SQLite owns its reference.
+        _runtime = ctypes.WinDLL(str(path.with_name("epzero_c.dll")))
+    conn.enable_load_extension(True)
+    try:
+        conn.load_extension(str(path))
+    finally:
+        conn.enable_load_extension(False)
 
 
 SCHEMA = """
