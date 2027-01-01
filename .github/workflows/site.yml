@@ -181,6 +181,15 @@ jobs:
             echo "$path -> $status"
             [ "$status" = "200" ]
           done
+          # Check decoded model bytes on the first and subsequent GET. A HEAD or a 200
+          # alone misses a cached Brotli body delivered without its encoding header.
+          for model in text vision; do
+            file="models/clip-vit-base-patch32/onnx/${model}_model_quantized.onnx"
+            for attempt in 1 2; do
+              echo "Checking $file (GET $attempt)"
+              curl -fsS --compressed -H 'Accept-Encoding: br' --max-time 180 "https://epzero.dev/$file" | cmp - "web/dist/$file"
+            done
+          done
           for study in fashion server; do
             for table in summary sweeps; do
               file="benchmarks/$study-130-140-$table.csv"

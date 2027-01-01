@@ -26,7 +26,7 @@ the end-to-end tests, and deploys ([`.github/workflows/site.yml`](../.github/wor
 |---|---|---|
 | Pages, scripts, styles, fonts, vectors, WebAssembly | Workers static assets (`dist/`) | Served from Cloudflare's edge without running any code; free and unmetered |
 | Response headers | [`public/_headers`](public/_headers) | Cross-origin isolation (WebAssembly threads), CSP `frame-ancestors`, HSTS, `nosniff`, one-year caching for hashed bundles |
-| The two CLIP models (64 and 89 MB) | R2 bucket `epzero-assets`, served by [`worker/index.js`](worker/index.js) at `/models/*` | Over the 25 MiB static-asset limit; served from the same origin so the page stays isolated without CORS, with range requests, ETags and the edge cache |
+| The two CLIP models (64 and 89 MB) | R2 bucket `epzero-assets`, served by [`worker/index.js`](worker/index.js) at `/models/*` | Same-origin delivery keeps the page isolated. Plain downloads use the edge cache. Brotli downloads stream directly from R2 on browser cache misses to preserve encoding metadata. |
 | `www.epzero.dev` | [`worker/www.js`](worker/www.js) | A 301 to the same path on `epzero.dev` |
 
 Unknown paths get the app's not-found page with a real 404 status; `/try/` redirects to `/try`.
@@ -46,7 +46,10 @@ Unknown paths get the app's not-found page with a real 404 status; `/try/` redir
    repository secret*: `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
 4. **Deploy.** *Actions → site → Run workflow* (or push). The first run creates the R2 bucket,
    deploys both Workers, attaches `epzero.dev` and `www.epzero.dev` (DNS records included),
-   uploads the models, and smoke-tests the live site. Later runs upload only what changed.
+   uploads the models, and smoke-tests the live site. Later runs upload missing files.
+   The smoke test downloads each ONNX file twice with Brotli enabled and compares the
+   decoded bytes with the build. A mismatch on the second request can indicate that
+   a cached response lost its encoding header.
 
 Without the secrets the Cloudflare job skips itself with a warning; everything else still runs.
 

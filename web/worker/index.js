@@ -32,7 +32,7 @@ async function model(request, env, ctx, url) {
   const ranged = request.headers.has("Range");
   const whole = request.method === "GET" && !ranged;
   if (whole && key.endsWith(".onnx") && /\bbr\b/.test(request.headers.get("Accept-Encoding") ?? "")) {
-    const compressed = await brotli(request, env, ctx, url, key);
+    const compressed = await brotli(request, env, key);
     if (compressed) return compressed;
   }
   const cache = caches.default;
@@ -70,16 +70,9 @@ async function model(request, env, ctx, url) {
 
 // A model as brotli, for browsers that accept it: CI stores <file>.br next to each model, about 37%
 // smaller (the int8 weights cluster near zero). Sent as is (encodeBody "manual"), and the browser
-// decompresses it. Cached in the edge cache under a distinct `?encoding=br` synthetic key so it never
-// collides with uncompressed entries. Null when there's no compressed copy yet.
-async function brotli(request, env, ctx, url, key) {
-  const cache = caches.default;
-  const cacheUrl = new URL(url.toString());
-  cacheUrl.searchParams.set("encoding", "br");
-  const cacheKey = new Request(cacheUrl.toString(), { method: "GET" });
-  const hit = await cache.match(cacheKey);
-  if (hit) return hit;
-
+// decompresses it. Stream from R2 on every browser cache miss. The edge cache can return these
+// precompressed bytes without their encoding metadata, leaving the browser with an unusable model.
+async function brotli(request, env, key) {
   const object = await env.MODELS.get(`${key}.br`, { onlyIf: request.headers });
   if (object === null) return null;
   const headers = new Headers();
@@ -92,7 +85,5 @@ async function brotli(request, env, ctx, url, key) {
   headers.set("X-Content-Type-Options", "nosniff");
   if (!("body" in object)) return new Response(null, { status: 304, headers });
   headers.set("Content-Length", String(object.size));
-  const response = new Response(object.body, { headers, encodeBody: "manual" });
-  ctx.waitUntil(cache.put(cacheKey, response.clone()));
-  return response;
+  return new Response(object.body, { headers, encodeBody: "manual" });
 }

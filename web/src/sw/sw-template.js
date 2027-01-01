@@ -83,9 +83,12 @@ const store = (cache, request, response) => cache.put(request, response).catch((
 
 async function cacheFirst(request, cacheName) {
   const cache = await caches.open(cacheName);
-  const hit = await cache.match(request, MATCH);
+  // The model loader retries with reload when a cached binary fails its size check.
+  // Bypass both Cache Storage and the browser HTTP cache, then replace the bad entry.
+  const reload = request.cache === "reload" && cacheName === DATA_CACHE;
+  const hit = !reload && (await cache.match(request, MATCH));
   if (hit) return hit;
-  const response = await fetch(plain(request));
+  const response = await fetch(plain(request), reload ? { cache: "reload" } : undefined);
   if (response.ok) store(cache, request, response.clone());
   return response;
 }
