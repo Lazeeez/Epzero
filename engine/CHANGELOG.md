@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.5.0 (unreleased)
+
+- SQLite now supports committed dense and hybrid search with a persistent queue. Run `install(conn)` on upgrade to migrate existing triggers. Repeated UPSERTs on a pending ID now coalesce.
+- Added the C# binding, Rust batch upsert and relocatable native bundles.
+- Fixed recovery of durable batches and replica assignments. The browser demo can retry stalled downloads and recover from damaged cached models.
+
+## 1.4.1
+
+- Added the C11 ABI with batch upsert, Go and Rust bindings, Docker cluster support, a sidecar journal and monitoring examples.
 
 - **The cluster no longer accepts writes that only one copy has.** `epzero-router -min-isr` now defaults to 1: while a shard's replica is down or catching up, writes to that shard get HTTP 503 instead of `replicated: false`. Start the router with `-min-isr 0`, or send `"write_concern": "primary"`, to keep the old behaviour. The Go library's `Config.MinInSyncReplicas` is still 0 unless set.
 - **A warning when your queries look unlike your data.** An index from `epzero.build()` without `queries=` is calibrated on its own rows, which overstates recall for text queries against image vectors, for example. After the first 64 queries, `Index.search()` compares them with the data once and raises a `UserWarning` if they sit more than 1.5 times farther from their nearest neighbours.

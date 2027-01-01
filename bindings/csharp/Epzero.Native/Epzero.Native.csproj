@@ -4,7 +4,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageId>Epzero.Native</PackageId>
-    <Version>1.4.1</Version>
+    <Version>1.5.0</Version>
     <Authors>Lajat Manekar</Authors>
     <Description>Safe .NET 8 P/Invoke bindings over Epzero's stable C11 ABI (epzero_c.h): SIMD HNSW, BM25 hybrid search, crash-safe CRC32C WAL, and batch ingestion.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

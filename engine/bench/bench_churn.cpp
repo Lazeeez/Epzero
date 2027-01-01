@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -109,6 +110,7 @@ double recall_of(const HnswIndex& index, const Dataset& queries, const std::vect
 struct MixedResult {
   std::size_t writers;
   double seconds, search_qps, writes_per_s, recall, p50_us, p99_us, p999_us;
+  bool writer_limit_reached;
 };
 
 // R readers search round-robin through the queries for `seconds`; W writers meanwhile remove and
@@ -171,7 +173,8 @@ MixedResult mixed(HnswIndex& index, const Dataset& base, const Dataset& queries,
   std::sort(all.begin(), all.end());
   return {writers, elapsed, all.size() / elapsed, writes.load() / elapsed,
           total_scored ? static_cast<double>(total_hits) / total_scored : 0.0, percentile(all, 0.5),
-          percentile(all, 0.99), percentile(all, 0.999)};
+          percentile(all, 0.99), percentile(all, 0.999),
+          writers != 0 && index.size() >= index.params().max_elements - 2 * writers};
 }
 
 struct CycleResult {
@@ -224,6 +227,9 @@ int main(int argc, char** argv) try {
               "writes/s", "recall", "p50 us", "p99 us", "p99.9 us");
   for (const std::size_t writers : {std::size_t{0}, opt.writers}) {
     const auto row = mixed(*index, base, queries, truth, opt, writers);
+    if (row.writer_limit_reached) {
+      std::fprintf(stderr, "Writer capacity reached. Reduce --seconds for sustained mixed load.\n");
+    }
     std::printf("  %-8zu %12.0f %12.0f %8.4f %9.1f %9.1f %10.1f\n", row.writers, row.search_qps, row.writes_per_s,
                 row.recall, row.p50_us, row.p99_us, row.p999_us);
     mixed_rows.push_back(row);
@@ -266,6 +272,18 @@ int main(int argc, char** argv) try {
   const double compact_s = seconds_since(t0);
   measure(opt.cycles, true);
   std::printf("  (compaction took %.1fs on %zu threads)\n", compact_s, opt.threads);
+  // Reuse this graph and the same truth set. A second parallel rebuild can
+  // change topology, confounding a comparison between search breadths.
+  struct Probe { std::size_t ef; double recall, qps; };
+  std::vector<Probe> probes;
+  for (std::size_t factor : {2u, 4u}) {
+    if (!opt.ef || opt.ef > std::numeric_limits<std::size_t>::max() / factor) break;
+    const auto ef = opt.ef * factor;
+    double qps = 0;
+    const auto recall = recall_of(*index, queries, truth, opt.k, ef, &qps);
+    probes.push_back({ef, recall, qps});
+    std::printf("  compacted ef=%zu: recall %.4f, %.0f QPS\n", ef, recall, qps);
+  }
 
   if (!opt.json.empty()) {
     std::ofstream out(opt.json);
@@ -277,7 +295,8 @@ int main(int argc, char** argv) try {
       const auto& r = mixed_rows[i];
       out << "    {\"writers\": " << r.writers << ", \"seconds\": " << r.seconds << ", \"search_qps\": " << r.search_qps
           << ", \"writes_per_s\": " << r.writes_per_s << ", \"recall\": " << r.recall << ", \"p50_us\": " << r.p50_us
-          << ", \"p99_us\": " << r.p99_us << ", \"p999_us\": " << r.p999_us << "}"
+          << ", \"p99_us\": " << r.p99_us << ", \"p999_us\": " << r.p999_us
+          << ", \"writer_limit_reached\": " << (r.writer_limit_reached ? "true" : "false") << "}"
           << (i + 1 < mixed_rows.size() ? "," : "") << "\n";
     }
     out << "  ],\n  \"churn\": " << opt.churn << ", \"compaction_seconds\": " << compact_s << ",\n  \"cycles\": [\n";
@@ -287,7 +306,13 @@ int main(int argc, char** argv) try {
           << ", \"recall\": " << r.recall << ", \"qps\": " << r.qps << ", \"slots\": " << r.slots
           << ", \"tombstone_share\": " << r.deleted_share << "}" << (i + 1 < cycles.size() ? "," : "") << "\n";
     }
-    out << "  ]\n}\n";
+    out << "  ],\n  \"post_compaction_probes\": [";
+    for (std::size_t i = 0; i < probes.size(); ++i) {
+      const auto& p = probes[i];
+      out << (i ? "," : "") << "\n    {\"ef\": " << p.ef << ", \"recall\": " << p.recall
+          << ", \"qps\": " << p.qps << "}";
+    }
+    out << "\n  ]\n}\n";
     std::printf("\nwrote %s\n", opt.json.c_str());
   }
   return 0;

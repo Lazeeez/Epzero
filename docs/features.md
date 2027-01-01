@@ -2,7 +2,7 @@
 
 [Documentation](README.md) · [Python recipes](python-recipes.md) · [Known limitations](limitations.md)
 
-What is in OSS 1.4.0, by area. For working examples, start with the [recipes](python-recipes.md).
+What is in OSS 1.4.1, by area. For working examples, start with the [recipes](python-recipes.md).
 
 ## Kinds of search
 

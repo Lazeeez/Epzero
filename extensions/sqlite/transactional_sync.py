@@ -45,15 +45,21 @@ END;
 CREATE TRIGGER IF NOT EXISTS progress_delete AFTER DELETE ON documents BEGIN
     UPDATE vector_progress SET submitted = submitted + 1;
 END;
+-- SQLite can replace an inner OR IGNORE with the outer statement's policy.
+-- Avoid attempting a conflicting insert in the first place.
 CREATE TRIGGER IF NOT EXISTS queue_insert AFTER INSERT ON documents BEGIN
-    INSERT OR IGNORE INTO pending_vectors VALUES (new.id);
+    INSERT INTO pending_vectors SELECT new.id
+        WHERE NOT EXISTS (SELECT 1 FROM pending_vectors WHERE id = new.id);
 END;
 CREATE TRIGGER IF NOT EXISTS queue_update AFTER UPDATE ON documents BEGIN
-    INSERT OR IGNORE INTO pending_vectors VALUES (old.id);
-    INSERT OR IGNORE INTO pending_vectors VALUES (new.id);
+    INSERT INTO pending_vectors SELECT old.id
+        WHERE NOT EXISTS (SELECT 1 FROM pending_vectors WHERE id = old.id);
+    INSERT INTO pending_vectors SELECT new.id
+        WHERE NOT EXISTS (SELECT 1 FROM pending_vectors WHERE id = new.id);
 END;
 CREATE TRIGGER IF NOT EXISTS queue_delete AFTER DELETE ON documents BEGIN
-    INSERT OR IGNORE INTO pending_vectors VALUES (old.id);
+    INSERT INTO pending_vectors SELECT old.id
+        WHERE NOT EXISTS (SELECT 1 FROM pending_vectors WHERE id = old.id);
 END;
 """
 
@@ -69,7 +75,35 @@ def install(conn: sqlite3.Connection) -> None:
     """Atomically install the queue and seed it from an existing documents table."""
     _check_connection(conn)
     try:
-        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
+        conn.execute("BEGIN IMMEDIATE")
+        # Replace only legacy triggers owned by this helper. executescript()
+        # can commit a pending transaction, so execute each DDL statement here.
+        for event, refs in (("insert", ("new",)), ("update", ("old", "new")),
+                            ("delete", ("old",))):
+            name = "queue_" + event
+            row = conn.execute(
+                "SELECT sql FROM main.sqlite_master WHERE type='trigger' AND name=? COLLATE NOCASE",
+                (name,),
+            ).fetchone()
+            if row is None:
+                continue
+            legacy = f"CREATE TRIGGER {name} AFTER {event.upper()} ON documents BEGIN "
+            legacy += "".join(f"INSERT OR IGNORE INTO pending_vectors VALUES ({ref}.id); "
+                              for ref in refs) + "END"
+            sql = " ".join(row[0].split())
+            if sql == legacy:
+                conn.execute(f"DROP TRIGGER main.{name}")
+            elif sql not in " ".join(SCHEMA.replace("IF NOT EXISTS ", "").split()):
+                raise ValueError(f"Trigger name already in use: {name}")
+        statement = ""
+        for line in SCHEMA.splitlines(keepends=True):
+            statement += line
+            if sqlite3.complete_statement(statement):
+                conn.execute(statement)
+                statement = ""
+        if statement.strip():
+            raise ValueError("Incomplete projection schema")
+        conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
@@ -112,8 +146,8 @@ def drain(conn: sqlite3.Connection, limit: int = 100) -> int:
     try:
         conn.executemany(
             "DELETE FROM pending_vectors WHERE id = ? AND "
-            "(SELECT embedding FROM documents WHERE id = pending_vectors.id) IS ? AND "
-            "(SELECT body FROM documents WHERE id = pending_vectors.id) IS ?", rows
+            "(SELECT embedding FROM documents WHERE id = pending_vectors.id) COLLATE BINARY IS ? AND "
+            "(SELECT body FROM documents WHERE id = pending_vectors.id) COLLATE BINARY IS ?", rows
         )
         conn.execute("UPDATE vector_progress SET applied = submitted "
                      "WHERE NOT EXISTS (SELECT 1 FROM pending_vectors)")
@@ -132,6 +166,20 @@ class ProjectionBusy(RuntimeError):
 def search_committed(conn: sqlite3.Connection, query, k: int = 10, ef: int = 64,
                      *, batch_size: int = 100, max_batches: int = 10) -> list[dict]:
     """Drain up to max_batches and search at a clean SQLite snapshot, or raise."""
+    return _search(conn, "epzero_search('docs', ?, ?, ?)", (query, k, ef),
+                   batch_size, max_batches)
+
+
+def search_hybrid_committed(conn: sqlite3.Connection, query, text: str,
+                            k: int = 10, ef: int = 64, *, vec_w: float = 1.0,
+                            text_w: float = 1.0, batch_size: int = 100,
+                            max_batches: int = 10) -> list[dict]:
+    """Run dense + BM25 search at a clean snapshot of a text-enabled store."""
+    return _search(conn, "epzero_search_hybrid('docs', ?, ?, ?, ?, ?, ?)",
+                   (query, text, k, ef, vec_w, text_w), batch_size, max_batches)
+
+
+def _search(conn, expression, params, batch_size, max_batches):
     _check_connection(conn)
     if max_batches < 0 or batch_size < 1:
         raise ValueError("max_batches must be nonnegative and batch_size must be positive")
@@ -140,7 +188,7 @@ def search_committed(conn: sqlite3.Connection, query, k: int = 10, ef: int = 64,
         # committing later can enqueue the next batch without invalidating this read.
         result = conn.execute(
             "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM pending_vectors) "
-            "THEN epzero_search('docs', ?, ?, ?) END", (query, k, ef)
+            f"THEN {expression} END", params
         ).fetchone()[0]
         if result is not None:
             return json.loads(result)

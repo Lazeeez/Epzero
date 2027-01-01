@@ -4,18 +4,20 @@
 
 Epzero finds the closest matches to a vector inside your application. Use it to retrieve passages for a question, find similar photos or recommend products. The embedded Python library runs locally without a separate database server.
 
-**OSS 1.4.0** · Embedded CPU library · Python 3.10–3.13 · MIT license
+**OSS 1.4.1** · Embedded CPU library · Python 3.10–3.13 · MIT license
+
+This branch targets [**1.5.0**](engine/CHANGELOG.md). The installation instructions use the latest released build.
 
 ## Install and search
 
 Use a [fresh virtual environment](docs/quickstart.md#create-an-environment). OSS and Pro both import as `epzero`, so install only one edition per environment.
 
 ```sh
-python -m pip install "epzero==1.4.0"
+python -m pip install "epzero==1.4.1"
 python -c "import epzero; print(epzero.__version__)"
 ```
 
-You should see `1.4.0`. NumPy installs with the package.
+You should see `1.4.1`. NumPy installs with the package.
 
 Run this Python example with three help articles. The vectors are hand-written so you can see why a result wins. No model or dataset download is needed.
 
@@ -42,7 +44,7 @@ For real data, use the same embedding model for records and queries. Epzero buil
 
 Run `epzero-collection --version` to confirm the installed edition and version. Use `epzero-collection validate documents.jsonl` to check [your input file](docs/python-recipes.md#local-collection-command) without writing an index. Add `--dimensions` with the expected vector width to catch mismatched embeddings.
 
-[What changed in 1.4.0](engine/CHANGELOG.md)
+[What changed in 1.4.1](engine/CHANGELOG.md)
 
 ## What to build next
 
@@ -59,7 +61,7 @@ Run `epzero-collection --version` to confirm the installed edition and version. 
 
 ## Release benchmarks
 
-These figures are for OSS 1.3.0 and Pro 1.4.0. The current release has not been re-measured. On GIST at 100 neighbors, OSS auto reached **1,110 queries per second** and Pro's 4-bit setting with half-precision reranking reached **1,560**. On COCO at the same depth, Glass led at **1,282** against 1,073 for OSS auto, and on GooAQ Glass SQ4 led at **5,394** against 4,475. Dataset and search depth both matter.
+These figures are for OSS 1.3.0 and Pro 1.4.1. The current release has not been re-measured. On GIST at 100 neighbors, OSS auto reached **1,110 queries per second** and Pro's 4-bit setting with half-precision reranking reached **1,560**. On COCO at the same depth, Glass led at **1,282** against 1,073 for OSS auto, and on GooAQ Glass SQ4 led at **5,394** against 4,475. Dataset and search depth both matter.
 
 These are maintainer measurements on Intel Xeon Gold 6226 with one search thread. Each figure is the median batch throughput across three builds that each reached at least 95% recall. Methods landed at different recall levels above that floor, and the fastest qualifying settings were selected on the measured queries. Check your own traffic before choosing a configuration.
 

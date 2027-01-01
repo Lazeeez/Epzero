@@ -21,7 +21,7 @@ loading after initialization.
 
 ```python
 import sqlite3
-from transactional_sync import install, load_epzero, search_committed
+from transactional_sync import install, load_epzero, search_committed, search_hybrid_committed
 
 conn = sqlite3.connect("documents.sqlite")
 load_epzero(conn, "./lib/libsqlite_epzero.so")  # Linux. Use sqlite_epzero.dll on Windows.
@@ -31,19 +31,21 @@ with conn:
     conn.execute("INSERT OR REPLACE INTO documents VALUES (?, ?, ?)",
                  (42, "[1,0,0,0]", "checkout runbook"))
 print(search_committed(conn, "[1,0,0,0]", k=1))
+print(search_hybrid_committed(conn, "[1,0,0,0]", "checkout", k=1, text_w=2.0))
 conn.close()
 ```
 
 `install` creates the schema and queues any existing documents on first setup.
-Subsequent calls preserve progress. The triggers record changes in the
+Run it again on upgrade to migrate the queue triggers and preserve progress.
+Multiple UPSERTs of one ID coalesce into one queued edit. The triggers record changes in the
 document transaction, so rollback and savepoints apply to the queue too.
 Use a consumer connection outside an active transaction with
 `read_uncommitted` off. Direct mutations of the same index bypass the queue.
 
-`search_committed` projects at most ten batches of 100 IDs by default.
-It searches only if the queue is empty in the search statement's SQLite
+`search_committed` and `search_hybrid_committed` each project at most ten batches of 100 IDs by default.
+Hybrid search requires a text-enabled store. Both search only if the queue is empty in the statement's SQLite
 snapshot. A later commit can enqueue more work. Set `max_batches=0` to
-check freshness without doing any projection. If work remains it raises
+check freshness without doing any projection. If work remains they raise
 `ProjectionBusy`. Retry after draining more batches. Invalid vectors or
 storage errors propagate to the caller and leave the batch queued.
 

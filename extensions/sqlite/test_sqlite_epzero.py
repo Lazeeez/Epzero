@@ -11,12 +11,23 @@ import tempfile
 from pathlib import Path
 
 if __package__:
-    from .transactional_sync import SCHEMA, ProjectionBusy, drain, install, load_epzero, progress, search_committed
+    from .transactional_sync import (SCHEMA, ProjectionBusy, drain, install, load_epzero,
+                                     progress, search_committed, search_hybrid_committed)
 else:
-    from transactional_sync import SCHEMA, ProjectionBusy, drain, install, load_epzero, progress, search_committed
+    from transactional_sync import (SCHEMA, ProjectionBusy, drain, install, load_epzero,
+                                    progress, search_committed, search_hybrid_committed)
 
 
 def check_transactions(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE TABLE other (id INTEGER PRIMARY KEY)")
+    conn.execute("CREATE TRIGGER queue_delete AFTER DELETE ON other BEGIN SELECT 1; END")
+    try:
+        install(conn)
+    except ValueError:
+        assert not conn.in_transaction
+    else:
+        raise AssertionError("an unrelated trigger must not be replaced")
+    conn.execute("DROP TRIGGER queue_delete")
     conn.executescript(SCHEMA)
     insert = "INSERT INTO documents VALUES (42, '[1,0,0,0]', 'committed')"
     search = "SELECT epzero_search('docs','[1,0,0,0]',1,32)"
@@ -121,6 +132,34 @@ def check_concurrent_edits(ext_path: str, tmp: str, journal: str) -> None:
             writer.execute("UPDATE documents SET embedding='[0,0,0,1]' WHERE id=7")
         assert search_committed(conn, '[0,0,0,1]', k=1)[0]["id"] == 7
         assert progress(conn) == (8, 8, 0)
+
+        # Upgrade with an edit pending. An outer UPSERT used to override
+        # INSERT OR IGNORE inside the trigger, aborting a second edit.
+        conn.executescript("""
+            DROP TRIGGER queue_update;
+            CREATE TRIGGER queue_update AFTER UPDATE ON documents BEGIN
+                INSERT OR IGNORE INTO pending_vectors VALUES (old.id);
+                INSERT OR IGNORE INTO pending_vectors VALUES (new.id);
+            END;
+            UPDATE documents SET body='draft' WHERE id=7;
+        """)
+        install(conn)
+        assert progress(conn) == (9, 8, 1)
+        with writer:
+            writer.execute("INSERT INTO documents VALUES (7,'[0,0,0,1]','release') "
+                           "ON CONFLICT(id) DO UPDATE SET body=excluded.body")
+            writer.execute("UPDATE OR FAIL documents SET body='release guide' WHERE id=7")
+        writer.execute("UPDATE OR ABORT documents SET id=8 WHERE id=7")
+        writer.rollback()
+        assert progress(conn) == (11, 8, 1)
+        try:
+            search_hybrid_committed(conn, '[0,0,0,1]', 'release', max_batches=0)
+        except ProjectionBusy:
+            pass
+        else:
+            raise AssertionError("hybrid search must reject pending edits")
+        hits = search_hybrid_committed(conn, '[0,1,0,0]', 'release', text_w=5.0)
+        assert hits[0]["id"] == 7 and progress(conn) == (11, 11, 0)
     finally:
         writer.close()
         conn.close()
@@ -182,7 +221,7 @@ def main() -> None:
             raise AssertionError("extension loading was left enabled")
 
         ver = conn.execute("SELECT epzero_version()").fetchone()[0]
-        assert ver == "1.4.1", f"unexpected version: {ver}"
+        assert ver == "1.5.0", f"unexpected version: {ver}"
 
         conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT)")
         conn.execute("INSERT INTO docs VALUES (1, 'Checkout Error E-1042'), (2, 'Refund Policy'), (3, 'Tokyo Deployment')")
@@ -190,6 +229,7 @@ def main() -> None:
         count = conn.execute("SELECT epzero_open('docs', ?, 4, 'cosine', 1)", (store_dir,)).fetchone()[0]
         assert count == 0
 
+        conn.commit()
         check_transactions(conn)
         # Test both JSON float array and packed float32 BLOB inputs
         conn.execute(

@@ -2,7 +2,7 @@
 
 [Documentation](README.md) · [Support matrix](python-1.0-contract.md#tested-distribution-matrix) · [Deployment](collection-deployment.md)
 
-These notes cover OSS 1.4.0. See the [Xeon Gold 6226 comparison](server-cpu-20261213.md) and the [CPU pilot](fashion-cpu-20261212.md) for measured operating points.
+These notes cover OSS 1.4.1 and identify measurements from the 1.5.0 development branch. See the [Xeon Gold 6226 comparison](server-cpu-20261213.md) and the [CPU pilot](fashion-cpu-20261212.md) for measured operating points.
 
 ## Document writes and upgrades
 
@@ -59,7 +59,15 @@ data to rebuild. Recovery details and the rollback procedure are in the [deploym
   lock, so reserve capacity up front if that pause matters.
 - **Maintenance blocks changes.** `compact`, `retrain_nav` and `refine_links` run one at a time with other writes.
   `Database::compact()` builds the new graph without blocking searches and then swaps it in.
-- **Latency under mixed load has not been measured.** Test searches, updates and maintenance together on your own service.
+- **Mixed load changes latency and recall.** In a local Linux/WSL AVX2 run on the 1.5.0 branch with one million synthetic clustered 32D vectors,
+  four readers measured 35,322 searches/s at 236 µs p99. With two writers they measured 17,936 searches/s
+  at 630 µs p99 and 37,945 writes/s. The separate delete/reinsert cycle reclaimed 10,000 slots in 8.36 s
+  of compaction. Recall@10 fell from 0.761 to 0.726 across that rebuild on 100 queries at ef=256.
+  On the same rebuilt graph, ef=512 recovered 0.762 at 4,700 single-threaded searches/s, down from 7,619.
+  At ef=1024 recall reached 0.780 at 2,563 searches/s. Recheck recall
+  after maintenance and tune search breadth on your own queries. This short, in-memory run excludes network
+  and durable storage overhead. Reproduce with the [churn benchmark](../engine/bench/bench_churn.cpp)
+  using `--synthetic --n 1000000 --dim 32 --queries 100 --M 8 --efc 32 --ef 256 --threads 4 --readers 4 --writers 2 --seconds 8 --cycles 1 --churn 0.01`.
 
 ## Platforms, GPU and cluster
 
