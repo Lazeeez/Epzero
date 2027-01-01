@@ -4,18 +4,96 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
 import struct
 import sys
 import tempfile
 from pathlib import Path
+
+if __package__:
+    from .transactional_sync import SCHEMA, drain, progress
+else:
+    from transactional_sync import SCHEMA, drain, progress
+
+
+def check_transactions(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA)
+    insert = "INSERT INTO documents VALUES (42, '[1,0,0,0]', 'committed')"
+    search = "SELECT epzero_search('docs','[1,0,0,0]',1,32)"
+    conn.execute("BEGIN")
+    conn.execute(insert)
+    try:
+        drain(conn)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("uncommitted documents must never reach the index")
+    conn.rollback()
+    assert drain(conn) == 0
+    assert not json.loads(conn.execute(search).fetchone()[0])
+    conn.execute(insert)
+    conn.execute("SAVEPOINT edit")
+    conn.execute("DELETE FROM documents")
+    conn.execute("ROLLBACK TO edit")
+    conn.commit()
+    assert drain(conn) == 1
+    assert json.loads(conn.execute(search).fetchone()[0])[0]["id"] == 42
+    conn.execute("UPDATE documents SET body = 'revised'")
+    conn.execute("DELETE FROM documents")
+    conn.commit()
+    assert drain(conn) == 1
+    assert not json.loads(conn.execute(search).fetchone()[0])
+    # Replaying a deletion after a lost acknowledgement must also be safe.
+    conn.execute("INSERT INTO pending_vectors VALUES (42)")
+    conn.commit()
+    assert drain(conn) == 1
+
+
+def check_ack_crash(ext_path: str, tmp: str) -> None:
+    database = str(Path(tmp) / "queue.db")
+    store = str(Path(tmp) / "queue-index")
+    conn = sqlite3.connect(database)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(SCHEMA)
+    conn.executemany("INSERT INTO documents VALUES (?, '[1,0,0,0]', 'original')", [(1,), (2,)])
+    conn.commit()
+    reader = sqlite3.connect(database)
+    assert progress(reader) == (2, 0, 2)
+    child = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), ext_path,
+                            "--stop-before-ack", database, store], timeout=30)
+    assert child.returncode == 73
+    assert progress(reader) == (2, 0, 2)
+    conn.enable_load_extension(True)
+    conn.load_extension(ext_path)
+    assert conn.execute("SELECT epzero_open('docs', ?, 4, 'cosine', 1)", (store,)).fetchone()[0] == 1
+    conn.execute("UPDATE documents SET body = 'revised' WHERE id = 1")
+    assert progress(reader) == (2, 0, 2)
+    conn.commit()
+    assert drain(conn, limit=1) == 1
+    assert progress(reader) == (3, 0, 1)
+    assert drain(conn) == 1
+    assert progress(reader) == (3, 3, 0)
+    assert len(json.loads(conn.execute("SELECT epzero_search('docs','[1,0,0,0]',5,32)").fetchone()[0])) == 2
+    conn.execute("SELECT epzero_close('docs')")
+    conn.close()
+    reader.close()
 
 
 def main() -> None:
     if len(sys.argv) < 2:
         raise SystemExit("Usage: test_sqlite_epzero.py <path-to-libsqlite_epzero>")
     ext_path = str(Path(sys.argv[1]).resolve())
+    if sys.argv[2:3] == ["--stop-before-ack"]:
+        conn = sqlite3.connect(sys.argv[3])
+        conn.enable_load_extension(True)
+        conn.load_extension(ext_path)
+        conn.execute("SELECT epzero_open('docs', ?, 4, 'cosine', 1)", (sys.argv[4],))
+        conn.set_trace_callback(lambda sql: os._exit(73) if sql.startswith("DELETE FROM pending_vectors") else None)
+        drain(conn, limit=1)
+        raise AssertionError("acknowledgment was never reached")
 
     with tempfile.TemporaryDirectory(prefix="sqlite_epzero_test_") as tmp:
+        check_ack_crash(ext_path, tmp)
         store_dir = str(Path(tmp) / "store")
         conn = sqlite3.connect(":memory:")
         conn.enable_load_extension(True)
@@ -30,6 +108,7 @@ def main() -> None:
         count = conn.execute("SELECT epzero_open('docs', ?, 4, 'cosine', 1)", (store_dir,)).fetchone()[0]
         assert count == 0
 
+        check_transactions(conn)
         # Test both JSON float array and packed float32 BLOB inputs
         conn.execute(
             "SELECT epzero_upsert('docs', 1, '[1.0, 0.0, 0.0, 0.0]', 'checkout error E-1042 runbook', '{\"team\":\"payments\"}')"

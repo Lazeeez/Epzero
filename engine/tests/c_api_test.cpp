@@ -4,6 +4,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#if defined(__linux__)
+#include <csignal>
+#include <sys/resource.h>
+#endif
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -168,6 +173,98 @@ TEST(CApiTest, StandaloneIndexLifecycleSaveLoadStatsAndRepair) {
   EXPECT_EQ(labels[0], 1007u);
   epzero_index_free(loaded);
 }
+
+TEST(CApiTest, BatchValidationAndRecoveryGuards) {
+  TempDir tmp("batch_guard");
+  const auto dir = tmp.path.string();
+  auto open = [&] { return epzero_store_open(dir.c_str(), 4, EPZERO_METRIC_L2, 32, 16, 100, EPZERO_SYNC_NONE, 1); };
+  auto* store = open();
+  ASSERT_NE(store, nullptr);
+  const std::uint64_t labels[] = {7, 7};
+  float vectors[] = {1, 0, 0, 0, 0, 1, 0, std::numeric_limits<float>::infinity()};
+  EXPECT_EQ(epzero_store_upsert_batch(store, 2, labels, vectors, 4, nullptr, nullptr), EPZERO_ERR_INVALID_ARG);
+  EXPECT_EQ(epzero_store_count(store), 0u);
+  EXPECT_FALSE(fs::exists(tmp.path / "c_batch.redo"));
+  vectors[7] = 0;
+  ASSERT_EQ(epzero_store_upsert_batch(store, 2, labels, vectors, 4, nullptr, nullptr), EPZERO_OK);
+  epzero_store_close(store);
+  std::ofstream(tmp.path / "c_batch.tmp") << "unpublished";
+  store = open();
+  ASSERT_NE(store, nullptr);
+  float out[4];
+  EXPECT_EQ(epzero_store_get_vector(store, 7, out, 4), EPZERO_OK);
+  EXPECT_FLOAT_EQ(out[1], 1);
+  epzero_store_close(store);
+  std::ofstream(tmp.path / "c_batch.redo") << "invalid batch with a bad checksum";
+  EXPECT_EQ(open(), nullptr);
+  EXPECT_TRUE(fs::exists(tmp.path / "c_batch.redo"));
+}
+
+#if defined(__linux__) && GTEST_HAS_DEATH_TEST
+TEST(CApiBatchDeathTest, BatchCrashOnShortWrite) {
+  // Limit a child process's file size to interrupt the actual WAL writes.
+  // No fault switches or special code paths in the distributed library.
+  for (const std::string stage : {"temporary", "vectors", "documents"}) {
+    SCOPED_TRACE(stage);
+    TempDir tmp("batch_crash");
+    const auto dir = tmp.path.string();
+    auto open = [&] { return epzero_store_open(dir.c_str(), 4, EPZERO_METRIC_L2, 32, 16, 100, EPZERO_SYNC_BATCH, 1); };
+    auto* store = open();
+    ASSERT_NE(store, nullptr);
+    const float old[] = {1, 0, 0, 0};
+    for (unsigned i = 1; i <= 16; ++i)
+      ASSERT_EQ(epzero_store_upsert(store, i, old, 4, "previous search phrase", "0"), EPZERO_OK);
+    ASSERT_EQ(epzero_store_flush(store), EPZERO_OK);
+    epzero_store_close(store);
+    const auto wal = fs::file_size(tmp.path / "wal.log");
+    const auto docs = fs::file_size(tmp.path / "c_docs.wal");
+    const rlim_t cap = stage == "temporary" ? 12 : stage == "vectors" ? wal + wal / 16 + 2 : docs + 5;
+    const rlimit limit{cap, cap};
+    const std::uint64_t labels[] = {1, 20};
+    const float vectors[] = {0, 1, 0, 0, 0, 0, 1, 0};
+    const char* texts[] = {"updated", "inserted"};
+    const char* meta[] = {"1", "2"};
+    ASSERT_EXIT({
+      auto* child = open();
+      if (!child || setrlimit(RLIMIT_FSIZE, &limit)) std::_Exit(80);
+      std::signal(SIGXFSZ, SIG_DFL);
+      epzero_store_upsert_batch(child, 2, labels, vectors, 4, texts, meta);
+      std::_Exit(81);
+    }, ::testing::KilledBySignal(SIGXFSZ), "");
+    const bool published = stage != "temporary";
+    EXPECT_EQ(fs::exists(tmp.path / "c_batch.redo"), published);
+    if (stage == "documents") {
+      ASSERT_EXIT({
+        if (setrlimit(RLIMIT_FSIZE, &limit)) std::_Exit(82);
+        std::signal(SIGXFSZ, SIG_DFL);
+        open();
+        std::_Exit(83);
+      }, ::testing::KilledBySignal(SIGXFSZ), "");
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+      store = open();
+      ASSERT_NE(store, nullptr) << epzero_last_error();
+      EXPECT_FALSE(fs::exists(tmp.path / "c_batch.redo"));
+      EXPECT_EQ(epzero_store_count(store), published ? 17u : 16u);
+      float out[4] = {};
+      EXPECT_EQ(epzero_store_get_vector(store, 1, out, 4), EPZERO_OK);
+      EXPECT_FLOAT_EQ(out[published ? 1 : 0], 1);
+      EXPECT_EQ(epzero_store_get_vector(store, 20, out, 4), published ? EPZERO_OK : EPZERO_ERR_NOT_FOUND);
+      if (published) EXPECT_FLOAT_EQ(out[2], 1);
+      char* json = epzero_store_get_metadata_json(store, 1);
+      EXPECT_STREQ(json, published ? "1" : "0");
+      epzero_string_free(json);
+      std::uint64_t hit[2] = {};
+      float scores[2] = {};
+      std::size_t n = 0;
+      EXPECT_EQ(epzero_store_search_hybrid(store, nullptr, 4, "inserted", 2, 32, 1, 1, 60, hit, scores, &n), EPZERO_OK);
+      EXPECT_EQ(n, published ? 1u : 0u);
+      if (published) EXPECT_EQ(hit[0], 20u);
+      epzero_store_close(store);
+    }
+  }
+}
+#endif
 
 TEST(CApiTest, DurableStoreHybridSearchMetadataWalRecoveryAndCompact) {
   TempDir tmp("store");

@@ -70,6 +70,28 @@ func TestVersionAndStandaloneIndex(t *testing.T) {
 	}
 }
 
+func TestInvalidBatchLeavesStoreUnchanged(t *testing.T) {
+	store, err := OpenStore(t.TempDir(), 4, MetricCosine, 64, 16, 100, SyncAlways, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	labels := []uint64{1, 2}
+	vectors := []float32{1, 0, 0, 0, 0, 1, 0, 0}
+	if store.UpsertBatch(labels, nil, 0, nil, nil) == nil ||
+		store.UpsertBatch(labels, vectors, 4, []string{"one"}, nil) == nil ||
+		store.UpsertBatch(labels, vectors, 4, nil, []string{"{}"}) == nil ||
+		store.UpsertBatch(nil, vectors, 4, nil, nil) == nil {
+		t.Fatal("accepted inconsistent input")
+	}
+	if store.Count() != 0 {
+		t.Fatal("invalid batch wrote rows")
+	}
+	if err := store.UpsertBatch(labels, vectors, 4, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDurableHybridStoreLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	store, err := OpenStore(dir, 4, MetricCosine, 64, 16, 100, SyncAlways, true)

@@ -30,15 +30,21 @@ public class EpzeroStoreTests
 
                 var health = store.HealthJson();
                 Assert.Contains("\"live\":3", health);
+                Assert.Throws<ArgumentException>(() => store.UpsertBatch([], [1f]));
+                Assert.Throws<ArgumentException>(() => store.UpsertBatch([], [], texts: ["extra"]));
+                Assert.Throws<ArgumentException>(() => store.UpsertBatch([1], [1f, 0f, 0f, 0f], metadatasJson: []));
+                Assert.Equal(3, store.Count);
+                store.UpsertBatch([1ul << 40], [0f, 0f, 0f, 1f], ["京都"], ["{\"city\":\"京都\"}"]);
                 store.Flush();
             }
 
             using (var reopened = EpzeroStore.Open(dir, dim: 4, EpzeroMetric.Cosine, syncMode: EpzeroSyncMode.Batch, enableText: true))
             {
-                Assert.Equal(3, reopened.Count);
+                Assert.Equal(4, reopened.Count);
+                Assert.Equal("{\"city\":\"京都\"}", reopened.GetMetadataJson(1ul << 40));
                 reopened.Remove(3);
                 reopened.Compact();
-                Assert.Equal(2, reopened.Count);
+                Assert.Equal(3, reopened.Count);
             }
         }
         finally

@@ -5,6 +5,45 @@ import { expect, test } from "@playwright/test";
 // Without the service worker: its requests bypass the test's hold on the download.
 test.use({ serviceWorkers: "block" });
 
+test("an incomplete cached model is discarded before inference", async ({ page }) => {
+  test.setTimeout(300_000);
+  await page.goto("try");
+  await page.evaluate(async () => {
+    const cache = await caches.open("epzero-models-v1");
+    await cache.put("/models/clip-vit-base-patch32/onnx/text_model_quantized.onnx", new Response("partial"));
+  });
+  await page.getByRole("button", { name: /Load photo index/ }).click();
+  const panel = page.getByRole("complementary", { name: "Search" });
+  const input = panel.getByRole("searchbox", { name: "Describe a photo to search for" });
+  await expect(input).toBeEnabled({ timeout: 150_000 });
+  await input.fill("a train beside a lake");
+  await input.press("Enter");
+  await expect(input).toHaveAttribute("data-model", "ready", { timeout: 200_000 });
+  await expect(panel.locator(".results h2")).toContainText("a train beside a lake");
+});
+
+test("a failed text worker can be replaced without a page reload", async ({ page }) => {
+  test.setTimeout(300_000);
+  await page.route("**/assets/text.worker-*.js", route => route.abort(), { times: 1 });
+  await page.goto("try");
+  await page.getByRole("button", { name: /Load photo index/ }).click();
+  const panel = page.getByRole("complementary", { name: "Search" });
+  const input = panel.getByRole("searchbox", { name: "Describe a photo to search for" });
+  await expect(input).toBeEnabled({ timeout: 150_000 });
+  await input.fill("a red apple");
+  await input.press("Enter");
+  await expect(input).toHaveAttribute("data-model", "error");
+  await expect(input).toBeEnabled();
+  await expect(input).toHaveValue("a red apple");
+  await expect(panel.getByRole("alert")).toBeVisible();
+  await expect(panel.getByText(/Submit your search to retry/)).toBeVisible();
+  await input.press("Enter");
+  await expect(input).toHaveAttribute("data-model", "ready", { timeout: 200_000 });
+  await expect(panel.locator(".results h2")).toContainText("a red apple");
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  await expect(panel.getByText(/Submit your search to retry/)).toHaveCount(0);
+});
+
 test("text search before the model has loaded: examples now, typed searches when it's ready", async ({ page }) => {
   test.setTimeout(300_000);
   let release!: () => void;

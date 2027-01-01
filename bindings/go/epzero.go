@@ -241,16 +241,26 @@ func (s *Store) Upsert(label uint64, vector []float32, text, metadataJSON string
 }
 
 // UpsertBatch inserts or replaces multiple documents in one native C API call.
+// Each optional slice must be empty or contain one entry per label.
 func (s *Store) UpsertBatch(labels []uint64, vectors []float32, dim uint32, texts []string, metadatas []string) error {
 	if s.ptr == nil {
 		return errors.New("epzero: store closed")
 	}
 	n := len(labels)
-	if n == 0 {
-		return nil
+	if len(texts) != 0 && len(texts) != n {
+		return errors.New("epzero: expected one text per label")
+	}
+	if len(metadatas) != 0 && len(metadatas) != n {
+		return errors.New("epzero: expected one metadata entry per label")
 	}
 	if uint64(len(vectors)) != uint64(n)*uint64(dim) {
 		return errors.New("epzero: vectors length must equal len(labels)*dim")
+	}
+	if n == 0 {
+		return nil
+	}
+	if dim == 0 {
+		return errors.New("epzero: dimension must be positive")
 	}
 	cLabels := make([]C.uint64_t, n)
 	for i, l := range labels {

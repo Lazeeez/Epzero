@@ -1717,18 +1717,31 @@ TEST(Hnsw, EstimatedBytesAndLoadValidateNavDimAndMetric) {
   auto comp = idx.compacted(1, false);
   EXPECT_EQ(comp->growth_tail(0.0), 0u);
 
-  // Corrupt metric enum field (offset: 8 magic + 4 version + 8 dim = 20, inside chunk payload + 8 chunk header = 28).
-  {
-    std::ifstream in(tmp, std::ios::binary);
-    std::vector<char> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    // ChunkedReader format: [u32 len][u32 crc][payload...]. Rewriting raw file without updating CRC fails CRC check,
-    // which also confirms corrupt files cannot bypass load().
-    ASSERT_GT(buf.size(), 32u);
-    buf[28] = 99;
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
-  }
-  EXPECT_THROW((void)HnswIndex::load(tmp.string()), std::runtime_error);
+  // The stream starts with magic, version and dim. ChunkedWriter only buffers writes.
+  constexpr std::streamoff metric_offset = 8 + 4 + 8;
+  constexpr std::streamoff nav_offset = metric_offset + 4 + 4 * 8 + 4 + 1;
+  ASSERT_EQ(HnswIndex::load(tmp.string())->size(), 16u);
+  const auto check_field = [&](std::streamoff offset, auto original, auto invalid, const char* reason) {
+    std::fstream file(tmp, std::ios::binary | std::ios::in | std::ios::out);
+    decltype(original) value{};
+    file.seekg(offset);
+    file.read(reinterpret_cast<char*>(&value), sizeof(value));
+    ASSERT_TRUE(file);
+    ASSERT_EQ(value, original);
+    file.seekp(offset);
+    file.write(reinterpret_cast<const char*>(&invalid), sizeof(invalid));
+    file.close();
+    ASSERT_TRUE(file);
+    try {
+      (void)HnswIndex::load(tmp.string());
+      FAIL() << "accepted " << reason;
+    } catch (const std::runtime_error& error) {
+      EXPECT_NE(std::string(error.what()).find(reason), std::string::npos) << error.what();
+    }
+  };
+  check_field(metric_offset, static_cast<std::uint32_t>(Metric::L2), std::uint32_t{99}, "bad metric");
+  idx.save(tmp.string());
+  check_field(nav_offset, std::uint64_t{4}, std::uint64_t{16}, "corrupt nav_dim");
   std::filesystem::remove(tmp);
 }
 

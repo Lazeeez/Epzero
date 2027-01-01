@@ -57,8 +57,9 @@ export function loadModelFiles(files: Record<string, number>, onprogress: (loade
 // takes control, or a browser without one), keep a copy here so the next visit is offline-fast.
 async function ownCache(): Promise<Cache | null> {
   // transformers.js's own copies from earlier visits (up to 154 MB) are no longer read.
-  caches.delete("transformers-cache").catch(() => {});
   try {
+    // Some browser privacy modes throw even on accessing CacheStorage.
+    caches.delete("transformers-cache").catch(() => {});
     const names = await caches.keys();
     if (names.some((name) => name.startsWith("epzero-shell-"))) return null;
     return await caches.open(CACHE);
@@ -69,18 +70,29 @@ async function ownCache(): Promise<Cache | null> {
 
 async function download(url: string, size: number, onbytes: (n: number) => void, persist: Promise<Cache | null>): Promise<Uint8Array<ArrayBuffer>> {
   const cache = await persist;
+  const pinnedBinary = url.endsWith(".onnx") || url.endsWith(".wasm");
   const hit = await cache?.match(url).catch(() => undefined);
   if (hit) {
-    const bytes = new Uint8Array(await hit.arrayBuffer());
-    onbytes(bytes.byteLength);
-    return bytes;
+    try {
+      const bytes = new Uint8Array(await hit.arrayBuffer());
+      if (hit.ok && bytes.byteLength && (!pinnedBinary || bytes.byteLength === size)) {
+        onbytes(bytes.byteLength);
+        return bytes;
+      }
+    } catch {
+      // An interrupted cache read should fall through to a new request.
+    }
+    await cache?.delete(url).catch(() => false);
   }
   // A 65 MB download can be cut off mid-stream (flaky Wi-Fi, a proxy): retry with backoff.
   for (let attempt = 1; ; attempt++) {
     try {
-      const response = await fetch(url);
+      const response = await fetch(url, { cache: attempt === 1 ? "default" : "reload" });
       if (!response.ok) throw new Error(`${response.status} ${response.statusText} for ${url}`);
       const bytes = await read(response, size, onbytes);
+      if (!bytes.length || (pinnedBinary && bytes.byteLength !== size)) {
+        throw new Error(`Incomplete model asset ${url}: received ${bytes.byteLength} bytes, expected ${size}`);
+      }
       if (cache) cache.put(url, new Response(bytes)).catch(() => {});
       return bytes;
     } catch (error) {

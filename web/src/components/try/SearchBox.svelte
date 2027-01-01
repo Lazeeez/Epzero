@@ -335,11 +335,11 @@
         bind:this={input}
         bind:value={text}
         type="search"
-        placeholder={textEncoder.status === "error" ? "The text model couldn't load. Reload to retry." : "Describe a photo…"}
+        placeholder="Describe a photo…"
         aria-label="Describe a photo to search for"
         aria-describedby={textEncoder.status === "loading" ? "text-model-status" : undefined}
         data-model={textEncoder.status}
-        disabled={disabled || textEncoder.status === "error"}
+        {disabled}
         autocomplete="off"
         spellcheck="false"
       />
@@ -355,6 +355,8 @@
           · {pct(textEncoder.progress)}
         </span>
       </div>
+    {:else if textEncoder.status === "error"}
+      <p class="note">The text model couldn't load. Submit your search to retry. Examples still work.</p>
     {:else if textEncoder.status === "idle"}
       <p class="note">Examples are ready. Custom text loads a 65 MB model on first search.</p>
     {/if}
@@ -362,7 +364,7 @@
       <div class="chips recent" role="group" aria-label="Recent searches">
         <span class="label">Recent</span>
         {#each recent as item (item)}
-          <button onclick={() => searchText(item)} disabled={disabled || textEncoder.status === "error"}>{item}</button>
+          <button onclick={() => searchText(item)} disabled={disabled || busy}>{item}</button>
         {/each}
         <button class="clear" onclick={() => saveRecent([])} aria-label="Clear recent searches" title="Clear recent searches">×</button>
       </div>

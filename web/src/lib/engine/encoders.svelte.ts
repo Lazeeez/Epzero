@@ -71,6 +71,11 @@ class ImageEncoder {
 export const imageEncoder = new ImageEncoder();
 
 class TextEncoder {
+  private startupTimer: ReturnType<typeof setTimeout> | undefined;
+  private watchStartup() {
+    clearTimeout(this.startupTimer);
+    this.startupTimer = setTimeout(() => this.fail("Text model loading stalled. Please retry."), 120_000);
+  }
   status = $state<EncoderStatus>("idle");
   progress = $state(0);
   error = $state("");
@@ -83,15 +88,26 @@ class TextEncoder {
   start() {
     if (this.worker) return;
     this.status = "loading";
-    this.worker = new Worker(new URL("./text.worker.ts", import.meta.url), { type: "module" });
+    this.progress = 0;
+    this.error = "";
+    try {
+      this.worker = new Worker(new URL("./text.worker.ts", import.meta.url), { type: "module" });
+    } catch (cause) {
+      this.fail(String(cause));
+      return;
+    }
+    this.watchStartup();
+    this.worker.onmessageerror = () => this.fail("The text worker returned an unreadable message.");
     this.worker.onerror = (event) => this.fail(event.message || "The encoder worker failed to start.");
     this.worker.onmessage = (event: MessageEvent<FromText>) => {
       const message = event.data;
       switch (message.type) {
         case "progress":
+          this.watchStartup();
           if (message.total > 0) this.progress = Math.min(message.loaded / message.total, 1);
           break;
         case "ready":
+          clearTimeout(this.startupTimer);
           this.status = "ready";
           this.progress = 1;
           break;
@@ -115,6 +131,9 @@ class TextEncoder {
   }
 
   private fail(message: string) {
+    clearTimeout(this.startupTimer);
+    this.worker?.terminate();
+    this.worker = null;
     this.status = "error";
     this.error = message;
     for (const waiter of this.pending.values()) waiter.reject(new Error(message));
@@ -129,6 +148,8 @@ class TextEncoder {
       this.lastMs = 0;
       return new Float32Array(Uint8Array.from(atob(encoded), c => c.charCodeAt(0)).buffer);
     }
+    // A worker that rejected its startup promise cannot recover. Only a new
+    // user query retries, and precomputed examples still bypass the download.
     this.start();
     if (this.status === "error") return Promise.reject(new Error(this.error));
     const seq = ++this.seq;

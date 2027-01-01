@@ -5,6 +5,7 @@ import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { loadArticle, type Article } from "./scripts/article";
 import { PAGES, SITE, type Page } from "./src/lib/pages";
 import { defineConfig, type Plugin } from "vite";
+import { OSS_VERSION } from "./src/lib/releases";
 
 // WebAssembly threads need SharedArrayBuffer, which browsers only expose on cross-origin isolated
 // pages. The dev and preview servers send the isolation headers directly, as Cloudflare does in
@@ -143,6 +144,7 @@ function inlineBoot(): Plugin {
     transformIndexHtml: {
       order: "pre", // before Vite looks at the script tags
       async handler(html) {
+        html = html.replace("__EPZERO_OSS_VERSION__", OSS_VERSION);
         const code = (await readFile(new URL("./src/boot.js", import.meta.url), "utf8")).trim();
         const hash = createHash("sha256").update(code).digest("base64");
         const tag = /<script src="[^"]*boot\.js"><\/script>/;

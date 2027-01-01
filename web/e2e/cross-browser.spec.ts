@@ -36,7 +36,9 @@ test("landing, text search, similar photos, the game and the lab all work", asyn
   await expect(input).toHaveAttribute("data-model", "idle");
   await input.fill("a red apple");
   await input.press("Enter");
-  await expect(input).toHaveAttribute("data-model", "ready", { timeout: 300_000 });
+  await expect(input).toHaveAttribute("data-model", /^(ready|error)$/, { timeout: 300_000 });
+  const loadError = await panel.getByRole("alert").allTextContents();
+  expect(await input.getAttribute("data-model"), loadError.join("\n")).toBe("ready");
   await expect(panel.locator(".results h2")).toContainText("a red apple", { timeout: 60_000 });
   const captions = await panel.locator(".caption > span:first-child").allTextContents();
   expect(captions.filter((c) => /apple/i.test(c)).length, `${browserName}: ${captions.join(" | ")}`).toBeGreaterThanOrEqual(4);

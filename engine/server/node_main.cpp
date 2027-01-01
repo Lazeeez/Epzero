@@ -869,7 +869,7 @@ class NodeService final : public pb::Node::Service {
         s->peer_stub = req->peer().empty() ? nullptr : stub(req->peer());
         if (req->role() == pb::ROLE_REPLICA) {
           // An ex-primary may hold acknowledged-only-locally writes the new primary never saw.
-          s->force_snapshot = previous.role == pb::ROLE_PRIMARY && previous.epoch < req->epoch();
+          s->force_snapshot = s->force_snapshot || (previous.role == pb::ROLE_PRIMARY && previous.epoch < req->epoch());
           start_catch_up = true;
         }
       }
@@ -1415,11 +1415,19 @@ class NodeService final : public pb::Node::Service {
       struct ActiveGuard {
         Shard* s;
         std::shared_ptr<std::atomic<bool>> done;
+        // Assign() can invalidate a completed fetch as soon as mu is released.
+        // Retire this worker before unlocking, or Assign may see it as active
+        // and skip the only catch-up request for the new assignment.
+        bool retired = false;
+        void retire_locked() {
+          s->catching_up = false;
+          s->catch_up_active = false;
+          retired = true;
+        }
         ~ActiveGuard() {
-          {
+          if (!retired) {
             std::unique_lock lock(s->mu);
-            s->catching_up = false;
-            s->catch_up_active = false;
+            retire_locked();
           }
           s->caught_up.notify_all();
           done->store(true, std::memory_order_release);
@@ -1433,7 +1441,10 @@ class NodeService final : public pb::Node::Service {
         {
           std::unique_lock lock(s->mu);
           a = s->assignment();
-          if (a.role != pb::ROLE_REPLICA || a.peer.empty() || s->in_sync) return;
+          if (a.role != pb::ROLE_REPLICA || a.peer.empty() || s->in_sync) {
+            active_guard.retire_locked();
+            return;
+          }
           s->catching_up = true;
           req.set_shard(id);
           req.set_epoch(a.epoch);
@@ -1487,6 +1498,7 @@ class NodeService final : public pb::Node::Service {
             s->force_snapshot = true;  // start over from a snapshot next time
           }
           s->catching_up = false;
+          if (caught) active_guard.retire_locked();
         }
         s->caught_up.notify_all();
         if (caught) {

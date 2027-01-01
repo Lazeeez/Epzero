@@ -2,6 +2,30 @@
 
 Use Epzero's C++20 SIMD HNSW + Okapi BM25 hybrid search and crash-safe CRC32C WAL directly inside SQLite queries—composable with SQLite's built-in `json_each()` for full SQL `JOIN`s.
 
+## Transactions
+
+**SQLite rollback does not undo direct calls to epzero_upsert or epzero_remove.**
+These scalar functions mutate a separate store. A rolled-back row can still
+occupy a search result slot, even if an SQL join hides it.
+
+For rollback-safe document edits, use the [Python outbox example](transactional_sync.py).
+Run `conn.executescript(SCHEMA)` once during setup, then edit `documents`
+in ordinary SQLite transactions. After commit, call `drain(conn)` until it
+returns zero, with the Epzero store open as `docs`. The triggers queue IDs
+in the same transaction as the document. Rolling back discards those edits.
+
+`progress(conn)` returns the submitted edit count, the last fully applied edit
+count and the number of queued IDs. The applied count advances only when a
+flush and acknowledgement leave the queue empty. Counts start when the
+progress triggers are installed. Read from a separate connection to observe
+only committed changes.
+
+This is eventual consistency. Search can lag until the queue drains. A failed
+batch can leave a partial projection, so retry before serving fresh results.
+Use a persistent SQLite database and one consumer. Each batch holds a writer
+lock through the Epzero flush. Keep batches small and backfill the queue
+explicitly for documents created before the triggers were installed.
+
 ## Build
 
 Built automatically alongside `epzero_c` when `-DEPZERO_BUILD_SQLITE_EXT=ON` (default when `-DEPZERO_BUILD_C_API=ON`):

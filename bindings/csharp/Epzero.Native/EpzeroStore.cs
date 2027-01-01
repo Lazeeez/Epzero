@@ -220,13 +220,14 @@ public sealed class EpzeroStore : IDisposable
     {
         ThrowIfDisposed();
         int n = labels.Length;
-        if (n == 0) return;
-        if (vectors.Length != n * (int)_dim)
-            throw new ArgumentException($"Expected vectors length {n * (int)_dim}, got {vectors.Length}.");
+        long expectedLength = (long)n * _dim;
+        if (vectors.Length != expectedLength)
+            throw new ArgumentException($"Expected vectors length {expectedLength}, got {vectors.Length}.");
         if (texts is not null && texts.Length != n)
             throw new ArgumentException("texts length must match labels length.");
         if (metadatasJson is not null && metadatasJson.Length != n)
             throw new ArgumentException("metadatasJson length must match labels length.");
+        if (n == 0) return;
 
         IntPtr[]? textPtrs = texts is not null ? new IntPtr[n] : null;
         IntPtr[]? metaPtrs = metadatasJson is not null ? new IntPtr[n] : null;

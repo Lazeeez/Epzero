@@ -23,7 +23,7 @@ export default defineConfig({
     // Core journeys in the other two engines (Safari ships WebKit).
     {
       name: "firefox",
-      testMatch: /cross-browser\.spec\.ts/,
+      testMatch: /(cross-browser|text-loading)\.spec\.ts/,
       use: { ...devices["Desktop Firefox"], baseURL: deployed ?? "http://localhost:4173/" },
     },
     {

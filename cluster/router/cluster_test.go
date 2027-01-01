@@ -305,6 +305,28 @@ func TestSidecarWalCrashRecoveryAndCompact(t *testing.T) {
 		return true
 	})
 
+	// Reconcile the same replica repeatedly as happens on overlapping node-up
+	// events. Poll the actual node instead of accepting a cached router status.
+	sh := r.View().Shards[0]
+	replica := r.nodes[sh.Replica].client
+	for i := 0; i < 32; i++ {
+		if err := replica.Assign(ctx, Assignment{Shard: sh.ID, Epoch: sh.Epoch, Role: RoleReplica, Peer: r.nodes[sh.Primary].cfg.Addr}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, "replica after repeated assignment", 20*time.Second, func() bool {
+		status, err := replica.Status(ctx)
+		if err != nil {
+			return false
+		}
+		for _, copy := range status.Shards {
+			if copy.Shard == sh.ID {
+				return copy.InSync && copy.Epoch == sh.Epoch
+			}
+		}
+		return false
+	})
+
 	// Upsert sparse and binary items across all shards; verify sidecars.wal records them.
 	sparseItems := []SparseItem{
 		{Label: 101, Indices: []uint32{1, 5, 9}, Values: []float32{2.0, 1.0, 0.5}},

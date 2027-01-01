@@ -170,6 +170,7 @@ void write_all(int fd, const void* data, std::size_t size) {
       if (errno == EINTR) continue;
       fail_errno("write failed");
     }
+    if (!n) throw std::runtime_error("write made no progress");
     p += n;
     size -= static_cast<std::size_t>(n);
   }
@@ -184,9 +185,9 @@ void sync_dir(const fs::path& dir) {
   (void)dir;
 #else
   const int fd = sys::open(dir, O_RDONLY | O_DIRECTORY);
-  if (fd < 0) return;
-  (void)sys::sync(fd);
-  sys::close(fd);
+  if (fd < 0) fail_errno("open directory for sync");
+  const auto result = ::fsync(fd);
+  if (sys::close(fd) != 0 || result != 0) throw std::runtime_error("directory sync failed");
 #endif
 }
 
@@ -307,6 +308,112 @@ struct epzero_store {
   int docs_wal_fd = -1;
   std::size_t docs_wal_bytes = 0;
   std::size_t docs_wal_ops = 0;
+
+  // A published redo file owns this batch until both journals are durable.
+  // Never continue serving a handle after a partially applied batch.
+  mutable std::shared_mutex batch_mu;
+  bool recovery_required = false;
+
+  void check_ready() const {
+    if (recovery_required) throw std::runtime_error("interrupted batch: close and reopen the store");
+  }
+
+  void stage_batch(const std::vector<std::uint8_t>& frames, const float* vectors, std::size_t count) {
+    const auto tmp = dir / "c_batch.tmp";
+    const auto pending = dir / "c_batch.redo";
+    if (fs::exists(pending)) throw std::runtime_error("pending batch: reopen the store");
+    std::vector<std::uint8_t> bytes;
+    put_pod(bytes, std::uint32_t{0x31425045});  // EPB1
+    put_pod(bytes, static_cast<std::uint32_t>(db->dim()));
+    put_pod(bytes, static_cast<std::uint64_t>(count));
+    const auto* data = reinterpret_cast<const std::uint8_t*>(vectors);
+    bytes.insert(bytes.end(), data, data + count * db->dim() * sizeof(float));
+    bytes.insert(bytes.end(), frames.begin(), frames.end());
+    put_pod(bytes, epzero::crc32c(bytes.data(), bytes.size()));
+    // A leftover temp file was never published and cannot have changed either WAL.
+    if (fs::is_regular_file(tmp)) fs::remove(tmp);
+    const int fd = sys::open(tmp, O_CREAT | O_EXCL | O_WRONLY);
+    if (fd < 0) fail_errno("create c_batch.tmp");
+    try {
+      write_all(fd, bytes.data(), bytes.size());
+      sync_fd(fd);
+    } catch (...) {
+      sys::close(fd);
+      throw;
+    }
+    if (sys::close(fd) != 0) fail_errno("close c_batch.tmp");
+    fs::rename(tmp, pending);
+    recovery_required = true;
+    sync_dir(dir);
+  }
+
+  void finish_batch() {
+    db->flush();
+    sync_fd(docs_wal_fd);
+    sync_dir(dir);
+    if (!fs::remove(dir / "c_batch.redo")) throw std::runtime_error("missing batch redo file");
+    sync_dir(dir);
+    recovery_required = false;
+  }
+
+  void recover_batch() {
+    const auto path = dir / "c_batch.redo";
+    if (!fs::exists(path)) return;
+    const auto size = fs::file_size(path);
+    if (size < 20 || size > SIZE_MAX) throw std::runtime_error("invalid c_batch.redo size");
+    const int fd = sys::open(path, O_RDONLY);
+    if (fd < 0) fail_errno("open c_batch.redo");
+    std::vector<std::uint8_t> bytes;
+    try {
+      bytes = read_all_fd(fd, static_cast<std::size_t>(size));
+    } catch (...) {
+      sys::close(fd);
+      throw;
+    }
+    sys::close(fd);
+    if (bytes.size() != size) throw std::runtime_error("short read of c_batch.redo");
+    const std::size_t end = bytes.size() - 4;
+    std::size_t pos = 0;
+    std::uint32_t magic, dim, crc;
+    std::uint64_t count;
+    std::memcpy(&crc, bytes.data() + end, 4);
+    if (epzero::crc32c(bytes.data(), end) != crc ||
+        !get_pod(bytes.data(), end, pos, magic) || magic != 0x31425045 ||
+        !get_pod(bytes.data(), end, pos, dim) || dim != db->dim() || dim == 0 ||
+        !get_pod(bytes.data(), end, pos, count) || !count ||
+        count > (end - pos) / (sizeof(float) * std::uint64_t{dim} + 25)) {
+      throw std::runtime_error("corrupt or incompatible c_batch.redo");
+    }
+    std::vector<float> vectors(static_cast<std::size_t>(count) * dim);
+    std::memcpy(vectors.data(), bytes.data() + pos, vectors.size() * sizeof(float));
+    pos += vectors.size() * sizeof(float);
+    for (float v : vectors) {
+      if (!std::isfinite(v)) throw std::runtime_error("invalid batch vector");
+    }
+    const auto start = pos;
+    std::vector<std::uint64_t> labels(static_cast<std::size_t>(count));
+    for (auto& label : labels) {
+      std::uint32_t len, frame_crc, text, meta;
+      std::uint8_t op;
+      if (!get_pod(bytes.data(), end, pos, len) || !get_pod(bytes.data(), end, pos, frame_crc) ||
+          len < 17 || len > end - pos || epzero::crc32c(bytes.data() + pos, len) != frame_crc ||
+          !get_pod(bytes.data(), end, pos, op) || op != kDocOpUpsert ||
+          !get_pod(bytes.data(), end, pos, label) || !get_pod(bytes.data(), end, pos, text) ||
+          !get_pod(bytes.data(), end, pos, meta) || 17ull + text + meta != len) {
+        throw std::runtime_error("invalid batch document frame");
+      }
+      const auto* str = reinterpret_cast<const char*>(bytes.data() + pos);
+      docs[label] = DocEntry{std::string(str, text), std::string(str + text, meta)};
+      pos += len - 17;
+    }
+    if (pos != end) throw std::runtime_error("trailing batch data");
+    for (std::size_t i = 0; i < labels.size(); ++i) {
+      db->upsert(labels[i], vectors.data() + i * dim);
+    }
+    append_docs_wal_locked(std::vector<std::uint8_t>(bytes.begin() + start, bytes.begin() + end));
+    docs_wal_ops += labels.size() - 1;
+    finish_batch();
+  }
 
   ~epzero_store() {
     if (docs_wal_fd >= 0) sys::close(docs_wal_fd);
@@ -785,6 +892,7 @@ EPZERO_API epzero_store_t* epzero_store_open(const char* dir,
     }
     store->load_docs_snapshot();
     store->open_and_replay_docs_wal();
+    store->recover_batch();
     store->reconcile_with_db_and_rebuild_text();
     return store.release();
   } catch (const std::exception& e) {
@@ -827,6 +935,7 @@ EPZERO_API int epzero_store_upsert(epzero_store_t* store,
     const std::string_view meta_sv = metadata_json_utf8 ? std::string_view(metadata_json_utf8) : std::string_view{};
 
     std::lock_guard wlock(store->write_mu);
+    store->check_ready();
 
     // Log doc sidecar first, then commit vector WAL + HNSW. On crash between the two,
     // reopen reconciles docs against db->contains(label), preventing orphaned doc rows.
@@ -881,6 +990,11 @@ EPZERO_API int epzero_store_upsert_batch(epzero_store_t*    store,
     }
 
     std::lock_guard wlock(store->write_mu);
+    store->check_ready();
+    if (count > SIZE_MAX / 64 || count > SIZE_MAX / sizeof(float) / dim) {
+      set_error("batch size overflow");
+      return EPZERO_ERR_INVALID_ARG;
+    }
     std::vector<std::uint8_t> batch_frames;
     batch_frames.reserve(count * 64);
 
@@ -898,11 +1012,13 @@ EPZERO_API int epzero_store_upsert_batch(epzero_store_t*    store,
       encode_doc_upsert_frame(batch_frames, labels[i], text_sv, meta_sv);
     }
 
-    store->append_docs_wal_locked(batch_frames);
+    std::unique_lock batch_lock(store->batch_mu);
+    store->stage_batch(batch_frames, vectors, count);
     for (std::size_t i = 0; i < count; ++i) {
       const float* vec = vectors + i * static_cast<std::size_t>(dim);
       store->db->upsert(labels[i], vec);
     }
+    store->append_docs_wal_locked(batch_frames);
     {
       std::unique_lock dlock(store->doc_mu);
       for (std::size_t i = 0; i < count; ++i) {
@@ -923,6 +1039,7 @@ EPZERO_API int epzero_store_upsert_batch(epzero_store_t*    store,
       }
     }
     store->docs_wal_ops += (count > 0 ? count - 1 : 0);
+    store->finish_batch();
     store->maybe_checkpoint_docs_locked();
     return EPZERO_OK;
   } catch (const std::exception& e) {
@@ -941,6 +1058,7 @@ EPZERO_API int epzero_store_remove(epzero_store_t* store, uint64_t label) {
       return EPZERO_ERR_INVALID_ARG;
     }
     std::lock_guard wlock(store->write_mu);
+    store->check_ready();
     const auto removed_vec = store->db->remove(label);
     bool removed_doc = false;
     {
@@ -979,6 +1097,8 @@ EPZERO_API int epzero_store_search_dense(epzero_store_t* store,
       set_error("store handle must not be null");
       return EPZERO_ERR_INVALID_ARG;
     }
+    std::shared_lock batch_lock(store->batch_mu);
+    store->check_ready();
     if (!query || !out_count) {
       set_error("query and out_count must not be null");
       return EPZERO_ERR_INVALID_ARG;
@@ -1025,6 +1145,8 @@ EPZERO_API int epzero_store_search_hybrid(epzero_store_t* store,
       set_error("store handle must not be null");
       return EPZERO_ERR_INVALID_ARG;
     }
+    std::shared_lock batch_lock(store->batch_mu);
+    store->check_ready();
     if (!out_count) {
       set_error("out_count must not be null");
       return EPZERO_ERR_INVALID_ARG;
@@ -1100,6 +1222,8 @@ EPZERO_API int epzero_store_get_vector(epzero_store_t* store,
       set_error("store handle must not be null");
       return EPZERO_ERR_INVALID_ARG;
     }
+    std::shared_lock batch_lock(store->batch_mu);
+    store->check_ready();
     if (!out_vector) {
       set_error("out_vector must not be null");
       return EPZERO_ERR_INVALID_ARG;
@@ -1128,6 +1252,8 @@ EPZERO_API char* epzero_store_get_metadata_json(epzero_store_t* store, uint64_t 
       set_error("store handle must not be null");
       return nullptr;
     }
+    std::shared_lock batch_lock(store->batch_mu);
+    store->check_ready();
     std::shared_lock dlock(store->doc_mu);
     const auto it = store->docs.find(label);
     if (it == store->docs.end()) {
@@ -1154,6 +1280,8 @@ EPZERO_API int epzero_store_live_labels(epzero_store_t* store,
       set_error("store handle must not be null");
       return EPZERO_ERR_INVALID_ARG;
     }
+    std::shared_lock batch_lock(store->batch_mu);
+    store->check_ready();
     if (!out_count) {
       set_error("out_count must not be null");
       return EPZERO_ERR_INVALID_ARG;
@@ -1179,7 +1307,14 @@ EPZERO_API size_t epzero_store_count(epzero_store_t* store) {
     set_error("store handle must not be null");
     return 0;
   }
-  return store->db->size();
+  try {
+    std::shared_lock batch_lock(store->batch_mu);
+    store->check_ready();
+    return store->db->size();
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return 0;
+  }
 }
 
 EPZERO_API int epzero_store_flush(epzero_store_t* store) {
@@ -1190,6 +1325,7 @@ EPZERO_API int epzero_store_flush(epzero_store_t* store) {
       return EPZERO_ERR_INVALID_ARG;
     }
     std::lock_guard wlock(store->write_mu);
+    store->check_ready();
     store->db->flush();
     if (store->docs_wal_fd >= 0) sync_fd(store->docs_wal_fd);
     return EPZERO_OK;
@@ -1209,6 +1345,7 @@ EPZERO_API int epzero_store_compact(epzero_store_t* store) {
       return EPZERO_ERR_INVALID_ARG;
     }
     std::lock_guard wlock(store->write_mu);
+    store->check_ready();
     (void)store->db->compact();
     store->db->checkpoint();
     store->checkpoint_docs_locked();
@@ -1231,6 +1368,8 @@ EPZERO_API char* epzero_store_health_json(epzero_store_t* store) {
       set_error("store handle must not be null");
       return nullptr;
     }
+    std::shared_lock batch_lock(store->batch_mu);
+    store->check_ready();
     const auto h = store->db->health();
     const auto indeg = store->db->in_degree_stats();
     const std::size_t text_docs = (store->enable_text && store->text) ? store->text->size() : 0;

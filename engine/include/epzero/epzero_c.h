@@ -158,7 +158,12 @@ EPZERO_API int epzero_store_upsert(epzero_store_t* store,
                                    const char*     text_utf8,
                                    const char*     metadata_json_utf8);
 
-/* Batch-inserts or replaces `count` documents in a single lock & WAL write pass.
+/* Batch-inserts or replaces documents under a single writer lock.
+ * Before applying rows, the store publishes c_batch.redo. On interruption,
+ * reopening completes that entire batch, including text and metadata. A failed
+ * call after publication may therefore commit. Close and reopen on I/O errors.
+ * Batches sync both journals even in deferred sync modes. Use a single writer
+ * handle per store directory. Reopen with this version before downgrading.
  * `vectors` is a contiguous row-major array of `count * dim` floats.
  * `texts_utf8` and `metadatas_json_utf8` may be NULL or arrays of `count` pointers
  * (individual entries may also be NULL).

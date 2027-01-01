@@ -353,10 +353,13 @@ impl Store {
         metadatas_json: Option<&[Option<&str>]>,
     ) -> Result<(), EpzeroError> {
         let count = labels.len();
-        if count == 0 {
+        if count == 0 && vectors.is_empty()
+            && texts.map_or(true, |rows| rows.is_empty())
+            && metadatas_json.map_or(true, |rows| rows.is_empty())
+        {
             return Ok(());
         }
-        if dim == 0 || vectors.len() != count * (dim as usize) {
+        if count == 0 || dim == 0 || count.checked_mul(dim as usize) != Some(vectors.len()) {
             return Err(EpzeroError {
                 code: -1,
                 message: "vectors slice length must equal labels.len() * dim".into(),
@@ -584,6 +587,18 @@ mod tests {
                 .unwrap();
             assert_eq!(store.len(), 4);
             assert_eq!(store.metadata_json(3).unwrap(), r#"{"batch":true}"#);
+            assert!(store.upsert_batch(&[], &[1.0], 4, None, None).is_err());
+            assert!(store.upsert_batch(&[], &[], 4, Some(&[Some("extra")]), None).is_err());
+            assert!(store.upsert_batch(&[1], &[], 0, None, None).is_err());
+            assert_eq!(store.len(), 4);
+            store.upsert_batch(&[1 << 40], &[0., 0., 0., 1.], 4,
+                Some(&[Some("京都")]), Some(&[Some(r#"{"city":"京都"}"#)])).unwrap();
+            store.flush().unwrap();
+        }
+        {
+            let store = Store::open(dir_str, 4, Metric::Cosine, 64, 16, 100, SyncMode::Always, true).unwrap();
+            assert_eq!(store.len(), 5);
+            assert_eq!(store.metadata_json(1 << 40).unwrap(), r#"{"city":"京都"}"#);
         }
 
         let _ = std::fs::remove_dir_all(&dir);
