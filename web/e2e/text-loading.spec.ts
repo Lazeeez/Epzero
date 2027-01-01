@@ -5,6 +5,25 @@ import { expect, test } from "@playwright/test";
 // Without the service worker: its requests bypass the test's hold on the download.
 test.use({ serviceWorkers: "block" });
 
+test("a stalled model request retries automatically and keeps the query", async ({ page }) => {
+  test.setTimeout(300_000);
+  let attempts = 0;
+  await page.route("**/text_model_quantized.onnx", route => {
+    // Hold the first request before headers until the worker aborts it.
+    if (++attempts > 1) return route.continue();
+  });
+  await page.goto("try");
+  await page.getByRole("button", { name: /Load photo index/ }).click();
+  const panel = page.getByRole("complementary", { name: "Search" });
+  const input = panel.getByRole("searchbox", { name: "Describe a photo to search for" });
+  await input.fill("a train beside a lake", { timeout: 150_000 });
+  await input.press("Enter");
+  await expect.poll(() => attempts, { timeout: 60_000 }).toBeGreaterThan(1);
+  await expect(input).toHaveAttribute("data-model", "ready", { timeout: 150_000 });
+  await expect(panel.locator(".results h2")).toContainText("a train beside a lake");
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+});
+
 test("an incomplete cached model is discarded before inference", async ({ page }) => {
   test.setTimeout(300_000);
   await page.goto("try");

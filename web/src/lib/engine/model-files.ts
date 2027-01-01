@@ -84,12 +84,26 @@ async function download(url: string, size: number, onbytes: (n: number) => void,
     }
     await cache?.delete(url).catch(() => false);
   }
-  // A 65 MB download can be cut off mid-stream (flaky Wi-Fi, a proxy): retry with backoff.
+  // Track inactivity per file. Other parallel downloads can keep the worker's
+  // aggregate progress moving while one request is stuck, even before headers.
   for (let attempt = 1; ; attempt++) {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const watch = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(), 20_000);
+    };
+    watch();
     try {
-      const response = await fetch(url, { cache: attempt === 1 ? "default" : "reload" });
+      const response = await fetch(url, {
+        cache: attempt === 1 ? "default" : "reload",
+        signal: controller.signal,
+      });
       if (!response.ok) throw new Error(`${response.status} ${response.statusText} for ${url}`);
-      const bytes = await read(response, size, onbytes);
+      const bytes = await read(response, size, (loaded) => {
+        watch();
+        onbytes(loaded);
+      });
       if (!bytes.length || (pinnedBinary && bytes.byteLength !== size)) {
         throw new Error(`Incomplete model asset ${url}: received ${bytes.byteLength} bytes, expected ${size}`);
       }
@@ -97,9 +111,14 @@ async function download(url: string, size: number, onbytes: (n: number) => void,
       return bytes;
     } catch (error) {
       onbytes(0);
-      if (attempt >= 4) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** (attempt - 1)));
+      if (attempt >= 4) {
+        if (controller.signal.aborted) throw new Error(`Download stalled: ${url}`);
+        throw error;
+      }
+    } finally {
+      clearTimeout(timer);
     }
+    await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** (attempt - 1)));
   }
 }
 

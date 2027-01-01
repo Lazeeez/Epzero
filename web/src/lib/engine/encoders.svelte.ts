@@ -1,6 +1,7 @@
 // CLIP encoders that turn a description or an image into a query vector. Each runs in its own
 // worker and only downloads its model on first use.
 import examples from "./example-queries.json";
+import vectors from "./example-vectors.json";
 import type { FromImage } from "./image.worker";
 import type { FromText } from "./text.worker";
 
@@ -19,7 +20,15 @@ class ImageEncoder {
   start() {
     if (this.worker) return;
     this.status = "loading";
-    this.worker = new Worker(new URL("./image.worker.ts", import.meta.url), { type: "module" });
+    this.progress = 0;
+    this.error = "";
+    try {
+      this.worker = new Worker(new URL("./image.worker.ts", import.meta.url), { type: "module" });
+    } catch (cause) {
+      this.fail(String(cause));
+      return;
+    }
+    this.worker.onmessageerror = () => this.fail("The image worker returned an unreadable message.");
     this.worker.onerror = (event) => this.fail(event.message || "The encoder worker failed to start.");
     this.worker.onmessage = (event: MessageEvent<FromImage>) => {
       const message = event.data;
@@ -51,6 +60,8 @@ class ImageEncoder {
   }
 
   private fail(message: string) {
+    this.worker?.terminate();
+    this.worker = null;
     this.status = "error";
     this.error = message;
     for (const waiter of this.pending.values()) waiter.reject(new Error(message));
@@ -143,7 +154,6 @@ class TextEncoder {
   async encode(text: string): Promise<Float32Array> {
     // Precomputed examples also work offline and never start an encoder worker.
     if (examples.includes(text)) {
-      const { default: vectors } = await import("./example-vectors.json");
       const encoded = vectors[text as keyof typeof vectors];
       this.lastMs = 0;
       return new Float32Array(Uint8Array.from(atob(encoded), c => c.charCodeAt(0)).buffer);

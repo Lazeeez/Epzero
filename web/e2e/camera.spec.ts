@@ -17,6 +17,23 @@ test.use({
   permissions: ["camera"],
 });
 
+test.describe("camera worker recovery", () => {
+  // Otherwise the service worker can satisfy the request before page.route sees it.
+  test.use({ serviceWorkers: "block" });
+
+  test("a failed image worker can be restarted without losing the camera", async ({ page }) => {
+    test.setTimeout(350_000);
+    await page.route("**/assets/image.worker-*.js", route => route.abort(), { times: 1 });
+    const panel = await openCamera(page);
+    await panel.getByRole("button", { name: /Point your camera/ }).click();
+    const retry = panel.getByRole("button", { name: "Retry image model" });
+    await expect(retry).toBeVisible({ timeout: 30_000 });
+    await retry.click();
+    await expect(panel.getByRole("button", { name: "Capture & search" })).toBeEnabled({ timeout: 200_000 });
+    await expect(retry).toHaveCount(0);
+  });
+});
+
 test.describe("camera, permission granted", () => {
   test("preview shows frames; capture, live mode and turning off all work", async ({ page }) => {
     test.setTimeout(400_000);

@@ -388,7 +388,10 @@
       ondragleave={() => (dragging = false)}
       ondrop={(e) => (e.preventDefault(), (dragging = false), onFiles(e.dataTransfer?.files))}
     >
-      <input type="file" accept="image/*" onchange={(e) => onFiles((e.currentTarget as HTMLInputElement).files)} {disabled} />
+      <input type="file" accept="image/*" onchange={(e) => {
+        onFiles(e.currentTarget.files);
+        e.currentTarget.value = ""; // Allow choosing the same photo after a failed download.
+      }} {disabled} />
       {#if preview}
         <img src={preview} alt="Your query" />
       {:else}
@@ -397,7 +400,7 @@
       <span>
         <strong>Drop a photo</strong>, choose one, or paste from the clipboard.
         {#if imageEncoder.status === "loading"}<br /><em>Loading the CLIP image model… {pct(imageEncoder.progress)}</em>{/if}
-        {#if imageEncoder.status === "error"}<br /><em class="bad">The image model couldn't load. Reload to retry.</em>{/if}
+        {#if imageEncoder.status === "error"}<br /><em class="bad">The image model couldn't load. Choose a photo to retry.</em>{/if}
       </span>
       {#if busy}<span class="spinner" aria-hidden="true"></span>{/if}
     </label>
@@ -450,7 +453,10 @@
         </button>
       {/if}
       {#if imageEncoder.status === "loading"}<p class="note">Loading the CLIP image model… {pct(imageEncoder.progress)}</p>{/if}
-      {#if imageEncoder.status === "error"}<p class="note bad">The image model couldn't load. Reload to retry.</p>{/if}
+      {#if imageEncoder.status === "error"}
+        <p class="note bad">The image model couldn't load.</p>
+        <button class="btn btn-ghost" onclick={() => imageEncoder.start()}>Retry image model</button>
+      {/if}
     </div>
   {/if}
 
