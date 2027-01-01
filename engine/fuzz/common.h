@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 #include "epzero/hnsw.h"
 
@@ -34,8 +35,10 @@ inline void write_bytes(const std::filesystem::path& path, const std::uint8_t* d
 
 // Whatever was loaded must also be safe to use: a search touches every structure it rebuilt.
 inline void exercise(const HnswIndex& index) {
-  const float query[kDim] = {0.1f, 0.2f, 0.3f, 0.4f};
-  for (const auto& hit : index.search(query, 5, {.ef = 16})) (void)hit;
+  // Loaded snapshots need not have the same dimension as small_params().
+  std::vector<float> query(index.params().dim);
+  for (std::size_t i = 0; i < query.size(); ++i) query[i] = 0.1f * static_cast<float>(1 + i % kDim);
+  for (const auto& hit : index.search(query.data(), 5, {.ef = 16})) (void)hit;
 }
 
 }  // namespace epzero::fuzz
