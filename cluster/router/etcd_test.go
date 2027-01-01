@@ -84,13 +84,13 @@ func TestTwoRoutersShareTheMapThroughEtcd(t *testing.T) {
 	}
 	ctxA, stopA := context.WithCancel(ctx)
 	c.Start(ctxA) // router A ("router")
+	// Bootstrap starts campaigning. A must lead first because the test stops A below.
+	waitFor(t, "router A to lead", 10*time.Second, c.Router.Leading)
 	b, err := c.AddRouter("router-b", router.NewEtcdStore(dial(), "test", 1))
 	if err != nil {
 		t.Fatal(err)
 	}
 	b.Bootstrap(ctx)
-	// The failover below stops A. Let it win the election before B campaigns.
-	waitFor(t, "router A to lead", 10*time.Second, c.Router.Leading)
 	go b.Run(ctx)
 
 	if b.Leading() {
