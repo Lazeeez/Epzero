@@ -11,9 +11,9 @@ import tempfile
 from pathlib import Path
 
 if __package__:
-    from .transactional_sync import SCHEMA, drain, progress
+    from .transactional_sync import SCHEMA, ProjectionBusy, drain, install, progress, search_committed
 else:
-    from transactional_sync import SCHEMA, drain, progress
+    from transactional_sync import SCHEMA, ProjectionBusy, drain, install, progress, search_committed
 
 
 def check_transactions(conn: sqlite3.Connection) -> None:
@@ -47,6 +47,85 @@ def check_transactions(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT INTO pending_vectors VALUES (42)")
     conn.commit()
     assert drain(conn) == 1
+
+
+def check_concurrent_edits(ext_path: str, tmp: str, journal: str) -> None:
+    database = str(Path(tmp) / f"{journal}.db")
+    store = str(Path(tmp) / f"{journal}-index")
+    conn = sqlite3.connect(database, timeout=0)
+    writer = sqlite3.connect(database, timeout=0)
+    try:
+        conn.execute(f"PRAGMA journal_mode={journal}")
+        conn.enable_load_extension(True)
+        conn.load_extension(ext_path)
+        conn.enable_load_extension(False)
+        conn.execute("SELECT epzero_open('docs', ?, 4, 'cosine', 1)", (store,))
+        conn.execute("CREATE TABLE documents (id INTEGER PRIMARY KEY, embedding TEXT NOT NULL, body TEXT NOT NULL)")
+        conn.executemany("INSERT INTO documents VALUES (?, '[1,0,0,0]', 'old')", [(1,), (2,), (3,)])
+        for operation in (install, lambda c: search_committed(c, '[1,0,0,0]')):
+            try:
+                operation(conn)
+            except ValueError:
+                assert conn.in_transaction
+            else:
+                raise AssertionError("must not implicitly commit the caller's transaction")
+        conn.commit()
+        install(conn)
+        assert progress(conn) == (0, 0, 3)
+        try:
+            search_committed(conn, '[1,0,0,0]', batch_size=1, max_batches=1)
+        except ProjectionBusy:
+            assert progress(conn) == (0, 0, 2)
+        else:
+            raise AssertionError("must not return partial search results")
+
+        # Trigger a second connection precisely at the durable flush. With a
+        # writer lock spanning the batch, this zero-timeout commit would fail.
+        writer.execute("DELETE FROM documents WHERE id=1")
+        writer.commit()
+        changed = []
+        def during_flush(statement):
+            if statement.startswith("SELECT epzero_flush"):
+                with writer:
+                    writer.execute("INSERT INTO documents VALUES (1, '[0,1,0,0]', 'recreated')")
+                    writer.execute("UPDATE documents SET body='edited' WHERE id=2")
+                    writer.execute("DELETE FROM documents WHERE id=3")
+                    writer.execute("INSERT INTO documents VALUES (4, '[0,0,1,0]', 'new')")
+                changed.append(True)
+
+        conn.set_trace_callback(during_flush)
+        assert drain(conn) == 3
+        conn.set_trace_callback(None)
+        assert changed == [True] and progress(conn) == (5, 0, 4)
+        try:
+            search_committed(conn, '[1,0,0,0]', max_batches=0)
+        except ProjectionBusy:
+            pass
+        else:
+            raise AssertionError("a non-draining search must reject a stale index")
+        hits = search_committed(conn, struct.pack("<4f", 0, 1, 0, 0), batch_size=2)
+        assert hits[0]["id"] == 1 and {hit["id"] for hit in hits} == {1, 2, 4}
+        assert progress(conn) == (5, 5, 0)
+        install(conn)
+        assert progress(conn) == (5, 5, 0)
+        with writer:
+            writer.execute("UPDATE documents SET id=7 WHERE id=2")
+        assert search_committed(conn, '[1,0,0,0]', k=1)[0]["id"] == 7
+        with writer:
+            writer.execute("UPDATE documents SET embedding='[0,1]' WHERE id=7")
+        try:
+            search_committed(conn, '[0,1,0,0]')
+        except sqlite3.OperationalError:
+            assert not conn.in_transaction and progress(conn) == (7, 6, 1)
+        else:
+            raise AssertionError("projection errors must leave work pending")
+        with writer:
+            writer.execute("UPDATE documents SET embedding='[0,0,0,1]' WHERE id=7")
+        assert search_committed(conn, '[0,0,0,1]', k=1)[0]["id"] == 7
+        assert progress(conn) == (8, 8, 0)
+    finally:
+        writer.close()
+        conn.close()
 
 
 def check_ack_crash(ext_path: str, tmp: str) -> None:
@@ -93,6 +172,8 @@ def main() -> None:
         raise AssertionError("acknowledgment was never reached")
 
     with tempfile.TemporaryDirectory(prefix="sqlite_epzero_test_") as tmp:
+        for journal in ("WAL", "DELETE"):
+            check_concurrent_edits(ext_path, tmp, journal)
         check_ack_crash(ext_path, tmp)
         store_dir = str(Path(tmp) / "store")
         conn = sqlite3.connect(":memory:")
@@ -162,7 +243,7 @@ def main() -> None:
         assert reopened == 2, f"expected 2 persisted docs after reopen, got {reopened}"
         conn2.close()
 
-    print("sqlite-epzero E2E test PASSED (dense JOIN, hybrid RRF JOIN, BLOB+JSON vectors, compact & reopen)")
+    print("sqlite-epzero E2E test PASSED (concurrent projection, crash replay, dense and hybrid JOINs, compact & reopen)")
 
 
 if __name__ == "__main__":

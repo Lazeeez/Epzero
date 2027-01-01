@@ -52,9 +52,6 @@ jobs:
           cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DEPZERO_BUILD_NODE=OFF -DEPZERO_BUILD_BENCH=OFF -DEPZERO_BUILD_C_API=ON -DEPZERO_BUILD_SQLITE_EXT=ON
           cmake --build build --target epzero_c sqlite_epzero epzero_tests
           ctest --test-dir build -R CApiTest --output-on-failure
-      - name: Test sqlite-epzero extension (Linux)
-        if: runner.os == 'Linux'
-        run: python3 extensions/sqlite/test_sqlite_epzero.py build/libsqlite_epzero.so
       - name: Test Go cgo bindings (Linux)
         if: runner.os == 'Linux'
         env:
@@ -77,13 +74,27 @@ jobs:
       - name: Package libepzero_c artifact
         shell: bash
         run: |
-          mkdir -p dist/include/epzero dist/lib
+          mkdir -p dist/include/epzero dist/lib dist/sqlite
+          cp extensions/sqlite/{transactional_sync.py,test_sqlite_epzero.py,README.md} dist/sqlite/
           cp engine/include/epzero/epzero_c.h dist/include/epzero/
           cp build/${{ matrix.lib }} dist/lib/
           if [ -f build/epzero_c.lib ]; then cp build/epzero_c.lib dist/lib/; fi
           for ext in build/libsqlite_epzero.so build/libsqlite_epzero.dylib build/sqlite_epzero.dll; do
             if [ -f "$ext" ]; then cp "$ext" dist/lib/; fi
           done
+      - name: Test packaged SQLite projection and native libraries
+        shell: bash
+        working-directory: dist
+        run: |
+          case "$RUNNER_OS" in
+            Linux) python3 -B sqlite/test_sqlite_epzero.py lib/libsqlite_epzero.so ;;
+            Windows) PATH="$PWD/lib:$PATH" python -B sqlite/test_sqlite_epzero.py lib/sqlite_epzero.dll ;;
+            macOS)
+              # The system Python can omit support for loadable SQLite extensions.
+              brew install python@3.12
+              "$(brew --prefix python@3.12)/bin/python3.12" -B sqlite/test_sqlite_epzero.py lib/libsqlite_epzero.dylib
+              ;;
+          esac
       - uses: actions/upload-artifact@v4
         with:
           name: epzero_c-${{ matrix.target }}

@@ -8,11 +8,43 @@ Use Epzero's C++20 SIMD HNSW + Okapi BM25 hybrid search and crash-safe CRC32C WA
 These scalar functions mutate a separate store. A rolled-back row can still
 occupy a search result slot, even if an SQL join hides it.
 
-For rollback-safe document edits, use the [Python outbox example](transactional_sync.py).
-Run `conn.executescript(SCHEMA)` once during setup, then edit `documents`
-in ordinary SQLite transactions. After commit, call `drain(conn)` until it
-returns zero, with the Epzero store open as `docs`. The triggers queue IDs
-in the same transaction as the document. Rolling back discards those edits.
+For rollback-safe edits, use the [Python projection helper](transactional_sync.py)
+with one consumer and a dedicated persistent index. The helper and its test
+are included in the `sqlite/` directory of C API builds from this revision.
+Put that directory on the Python import path. Use a SQLite build with
+extension loading enabled. On Windows put the bundle's `lib` directory on PATH.
+
+```python
+import sqlite3
+from transactional_sync import install, search_committed
+
+conn = sqlite3.connect("documents.sqlite")
+conn.enable_load_extension(True)
+try:
+    conn.load_extension("./lib/libsqlite_epzero.so")  # Linux bundle
+finally:
+    conn.enable_load_extension(False)
+conn.execute("SELECT epzero_open('docs', './docs-index', 4, 'cosine', 1)")
+install(conn)
+with conn:
+    conn.execute("INSERT OR REPLACE INTO documents VALUES (?, ?, ?)",
+                 (42, "[1,0,0,0]", "checkout runbook"))
+print(search_committed(conn, "[1,0,0,0]", k=1))
+conn.close()
+```
+
+`install` creates the schema and queues any existing documents on first setup.
+Subsequent calls preserve progress. The triggers record changes in the
+document transaction, so rollback and savepoints apply to the queue too.
+Use a consumer connection outside an active transaction with
+`read_uncommitted` off. Direct mutations of the same index bypass the queue.
+
+`search_committed` projects at most ten batches of 100 IDs by default.
+It searches only if the queue is empty in the search statement's SQLite
+snapshot. A later commit can enqueue more work. Set `max_batches=0` to
+check freshness without doing any projection. If work remains it raises
+`ProjectionBusy`. Retry after draining more batches. Invalid vectors or
+storage errors propagate to the caller and leave the batch queued.
 
 `progress(conn)` returns the submitted edit count, the last fully applied edit
 count and the number of queued IDs. The applied count advances only when a
@@ -20,11 +52,19 @@ flush and acknowledgement leave the queue empty. Counts start when the
 progress triggers are installed. Read from a separate connection to observe
 only committed changes.
 
-This is eventual consistency. Search can lag until the queue drains. A failed
-batch can leave a partial projection, so retry before serving fresh results.
-Use a persistent SQLite database and one consumer. Each batch holds a writer
-lock through the Epzero flush. Keep batches small and backfill the queue
-explicitly for documents created before the triggers were installed.
+For background synchronization call `drain(conn, limit=100)` until it returns
+zero. It copies a snapshot, updates Epzero and flushes without holding a
+SQLite writer lock. A short transaction then acknowledges only IDs whose
+embedding and body still match that snapshot. The return value counts
+projected IDs, including any that need another pass. Edits to one ID can
+coalesce. Keep batches small to bound memory and writer lock time.
+
+The stores remain eventually consistent. Raw searches can see a partial
+projection after an error. Use one consumer for all drain and fresh search
+calls. Multiple independent writers can edit the SQLite documents. A new
+index for an existing queue needs an explicit rebuild, for example
+`INSERT OR IGNORE INTO pending_vectors SELECT id FROM documents` followed
+by a commit and drain into an empty index.
 
 ## Build
 
