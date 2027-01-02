@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.0, 2 January 2027
+
+- Fixed automatic IDs on dense inserts and durable upserts. Earlier database builds could overwrite a live row after sparse explicit IDs, compaction or concurrent appends. Check existing data against its source and restore lost rows before continuing.
+- Added ShardedIndex and epzero-shards for budgeted builds, calibrated search, verification, online repartitioning of immutable snapshots and verified rollback.
+- Collection retrievals can run concurrently. Mutations wait for readers. Routers can limit shard fanout and require complete responses.
+
 ## 1.5.1, 2 January 2027
 
 - Binary inserts without explicit labels now allocate unused IDs under the writer lock. Earlier versions could replace a live vector after deletion. Check affected indexes against the original data and restore any missing rows from a trusted copy.

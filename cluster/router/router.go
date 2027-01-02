@@ -29,6 +29,8 @@ type NodeConfig struct {
 
 // Config configures a Router.
 type Config struct {
+	// SearchFanout limits concurrent shard requests per query. Zero keeps full parallelism.
+	SearchFanout   int
 	Nodes          []NodeConfig
 	Shards         int
 	Dim            int
@@ -124,6 +126,9 @@ type Router struct {
 
 // New connects to the nodes (lazily) and loads or creates the shard map.
 func New(cfg Config) (*Router, error) {
+	if cfg.SearchFanout < 0 {
+		return nil, fmt.Errorf("search fanout cannot be negative")
+	}
 	if len(cfg.Nodes) < 2 {
 		return nil, fmt.Errorf("need at least 2 nodes for replication, got %d", len(cfg.Nodes))
 	}

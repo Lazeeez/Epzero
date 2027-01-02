@@ -18,6 +18,8 @@ REQUIRED = (
     'src/gpu_cuda.cu', 'src/gpu_stub.cpp', 'src/distance_neon_dotprod.cpp',
     'python/epzero_py.cpp', 'python/epzero/__init__.py', 'python/epzero/ir.py', 'python/epzero/server.py',
     'python/epzero/collection_cli.py', 'python/epzero/collection_ids.py',
+    'python/epzero/sharded.py', 'python/epzero/shard_cli.py',
+    'python/tests/test_sharded.py', 'python/tests/test_concurrent_storage.py',
     'python/epzero/snapshots.py', 'python/epzero/ingest.py',
     'python/tests/test_durable_collection.py', 'python/tests/test_storage_reclamation.py', 'python/tests/test_ingest.py',
     'python/tests/data/collection-released-0.6.0/legacy/vectors.epzero',

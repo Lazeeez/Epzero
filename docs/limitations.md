@@ -2,7 +2,7 @@
 
 [Documentation](README.md) · [Support matrix](python-1.0-contract.md#tested-distribution-matrix) · [Deployment](collection-deployment.md)
 
-These notes cover OSS 1.5.1. See the [Xeon Gold 6226 comparison](server-cpu-20261213.md) and the [CPU pilot](fashion-cpu-20261212.md) for measured operating points.
+These notes cover OSS 1.6.0. See the [Xeon Gold 6226 comparison](server-cpu-20261213.md) and the [CPU pilot](fashion-cpu-20261212.md) for measured operating points.
 
 For the current development branch, see [testing sharded retrieval up to 100M rows](scaling.md).
 
@@ -55,7 +55,7 @@ data to rebuild. Recovery details and the rollback procedure are in the [deploym
 ## Concurrency
 
 - **Searches run at the same time but are not lock-free.** They share a reader lock and a pool of threads.
-- **Operations on one Collection take turns**, in Python and over REST. A batch query can still use several threads. If you
+- **Collection searches can overlap** in Python and over REST. Writers have exclusive access. A batch query can still use several threads. If you
   use the raw index objects directly, coordinating them is up to you.
 - **Adding vectors allows searches and other adds to continue**, until the index has to grow. Growing takes the exclusive
   lock, so reserve capacity up front if that pause matters.

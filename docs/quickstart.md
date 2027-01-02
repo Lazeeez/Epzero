@@ -31,15 +31,15 @@ If you use another supported Python version, change `-3.12` accordingly. If acti
 Use one edition per environment. Both editions provide the same `epzero` module.
 
 ```sh
-python -m pip install "epzero==1.5.1"
+python -m pip install "epzero==1.6.0"
 python -c "import epzero; print(epzero.__version__)"
 ```
 
-You should see `1.5.1`. NumPy installs with the package.
+You should see `1.6.0`. NumPy installs with the package.
 
 ### Confirm your installation
 
-Run `epzero-collection --version`. Expect `epzero-collection oss 1.5.1`. You can also inspect `epzero.__edition__` and `epzero.__version__` in Python. If the versions differ, check which environment your terminal and notebook are using.
+Run `epzero-collection --version`. Expect `epzero-collection oss 1.6.0`. You can also inspect `epzero.__edition__` and `epzero.__version__` in Python. If the versions differ, check which environment your terminal and notebook are using.
 
 ## Search three articles
 
@@ -115,3 +115,14 @@ You should see `billing`. The collection returns a list of `(document ID, score)
 | Unexpected neighbors | Check model revision, normalization, metric and row-to-ID mapping. Measure recall on queries held out from tuning. |
 
 [Python recipes](python-recipes.md) · [Deployment checklist](collection-deployment.md) · [Benchmarks](../BENCHMARKS.md)
+
+## Upgrading existing data
+
+Older builds could reuse an occupied label when an automatic append followed
+custom labels, deletions or compaction. Compare affected rows with the source
+and restore missing values. Upgrading cannot reconstruct overwritten vectors.
+Use explicit, stable labels for updates. Concurrent automatic appends now
+choose unused IDs while holding a write lock.
+
+See [sharded snapshots](scaling.md#immutable-snapshots-larger-than-one-in-memory-graph)
+for building from a memory-mapped matrix, verification, calibration and rollback.

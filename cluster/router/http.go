@@ -88,7 +88,8 @@ func (r *Router) handleSearch(w http.ResponseWriter, req *http.Request) {
 		K      int       `json:"k"`
 		EF     int       `json:"ef"`
 		// "strong" or "eventual"; empty: the router's default.
-		Consistency Consistency `json:"consistency"`
+		Consistency     Consistency `json:"consistency"`
+		RequireComplete bool        `json:"require_complete"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 1<<20)).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -105,6 +106,10 @@ func (r *Router) handleSearch(w http.ResponseWriter, req *http.Request) {
 	result, err := r.SearchWith(req.Context(), body.Vector, body.K, body.EF, body.Consistency)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if body.RequireComplete && result.Partial {
+		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("some shards could not answer"))
 		return
 	}
 	writeJSON(w, http.StatusOK, result)

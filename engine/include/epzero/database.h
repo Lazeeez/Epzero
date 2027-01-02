@@ -93,7 +93,8 @@ class Database {
   // Inserts or replaces the vector for `label`; returns the logged record (for replication).
   LogRecord upsert(std::uint64_t label, const float* vector);
   // Many upserts with one log write and one fsync, applied on `threads` threads. Labels must be
-  // distinct within the batch. Returns the logged records.
+  // distinct within the batch. Null labels allocate unused IDs while holding
+  // the writer lock. Returns the logged records including the assigned IDs.
   std::vector<LogRecord> upsert_batch(const std::uint64_t* labels, const float* vectors, std::size_t n,
                                       std::size_t threads = 0);
   // Returns nothing if `label` is not present (nothing is logged).

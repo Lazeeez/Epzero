@@ -42,13 +42,14 @@ from ._core import (
 )
 from .auto import Plan, auto_maintain, build, estimate_memory, plan
 from .ir import Collection
+from .sharded import ShardedIndex
 
 __edition__ = "oss"
 
 try:
     __version__ = version("epzero")
 except PackageNotFoundError:  # running from a source tree
-    __version__ = "1.5.1"
+    __version__ = "1.6.0"
 
 from .server import EpzeroServer  # noqa: E402
 
@@ -67,6 +68,7 @@ __all__ = [
     "MultiVectorIndex",
     "Plan",
     "RecallGuard",
+    "ShardedIndex",
     "SparseIndex",
     "TextIndex",
     "auto_maintain",

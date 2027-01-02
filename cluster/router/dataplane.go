@@ -1,6 +1,7 @@
 package router
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -24,6 +25,41 @@ type Hit struct {
 	Label    uint64  `json:"label"`
 	Distance float32 `json:"distance"`
 	Shard    int     `json:"shard"`
+}
+
+// Keep the worst retained hit at the root, independent of response order.
+type hitHeap []Hit
+
+func nearer(a, b Hit) bool {
+	if a.Distance != b.Distance {
+		return a.Distance < b.Distance
+	}
+	if a.Label != b.Label {
+		return a.Label < b.Label
+	}
+	return a.Shard < b.Shard
+}
+
+func (h hitHeap) Len() int           { return len(h) }
+func (h hitHeap) Less(i, j int) bool { return nearer(h[j], h[i]) }
+func (h hitHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *hitHeap) Push(v any)        { *h = append(*h, v.(Hit)) }
+func (h *hitHeap) Pop() any {
+	last := len(*h) - 1
+	v := (*h)[last]
+	*h = (*h)[:last]
+	return v
+}
+
+func (h *hitHeap) merge(hits []Hit, k int) {
+	for _, hit := range hits {
+		if len(*h) < k {
+			heap.Push(h, hit)
+		} else if nearer(hit, (*h)[0]) {
+			(*h)[0] = hit
+			heap.Fix(h, 0)
+		}
+	}
 }
 
 // ShardTiming reports how one shard's part of a query was served.
@@ -62,6 +98,9 @@ func (r *Router) Search(ctx context.Context, query []float32, k, ef int) (*Searc
 
 // SearchWith queries every shard (with Eventual, hedged across its two copies) and merges the top k.
 func (r *Router) SearchWith(ctx context.Context, query []float32, k, ef int, consistency Consistency) (*SearchResult, error) {
+	if k <= 0 {
+		return nil, errors.New("k must be positive")
+	}
 	if len(query) != r.cfg.Dim {
 		return nil, fmt.Errorf("query has %d dimensions, expected %d", len(query), r.cfg.Dim)
 	}
@@ -71,32 +110,52 @@ func (r *Router) SearchWith(ctx context.Context, query []float32, k, ef int, con
 	r.mu.RUnlock()
 
 	result := &SearchResult{Shards: make([]ShardTiming, len(shards))}
-	hits := make([][]Hit, len(shards))
-	var wg sync.WaitGroup
-	for i, s := range shards {
-		wg.Add(1)
-		go func(i int, s ShardMap) {
-			defer wg.Done()
-			timing, shardHits := r.searchShard(ctx, s, query, k, ef, consistency)
-			result.Shards[i] = timing
-			hits[i] = shardHits
-		}(i, s)
+	width := len(shards)
+	if r.cfg.SearchFanout > 0 {
+		width = min(width, r.cfg.SearchFanout)
 	}
-	wg.Wait()
-
-	for i, shardHits := range hits {
-		if result.Shards[i].Error != "" {
-			result.Partial = true
+	type reply struct {
+		i      int
+		timing ShardTiming
+		hits   []Hit
+	}
+	responses := make(chan reply)
+	var next atomic.Uint64
+	for range width {
+		go func() {
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(shards) {
+					return
+				}
+				if ctx.Err() != nil {
+					responses <- reply{i: i, timing: ShardTiming{Shard: shards[i].ID, Error: ctx.Err().Error()}}
+					continue
+				}
+				timing, hits := r.searchShard(ctx, shards[i], query, k, ef, consistency)
+				responses <- reply{i, timing, hits}
+			}
+		}()
+	}
+	var best hitHeap
+	answered := 0
+	for range shards {
+		response := <-responses
+		result.Shards[response.i] = response.timing
+		if response.timing.Error == "" {
+			answered++
+			best.merge(response.hits, k)
 		}
-		result.Hits = append(result.Hits, shardHits...)
 	}
-	if len(result.Hits) == 0 && result.Partial {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	result.Partial = answered < len(shards)
+	if answered == 0 && result.Partial {
 		return nil, errors.New("no shard could answer")
 	}
-	sort.Slice(result.Hits, func(a, b int) bool { return result.Hits[a].Distance < result.Hits[b].Distance })
-	if len(result.Hits) > k {
-		result.Hits = result.Hits[:k]
-	}
+	result.Hits = best
+	sort.Slice(result.Hits, func(a, b int) bool { return nearer(result.Hits[a], result.Hits[b]) })
 	result.TotalMs = float64(time.Since(start).Microseconds()) / 1000
 	r.metrics.observeSearch(time.Since(start), result.Partial)
 	return result, nil

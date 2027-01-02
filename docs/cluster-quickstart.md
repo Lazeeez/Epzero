@@ -89,3 +89,14 @@ docker compose -f deploy/docker-compose.yml down -v
 ```
 
 See [Cluster consistency](consistency.md) and [Architecture](architecture.md#cluster) for details on epochs, hedging, and multi-router `etcd` deployments.
+
+## Limit search fanout
+
+Set `-search-fanout 8` to query at most eight shards at a time per dense
+search. Zero keeps full parallelism. Hedged reads can contact two replicas
+for one shard. Smaller fanout reduces peak outstanding requests but increases
+latency for multi-wave searches. Ties merge by ascending label. To reject
+partial answers, include `"require_complete": true` in a POST to
+`/v1/search`. An unavailable shard yields HTTP 503 in that mode. Otherwise
+check `partial` before treating the response as a full-catalog result.
+This option controls coverage independently of read consistency.

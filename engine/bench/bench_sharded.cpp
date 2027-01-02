@@ -1,5 +1,5 @@
 // End-to-end, bounded-memory retrieval over independently persisted shards.
-// bench_sharded <new-directory> <shards> <rows-per-shard> <dim> <threads>
+// bench_sharded <new-directory> <shards> <rows-per-shard> <dim> <threads> [M ef_construction queries]
 // All snapshots coexist before the reopen pass. Only one shard is resident.
 // Exact and approximate per-shard top-k merge by distance and global label.
 #include <algorithm>
@@ -21,7 +21,7 @@ using namespace epzero;
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 using Hits = std::vector<SearchResult>;
-constexpr std::size_t k = 10, queries = 32;
+constexpr std::size_t k = 10;
 constexpr std::uint64_t first = 1ULL << 33;
 
 static double elapsed(Clock::time_point start) {
@@ -37,7 +37,13 @@ static void merge_hits(Hits& best, const Hits& more) {
 }
 
 int main(int argc, char** argv) try {
-  if (argc != 6) throw std::invalid_argument("expected new-directory shards rows dim threads");
+  if (argc != 6 && argc != 9)
+    throw std::invalid_argument("expected new-directory shards rows dim threads [M ef_construction queries]");
+  const std::size_t links = argc == 9 ? std::stoul(argv[6]) : 8;
+  const std::size_t efc = argc == 9 ? std::stoul(argv[7]) : 32;
+  const std::size_t queries = argc == 9 ? std::stoul(argv[8]) : 32;
+  if (links < 2 || links > 256 || efc < links || efc > 4096 || !queries || queries > 10000)
+    throw std::invalid_argument("invalid graph parameters or query count");
   const fs::path dir(argv[1]);
   const auto shards = std::stoull(argv[2]), n = std::stoull(argv[3]);
   const std::size_t dim = std::stoul(argv[4]), threads = std::stoul(argv[5]);
@@ -60,10 +66,11 @@ int main(int argc, char** argv) try {
   std::vector<Hits> truth(queries);
   struct Probe {
     std::size_t ef;
-    std::vector<Hits> hits = std::vector<Hits>(queries);
+    std::vector<Hits> hits;
     double time = 0;
   };
-  std::array<Probe, 3> probes{Probe{64}, Probe{256}, Probe{1024}};
+  std::array<Probe, 3> probes{Probe{64, {}}, Probe{256, {}}, Probe{1024, {}}};
+  for (auto& probe : probes) probe.hits.resize(queries);
   double build = 0, save = 0, reopen = 0;
   std::uintmax_t bytes = 0;
   const auto edits = n / 1000;
@@ -86,7 +93,7 @@ int main(int argc, char** argv) try {
     for (std::size_t i = 0; i < n; ++i) generate(data.data() + i * dim);
     auto t = Clock::now();
     HnswIndex index({.dim = dim, .metric = Metric::L2, .max_elements = static_cast<std::size_t>(n + edits),
-                     .M = 8, .ef_construction = 32});
+                     .M = links, .ef_construction = efc});
     parallel_for(0, n, threads, [&](std::size_t i) { index.add(offset + i, data.data() + i * dim); });
     // Refresh old content and retire a label, replacing it with a new one.
     const auto changed = edited_rows(s);
@@ -151,6 +158,7 @@ int main(int argc, char** argv) try {
     return static_cast<double>(count) / (queries * k);
   };
   std::cout << "{\"rows\":" << shards*n << ",\"dim\":" << dim << ",\"shards\":" << shards
+            << ",\"M\":" << links << ",\"ef_construction\":" << efc << ",\"threads\":" << threads
             << ",\"edits\":" << shards*edits << ",\"queries\":" << queries << ",\"k\":" << k
             << ",\"build_s\":" << build << ",\"save_s\":" << save << ",\"reopen_s\":" << reopen
             << ",\"bytes\":" << bytes;

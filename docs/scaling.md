@@ -75,3 +75,71 @@ reranked 20 candidates. On these samples, reranking more candidates helped
 more than widening the graph search alone. For a 90% target the tested
 GloVe configuration still fell short. Try full precision or a different
 navigation width and check again with held-out queries.
+
+## Immutable snapshots larger than one in-memory graph
+
+`ShardedIndex` accepts a sliceable two-dimensional NumPy matrix. Memory-map
+a float32 .npy file to avoid copying the full input into RAM. Row numbers are
+global IDs. Keep their external document mapping with each generation.
+
+```python
+import numpy as np
+import epzero
+
+x = np.load("vectors.npy", mmap_mode="r", allow_pickle=False)
+db = epzero.ShardedIndex.build("catalog", x, memory_bytes=2 * 1024**3,
+                               rows_per_shard=500_000, threads=4)
+print(db.verify())
+q = np.load("representative-queries.npy", allow_pickle=False)
+plan = db.calibrate(q[:200], k=10, target=0.95)
+ids, distances = db.search(q[200:210], k=10, workers=2, **plan["search"])
+print(ids)
+```
+
+Use at least 210 representative queries for this example. Calibrate on a
+disjoint sample from evaluation. Calibration tries progressively larger
+search beams and reranks compressed candidates using retained vectors. It
+returns exact search if every measured beam misses the target. Test the plan
+again after a distribution change or rebuild. A target is not a guarantee for
+new queries. Pass `filter=[...]` to both calls for a filtered workload.
+
+Each worker opens one graph at a time. Queries run across the shards and
+merge by ascending distance and then label. An empty allowlist returns
+padding. A filter containing at most 4,096 eligible labels within a shard
+uses exact search on that shard. A large batch amortizes graph opening.
+Repeated single queries can be I/O bound. Budget separately for the input
+slice, training, allocator overhead, OS page cache and query scratch.
+`memory_bytes` sizes build partitions using an estimate with headroom.
+It does not enforce an RSS ceiling. Repartitioning additionally reads an
+old shard. It preserves row labels while replacing the graphs.
+
+### Recovery and rollback
+
+```sh
+epzero-shards build catalog vectors.npy --budget-mib 2048 --threads 4
+epzero-shards verify catalog
+epzero-shards calibrate catalog representative-queries.npy --target 0.95
+epzero-shards repartition catalog --rows-per-shard 250000
+epzero-shards activate catalog OLD_GENERATION --expected-generation NEW_GENERATION
+```
+
+Use a dedicated local directory. Each successful build or repartition
+prints its generation. Only the final replacement of CURRENT changes what a
+new reader opens. In-process readers pin the generation they opened.
+Verify checks all file lengths and SHA-256 digests and opens each graph.
+Ordinary opens check lengths and validate graphs as they load, skipping the
+whole-file digest pass. Only load trusted snapshots. Back up a complete
+generation directory, its manifest and its matching external ID map. Keep
+CURRENT for a full-folder restore. Use verify before serving a restored
+copy. Activation refuses a stale expected generation. Old and interrupted
+builds retain disk space. Retire them only after readers have drained and
+backups have been verified. This is an immutable local snapshot workflow.
+For incremental acknowledged writes use a durable Collection.
+
+### Repeatable recall measurements
+
+Add three optional arguments to bench_sharded to set M, construction ef
+and the number of held-out queries. For example, run
+`bench_sharded trial 10 1000000 32 7 16 96 128`. The JSON includes all
+three values. The extra links increase snapshot size and construction time.
+Use the same work budget and dataset when comparing runs.

@@ -2,7 +2,7 @@
 
 [Documentation](README.md) · [Quickstart](quickstart.md) · [Known limitations](limitations.md)
 
-The 1.x compatibility policy applies to the embedded Python library, including OSS 1.5.1. Check `epzero.__version__` and the [release notes](../engine/CHANGELOG.md) before relying on a new feature.
+The 1.x compatibility policy applies to the embedded Python library, including OSS 1.6.0. Check `epzero.__version__` and the [release notes](../engine/CHANGELOG.md) before relying on a new feature.
 
 ## Supported surface
 
@@ -20,7 +20,7 @@ Release CI covers CPython 3.10–3.13 on Linux x86-64 and ARM64, macOS Intel and
 
 The native vector/text snapshot formats remain compatible with the 0.6.0 formats used by the released compatibility fixture. The release includes tests loading those original fixture bytes. Collection saves write version-2 metadata with only live IDs; older readers cannot read that metadata. Legacy and version-1 folders load, and their next save migrates them. Keep a consistent copy of the complete old collection before upgrading; restoring it is the downgrade path. Do not copy individual index/text/ID files from different generations.
 
-A collection save stages a complete generation and publishes its manifest atomically. Cooperating CLI writers lock the entire load/update/save operation. Calls on one Collection object are serialized. Independently loaded objects can still overwrite each other's state when they save; this is not a transactional multi-writer document store. Network-filesystem and sudden-power-loss durability are not certified. The native Database WAL is distinct from collection generation persistence.
+A collection save stages a complete generation and publishes its manifest atomically. Cooperating CLI writers lock the entire load/update/save operation. Read-only retrieval and lookups can overlap on one Collection. Mutations and maintenance are exclusive. Independently loaded objects can still overwrite each other's state when they save; this is not a transactional multi-writer document store. Network-filesystem and sudden-power-loss durability are not certified. The native Database WAL is distinct from collection generation persistence.
 
 Snapshot parsing has bounds checks, allocation limits and fuzz coverage. This reduces risk; it is not a guarantee that arbitrary hostile files are safe. Prefer trusted snapshots and set applicable resource limits. Compaction and migration may temporarily require memory for both old and new structures. Snapshot pruning removes retained generations and must follow the documented preview/locking procedure.
 

@@ -363,12 +363,10 @@ class Index {
     const std::size_t dim = index_->params().dim;
     std::size_t n;
     const float* rows = rows_of(data, dim, n);
-    const std::size_t first = [this] {
-      std::shared_lock lock(sync_->lock);
-      return index_->size();
-    }();
-    const auto ids = labels_of(labels, n, first);
+    const bool automatic = labels.is_none();
+    auto ids = automatic ? std::vector<std::uint64_t>(n) : labels_of(labels, n, 0);
     py::gil_scoped_release release;
+    const auto guard_ids = allocate_labels(ids, automatic);
     // Growth recalibration (epzero::recalibration_due): a spread of the new rows is held back, the rest added,
     // the beam recalibrated on the held rows (not yet in the graph), then they are added too.
     std::vector<std::size_t> held;
@@ -673,6 +671,21 @@ class Index {
     return out;
   }
 
+  FloatArray get_vectors(const LabelArray& labels) const {
+    if (labels.ndim() != 1) throw std::invalid_argument("expected a 1-D label array");
+    const auto ids = labels_of(labels, static_cast<std::size_t>(labels.shape(0)), 0);
+    const auto dim = index_->params().dim;
+    FloatArray out({labels.shape(0), static_cast<py::ssize_t>(dim)});
+    auto* data = out.mutable_data();
+    py::gil_scoped_release release;
+    const auto lock = reading();
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      if (!index_->get_vector(ids[i], data + i * dim))
+        throw py::key_error("label " + std::to_string(ids[i]) + " is not in the index");
+    }
+    return out;
+  }
+
   py::array_t<float> get_vector(std::uint64_t label) const {
     const auto lock = reading();
     py::array_t<float> out(static_cast<py::ssize_t>(index_->params().dim));
@@ -763,11 +776,9 @@ class Index {
 
   void add_int8(const Int8Array& data, const py::object& labels, float scale, std::size_t threads) {
     std::size_t dim = 0;
-    std::size_t current_size = 0;
     {
       const auto lock = reading();
       dim = index_->params().dim;
-      current_size = index_->size();
     }
     std::size_t n = 0;
     if (data.ndim() == 1 && static_cast<std::size_t>(data.shape(0)) == dim) {
@@ -777,9 +788,11 @@ class Index {
     } else {
       throw std::invalid_argument("expected int8 array of shape (n, " + std::to_string(dim) + ")");
     }
-    const auto ids = labels_of(labels, n, current_size);
+    const bool automatic = labels.is_none();
+    auto ids = automatic ? std::vector<std::uint64_t>(n) : labels_of(labels, n, 0);
     const std::int8_t* ptr = data.data();
     py::gil_scoped_release release;
+    const auto guard_ids = allocate_labels(ids, automatic);
     struct InflightGuard {
       std::atomic<std::size_t>& counter;
       std::size_t count;
@@ -944,8 +957,28 @@ class Index {
   // Behind a pointer, so the wrapper stays movable (it's returned by value).
   struct Sync {
     std::shared_mutex lock;
+    std::shared_mutex label_lock;
     std::atomic<std::size_t> inflight{0};
   };
+  // Keep explicit batches concurrent. An automatic batch reserves its labels
+  // through both insertion passes, including any growth calibration holdout.
+  auto allocate_labels(std::vector<std::uint64_t>& ids, bool automatic) const
+      -> std::pair<std::unique_lock<std::shared_mutex>, std::shared_lock<std::shared_mutex>> {
+    std::unique_lock writer(sync_->label_lock, std::defer_lock);
+    std::shared_lock reader(sync_->label_lock, std::defer_lock);
+    if (automatic) {
+      writer.lock();
+      const auto lock = reading();
+      std::uint64_t next = index_->size();
+      for (auto& id : ids) {
+        while (index_->contains(next)) ++next;
+        id = next++;
+      }
+    } else {
+      reader.lock();
+    }
+    return {std::move(writer), std::move(reader)};
+  }
   std::unique_ptr<Sync> sync_ = std::make_unique<Sync>();
 };
 
@@ -1403,12 +1436,12 @@ class Database {
     const std::size_t dim = db_->dim();
     std::size_t n;
     const float* rows = rows_of(data, dim, n);
-    const auto ids = labels_of(labels, n, db_->slot_count());
+    const auto ids = labels.is_none() ? std::vector<std::uint64_t>{} : labels_of(labels, n, 0);
     py::gil_scoped_release release;
-    if (n == 1) {
+    if (n == 1 && !ids.empty()) {
       db_->upsert(ids[0], rows);
     } else {
-      db_->upsert_batch(ids.data(), rows, n, threads);
+      db_->upsert_batch(ids.empty() ? nullptr : ids.data(), rows, n, threads);
     }
   }
 
@@ -2302,6 +2335,8 @@ PYBIND11_MODULE(_core, m) {
            "Whether `queries` look like the data: the median distance from a query to its nearest neighbour,\n"
            "against the same for rows of the data. Text queries against image vectors sit far farther, and then\n"
            "recall calibrated on the data overestimates theirs: 'advice' says to recalibrate(queries).")
+      .def("get_vectors", &Index::get_vectors, py::arg("labels"),
+           "Read a batch of stored vectors in label order. A missing label raises KeyError.")
       .def("get_vector", &Index::get_vector, py::arg("label"),
            "The stored vector of `label` (normalized for cosine). KeyError if it isn't in the index.")
       .def("set_prefetch", &Index::set_prefetch, py::arg("depth") = py::none(), py::arg("lines") = 1,

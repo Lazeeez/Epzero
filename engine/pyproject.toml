@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "epzero"
-version = "1.5.1"
+version = "1.6.0"
 description = "Embedded vector search for Python with automatic tuning, metadata filters, hybrid retrieval and persistent collections"
 readme = "python/README.md"
 requires-python = ">=3.10"
@@ -26,6 +26,7 @@ dependencies = ["numpy"]
 
 [project.scripts]
 epzero-collection = "epzero.collection_cli:main"
+epzero-shards = "epzero.shard_cli:main"
 epzero-serve = "epzero.server:main"
 
 [project.optional-dependencies]

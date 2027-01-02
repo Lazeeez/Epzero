@@ -15,17 +15,17 @@ jobs:
       MKL_NUM_THREADS: "1"
       NUMBA_NUM_THREADS: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Verify release CSVs
         run: |
           python3 scripts/slurm/tests/test_release_pilot.py
           python3 scripts/slurm/tests/test_release_server.py
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: vector-index-bench/vibe
           ref: f6618700f07c6b78d146ec90abaf69c42b75b16c
           path: upstream-vibe
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install released benchmark target and runner dependencies
@@ -37,7 +37,7 @@ jobs:
         run: |
           cp -r vibe/epzero upstream-vibe/vibe/algorithms/epzero
           python -m pytest -q scripts/tests/test_vibe_adapter.py --junitxml=adapter-tests.xml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: public-benchmark-adapter-validation

@@ -13,7 +13,7 @@ jobs:
     name: failover and recovery (3 real nodes, race detector)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install gRPC and protobuf
         run: |
           sudo apt-get update -qq
@@ -22,7 +22,7 @@ jobs:
         run: |
           cmake -S engine -B build -G Ninja -DEPZERO_BUILD_TESTS=OFF -DEPZERO_BUILD_BENCH=OFF
           cmake --build build --target epzero_node
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: cluster/go.mod
           cache-dependency-path: cluster/go.sum

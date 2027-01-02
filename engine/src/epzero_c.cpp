@@ -32,7 +32,7 @@
 #include "epzero/text.h"
 
 #ifndef EPZERO_VERSION_STR
-#define EPZERO_VERSION_STR "1.5.1"
+#define EPZERO_VERSION_STR "1.6.0"
 #endif
 
 namespace {

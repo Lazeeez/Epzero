@@ -538,6 +538,20 @@ LogRecord Database::upsert(std::uint64_t label, const float* vector) {
 std::vector<LogRecord> Database::upsert_batch(const std::uint64_t* labels, const float* vectors, std::size_t n,
                                               std::size_t threads) {
   std::lock_guard lock(write_lock_);
+  if (!n) return {};
+  // Choose IDs under the same writer lock that orders the WAL. Compaction
+  // changes slot counts and explicit labels need not be a contiguous range.
+  std::vector<std::uint64_t> generated;
+  if (!labels) {
+    std::shared_lock shared(index_lock_);
+    auto next = static_cast<std::uint64_t>(index_->size());
+    generated.reserve(n);
+    while (generated.size() < n) {
+      if (!index_->contains(next)) generated.push_back(next);
+      ++next;
+    }
+    labels = generated.data();
+  }
   check_upserts(labels, vectors, n);
 
   std::vector<LogRecord> records(n);

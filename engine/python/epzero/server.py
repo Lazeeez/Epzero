@@ -645,7 +645,9 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
                 if len(parts) == 4 and parts[1] == "collections":
                     name, action = parts[2], parts[3]
                     bundle = registry.get(name)
-                    with bundle.lock:
+                    read_only = action in ("search", "facets", "stats")
+                    with bundle.lock.read() if read_only else bundle.lock:
+                        bundle.collection._check_open()
                         if action in ("upsert", "delete"):
                             ids = body.get("ids")
                             if not isinstance(ids, list) or not all(isinstance(doc, str) for doc in ids):

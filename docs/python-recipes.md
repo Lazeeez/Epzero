@@ -251,7 +251,7 @@ but can leave graph tombstones; this is not a durable document transaction.
 `collection.save(folder)` publishes vectors, text and document IDs as one generation through an
 atomic manifest replacement. A failed save before publication leaves the previous snapshot readable.
 `ir.Collection.load(folder)` also reads legacy folders. Saves retain old and unfinished generations,
-so budget disk space for full snapshots. Wrapper operations on one Collection object are serialized.
+so budget disk space for full snapshots. Collection retrievals may overlap. Writes wait for active readers, and queued writers take priority over new readers.
 Loads, saves and cleanup coordinate through a folder lock; direct native index access still needs
 caller coordination. Separate loaded objects default to last-writer-wins. Use `collection.save(folder, if_unmodified=True)` to detect a newer generation.
 Windows folder locks also serialize readers and can time out under contention.

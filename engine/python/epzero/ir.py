@@ -24,7 +24,8 @@ import uuid
 import zlib
 from collections import OrderedDict
 from functools import wraps
-from threading import RLock
+from contextlib import contextmanager
+from threading import Condition, get_ident
 from collections.abc import Iterable, Sequence
 
 import numpy as np
@@ -168,6 +169,67 @@ Qrels = dict[str, dict[str, int]]           # query id -> {document id: relevanc
 DEFAULT_MEASURES = ("nDCG@10", "R@100", "MAP", "MRR@10")
 
 
+class _CollectionLock:
+    """One consistent view across modalities. Waiting mutations precede new readers."""
+
+    def __init__(self):
+        self._gate = Condition()
+        self._readers = {}
+        self._waiting = 0
+        self._owner = None
+        self._depth = 0
+
+    @contextmanager
+    def read(self):
+        tid = get_ident()
+        with self._gate:
+            if tid != self._owner and tid not in self._readers:
+                self._gate.wait_for(lambda: self._owner is None and not self._waiting)
+            self._readers[tid] = self._readers.get(tid, 0) + 1
+        try:
+            yield
+        finally:
+            with self._gate:
+                self._readers[tid] -= 1
+                if not self._readers[tid]:
+                    del self._readers[tid]
+                if not self._readers:
+                    self._gate.notify_all()
+
+    def __enter__(self):
+        tid = get_ident()
+        with self._gate:
+            if tid != self._owner:
+                if tid in self._readers:
+                    raise RuntimeError("cannot mutate a collection from inside a read")
+                self._waiting += 1
+                try:
+                    self._gate.wait_for(lambda: self._owner is None and not self._readers)
+                finally:
+                    self._waiting -= 1
+                    if not self._waiting:
+                        self._gate.notify_all()
+                self._owner = tid
+            self._depth += 1
+        return self
+
+    def __exit__(self, *exc):
+        with self._gate:
+            self._depth -= 1
+            if not self._depth:
+                self._owner = None
+                self._gate.notify_all()
+
+
+def _reading(method):
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with self._lock.read():
+            self._check_open()
+            return method(self, *args, **kwargs)
+    return call
+
+
 def _serialized(method):
     @wraps(method)
     def call(self, *args, **kwargs):
@@ -295,7 +357,7 @@ class Collection:
     def __init__(self, index: Index | Database, text: TextIndex | None, doc_ids: list[str | None],
                  metadata: Metadata | None = None, *, sparse: SparseIndex | None = None,
                  multivector: MultiVectorIndex | None = None, binary: BinaryIndex | None = None):
-        self._lock = RLock()
+        self._lock = _CollectionLock()
         self.index = index
         self.text = text
         self.metadata = metadata if metadata is not None else Metadata()
@@ -841,15 +903,15 @@ class Collection:
         result._embedding = fingerprint
         return result
 
-    @_serialized
+    @_reading
     def __len__(self) -> int:
         return len(self._labels)
 
-    @_serialized
+    @_reading
     def __contains__(self, doc_id: str) -> bool:
         return doc_id in self._labels
 
-    @_serialized
+    @_reading
     def get_vector(self, doc_id: str) -> np.ndarray | None:
         """Returns the stored float32 vector for `doc_id` (normalized for cosine), or None if absent."""
         label = self._labels.get(str(doc_id))
@@ -862,7 +924,7 @@ class Collection:
         except KeyError:
             return None
 
-    @_serialized
+    @_reading
     def get_metadata(self, doc_id: str) -> dict:
         label = self._labels.get(str(doc_id))
         return {} if label is None else self.metadata.get(label)
@@ -1015,17 +1077,17 @@ class Collection:
         })
         return Collection.open(root, sync=sync, checkpoint_mb=checkpoint_mb)
 
-    @_serialized
+    @_reading
     def count(self, where: dict | None = None) -> int:
         if not where:
             return len(self._labels)
         return sum(1 for lbl in self.metadata.select(where).tolist() if lbl in self._ids)
 
-    @_serialized
+    @_reading
     def facets(self, field: str, where: dict | None = None, limit: int = 0) -> list[tuple]:
         return self.metadata.facets(field, where or {}, limit)
 
-    @_serialized
+    @_reading
     def stats(self, field: str, where: dict | None = None) -> dict:
         return self.metadata.stats(field, where or {})
 
@@ -1256,7 +1318,7 @@ class Collection:
                 "text_before": before_text,
                 "text_after": None if self.text is None else self.text.storage_stats}
 
-    @_serialized
+    @_reading
     def retrieve(self, query_ids: Sequence[str], vectors: np.ndarray | None = None, texts: Sequence[str] | None = None,
                  k: int = 100, mode: str = "dense", candidates: int | None = None, rrf_k: float = 60.0,
                  weights: tuple[float, float] | Sequence[float] = (1.0, 1.0), ef: int | None = None, threads: int = 0,

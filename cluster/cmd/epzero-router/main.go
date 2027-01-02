@@ -42,10 +42,12 @@ func main() {
 	nodeTLSCA := flag.String("node-tls-ca", "", "PEM CA certificate path for dialing epzero-node over gRPC TLS")
 	nodeTLSName := flag.String("node-tls-server-name", "", "optional TLS server name override when dialing epzero-node")
 	nodeAuthFile := flag.String("node-auth-token-file", "", "file holding the Bearer token for authenticating gRPC calls to epzero-node")
+	fanout := flag.Int("search-fanout", 0, "concurrent shards per search (0 = all shards)")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	cfg := router.Config{
+		SearchFanout:      *fanout,
 		Shards:            *shards,
 		Dim:               *dim,
 		StatePath:         *state,

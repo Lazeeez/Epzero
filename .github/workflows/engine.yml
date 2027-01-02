@@ -21,7 +21,7 @@ jobs:
           # AArch64 runner exercises the NEON kernels, matching the Oracle Ampere A1 deploy target.
           - { os: ubuntu-24.04-arm, compiler: gcc, cxx: g++ }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get install -y ninja-build
       - name: Configure
         run: cmake -S engine -B build -G Ninja -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
@@ -36,16 +36,41 @@ jobs:
       - name: No regression in recall or search work (x86)
         if: matrix.os == 'ubuntu-24.04'
         run: python3 scripts/check_regression.py build/bench_recall
-      - uses: actions/upload-artifact@v4
+      - name: Check sharded recall after durable edits
+        if: matrix.os == 'ubuntu-24.04' && matrix.compiler == 'gcc'
+        run: |
+          build/bench_sharded "$RUNNER_TEMP/shard-check" 4 10000 32 2 16 96 128 | tee "$RUNNER_TEMP/shards.log"
+          tail -1 "$RUNNER_TEMP/shards.log" > bench-sharded.json
+          python3 - <<'PY'
+          import json
+          with open("bench-sharded.json") as f:
+              result = json.load(f)
+          assert result["rows"] == 40000 and result["edits"] > 0, result
+          assert result["recall256"] >= 0.95, result
+          PY
+      - uses: actions/upload-artifact@v7
         with:
           name: bench-${{ matrix.os }}-${{ matrix.compiler }}
           path: bench-*.json
+
+  python314:
+    name: CPython 3.14 source build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - run: python -m pip install ./engine pytest
+      - run: |
+          epzero-shards --help
+          python -m pytest -q engine/python/tests/test_sharded.py engine/python/tests/test_concurrent_storage.py
 
   windows:
     name: windows / msvc
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ilammy/msvc-dev-cmd@v1
       # Compiler errors and failed tests as annotations, which are readable without signing in.
       - run: echo "::add-matcher::.github/msvc-matcher.json"
@@ -60,8 +85,8 @@ jobs:
     name: python bindings
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Build and install (with all integrations and trec_eval reference)
@@ -74,8 +99,8 @@ jobs:
     name: webassembly tests (node)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: mymindstorm/setup-emsdk@v14
+      - uses: actions/checkout@v7
+      - uses: mymindstorm/setup-emsdk@v16
         with:
           version: 6.0.10
       - run: sudo apt-get install -y ninja-build
@@ -94,7 +119,7 @@ jobs:
       matrix:
         sanitizer: ["address,undefined", "thread"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get install -y ninja-build
       # TSan cannot map its shadow memory with the kernel's default 32-bit mmap randomization.
       - run: sudo sysctl vm.mmap_rnd_bits=28
@@ -112,7 +137,7 @@ jobs:
     name: fuzz (all six readers)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get install -y ninja-build
       - name: Build the fuzzers (libFuzzer + ASan + UBSan)
         run: >-
@@ -136,7 +161,7 @@ jobs:
           for target in snapshot graph wal text metadata modalities; do
             build/fuzz_$target corpus/$target -max_total_time=60 -max_len=4096 -timeout=10 -artifact_prefix=fuzz-$target-
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: fuzz-findings
