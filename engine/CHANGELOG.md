@@ -1,6 +1,9 @@
 # Changelog
 
-## 1.5.0 (unreleased)
+## 1.5.0, 2 January 2027
+
+- Short access lists avoid a full-index bitmap. Recompile filters from labels after a rebuild or reload. Using a filter from another graph now raises an error.
+- Binary retrieval now scores small allowlists directly, fills short pages when enough labels match and reports buffered snapshot write errors. Batch storage grows geometrically.
 
 - SQLite now supports committed dense and hybrid search with a persistent queue. Run `install(conn)` on upgrade to migrate existing triggers. Repeated UPSERTs on a pending ID now coalesce.
 - Added the C# binding, Rust batch upsert and relocatable native bundles.
