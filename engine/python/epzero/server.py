@@ -827,10 +827,10 @@ def _make_handler(registry: CollectionRegistry, api_key: str | None, metrics: _S
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)}, _t0=t0)
             except FileExistsError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)}, _t0=t0)
-            except (ValueError, TypeError, KeyError, OverflowError, json.JSONDecodeError) as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, _t0=t0)
-            except Exception as exc:
+            except (OSError, MemoryError, SystemError) as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}, _t0=t0)
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, _t0=t0)
 
     return Handler
 
