@@ -7,8 +7,26 @@
 
   import { install, program, steps } from "../lib/quickstart";
 
-  const NEW = "1.4";
+  const NEW = "1.6";
   const features = [
+    {
+      title: "Search one partition at a time",
+      since: "1.6",
+      text: "Build separate graphs from a memory-mapped matrix. Limit how many graphs a query opens, verify saved files and switch back to an earlier generation.",
+      figure: "ShardedIndex · epzero-shards",
+    },
+    {
+      title: "Read during busy periods",
+      since: "1.6",
+      text: "Run several searches on one Collection at once. Writes wait for active readers and take priority over new searches.",
+      figure: "Python and REST",
+    },
+    {
+      title: "Choose how to handle missing shards",
+      since: "1.6",
+      text: "The experimental cluster can reject incomplete searches. Limit concurrent shard requests to keep the load on data nodes predictable.",
+      figure: "require_complete · -search-fanout",
+    },
     {
       title: "Embed from C, Go, Rust, or C#",
       since: "1.4",
@@ -258,6 +276,22 @@ epzero_store_close(s);`,
 curl -sf http://localhost:8080/healthz
 curl -sf -H "Authorization: Bearer epzero-dev-token" \\
   http://localhost:8080/collections`,
+    },
+    {
+      id: "shards",
+      name: "Sharded search",
+      since: "1.6",
+      note: "Try four graphs with two open at once. For a large input, replace the generated matrix with a memory-mapped NumPy file. Row numbers are the IDs.",
+      code: `import tempfile
+import numpy as np
+import epzero
+
+rows = np.random.default_rng(7).normal(size=(4096, 64)).astype("f")
+with tempfile.TemporaryDirectory() as folder:
+    db = epzero.ShardedIndex.build(folder, rows, rows_per_shard=1024)
+    print(db.verify())
+    ids, distances = db.search(rows[:2], k=3, workers=2)
+    print(ids)`,
     },
     {
       id: "cli",

@@ -29,7 +29,7 @@ test("phone: explainer stepper, expandable search sheet and blog table cards", a
   const pro = page.locator("#pro");
   await pro.scrollIntoViewIfNeeded();
   await expect(pro.getByRole("heading", { name: "When your vectors outgrow memory." })).toBeVisible();
-  await expect(pro).toContainText("Pro 1.6.1");
+  await expect(pro).toContainText("Pro 1.7.0");
   await expect(pro).toContainText("4-bit compression");
   expect(await fits(page)).toBe(true);
 

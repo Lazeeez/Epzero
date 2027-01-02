@@ -54,11 +54,10 @@ const ready = (async () => {
     },
     (loaded, total) => post({ type: "progress", loaded, total }),
   );
-  await files.ready;
   const [processor, model] = await Promise.all([
     AutoProcessor.from_pretrained(MODEL),
-    CLIPVisionModelWithProjection.from_pretrained(MODEL, { dtype: "q8", device: "wasm" }),
-  ]);
+    files.ready.then(() => CLIPVisionModelWithProjection.from_pretrained(MODEL, { dtype: "q8", device: "wasm" })),
+  ]).finally(files.release);
   post({ type: "ready", ms: performance.now() - started });
   return { processor, model };
 })();

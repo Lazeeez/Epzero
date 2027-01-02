@@ -17,7 +17,7 @@ test("download page: reached from the header, code for every workflow, copyable"
 
   // The code tabs: by click and by arrow keys.
   const tabs = page.getByRole("tab");
-  await expect(tabs).toHaveCount(15);
+  await expect(tabs).toHaveCount(16);
   await expect(page.getByRole("tabpanel")).toContainText("epzero.build(vectors");
   await page.getByRole("tab", { name: /C11 \/ Polyglot/ }).click();
   await expect(page.getByRole("tabpanel")).toContainText("epzero_store_search_hybrid");
@@ -35,15 +35,18 @@ test("download page: reached from the header, code for every workflow, copyable"
   await expect(page.getByRole("tabpanel")).toContainText("meta.select(");
   await page.getByRole("tab", { name: /Evaluate retrieval/ }).click();
   await expect(page.getByRole("tabpanel")).toContainText("ir.evaluate(run, qrels)");
+  await page.getByRole("tab", { name: /Sharded search/ }).click();
+  await expect(page.getByRole("tabpanel")).toContainText("epzero.ShardedIndex.build(");
+  await expect(page.getByRole("tabpanel")).toContainText("db.verify()");
   await page.getByRole("tab", { name: /Local CLI/ }).click();
   await expect(page.getByRole("tabpanel")).toContainText("epzero-collection build");
 
   await expect(page.getByRole("tabpanel")).toContainText("epzero-collection validate documents.jsonl --dimensions 2");
   await expect(page.getByRole("tabpanel")).toContainText("--vector - --k 1");
-  await expect(page.getByRole("link", { name: /Installation guide/ })).toHaveAttribute("href", /v1\.5\.1\/docs\/quickstart\.md$/);
+  await expect(page.getByRole("link", { name: /Installation guide/ })).toHaveAttribute("href", /v1\.6\.0\/docs\/quickstart\.md$/);
   const metadata = await page.locator('script[type="application/ld+json"]').first().textContent();
   expect(JSON.parse(metadata!)["@graph"]).toContainEqual(
-    expect.objectContaining({ "@type": "WebApplication", softwareVersion: "1.5.1" }),
+    expect.objectContaining({ "@type": "WebApplication", softwareVersion: "1.6.0" }),
   );
 
   // Copying the install command (Chromium grants clipboard access to tests).
@@ -51,11 +54,11 @@ test("download page: reached from the header, code for every workflow, copyable"
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
     await page.getByRole("button", { name: "Copy the install command" }).click();
     await expect(page.getByRole("button", { name: "Copy the install command" })).toHaveText("Copied");
-    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('python -m pip install "epzero==1.5.1"');
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('python -m pip install "epzero==1.6.0"');
   }
 
-  await expect(page.locator("#editions")).toContainText("1.6.1");
-  await expect(page.locator("#editions")).toContainText("1.5.1");
+  await expect(page.locator("#editions")).toContainText("1.7.0");
+  await expect(page.locator("#editions")).toContainText("1.6.0");
   await expect(page.getByText(/0\.713|1\.4\.0 benchmark/)).toHaveCount(0);
 
   // Phones: nothing scrolls sideways, and the menu leads with Download.

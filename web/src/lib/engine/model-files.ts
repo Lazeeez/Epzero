@@ -16,6 +16,8 @@ const RUNTIME = { "ort/ort-wasm-simd-threaded.wasm": 14_264_838, "ort/ort-wasm-s
 export interface ModelFiles {
   /** Starts every download; resolves when all of them have arrived. */
   ready: Promise<void>;
+  /** The initialized session owns the weights. Drop the original download buffers. */
+  release(): void;
 }
 
 /**
@@ -50,7 +52,10 @@ export function loadModelFiles(files: Record<string, number>, onprogress: (loade
     },
     async put() {},
   };
-  return { ready: Promise.all(downloads.values()).then(() => undefined) };
+  return {
+    ready: Promise.all(downloads.values()).then(() => undefined),
+    release: () => downloads.clear(),
+  };
 }
 
 // The service worker caches everything under models/; when it's not running (first visit before it

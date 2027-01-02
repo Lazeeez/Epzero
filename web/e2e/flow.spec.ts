@@ -42,6 +42,13 @@ test("the workload advisor separates payload limits and measured p99", async ({p
   const advisor=page.locator("#advisor");
   await expect(advisor.locator("h2")).toBeInViewport();
   await expect(advisor.locator(".answer")).toContainText("Pro auto");
+  await advisor.getByLabel("Vectors", {exact:true}).fill("100000000");
+  await advisor.getByLabel("Dimensions", {exact:true}).fill("768");
+  await expect(advisor.locator(".capacity")).toContainText("320 GB");
+  await expect(advisor.locator(".capacity")).toContainText("627.2 GB");
+  await advisor.getByLabel("Graph links").fill("32");
+  await expect(advisor.locator(".capacity")).toContainText("25.6 GB");
+  await advisor.locator("section[aria-labelledby=payload]").getByRole("button", {name:"Reset"}).click();
   await advisor.getByLabel("Available RAM").fill("0.5");
   await expect(advisor.locator(".advice")).toContainText("Only the 4-bit payload");
   await advisor.getByLabel("Available RAM").fill("0.1");

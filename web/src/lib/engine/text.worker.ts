@@ -43,11 +43,11 @@ const ready = (async () => {
     },
     (loaded, total) => post({ type: "progress", loaded, total }),
   );
-  await files.ready;
+  // Tokenizer setup can finish while the much larger model is in flight.
   const [tokenizer, model] = await Promise.all([
     AutoTokenizer.from_pretrained(MODEL),
-    CLIPTextModelWithProjection.from_pretrained(MODEL, { dtype: "q8", device: "wasm" }),
-  ]);
+    files.ready.then(() => CLIPTextModelWithProjection.from_pretrained(MODEL, { dtype: "q8", device: "wasm" })),
+  ]).finally(files.release);
   post({ type: "ready", ms: performance.now() - started });
   return { tokenizer, model };
 })();
