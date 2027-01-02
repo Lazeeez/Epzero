@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <random>
 #include <shared_mutex>
 #include <string>
@@ -42,6 +43,7 @@ class BinaryIndex {
   void add_int8(std::uint64_t label, const std::int8_t* vec, std::size_t dim);
 
   // Batch ingestion: pre-packs/binarizes in parallel and inserts under one write lock.
+  // With null labels, allocate unused labels under that lock. Explicit labels upsert.
   void add_batch_bits(const std::uint64_t* labels, const std::uint8_t* packed_bytes, std::size_t n,
                       std::size_t threads = 0);
   void add_batch_float(const std::uint64_t* labels, const float* vecs, std::size_t n, std::size_t threads = 0);
@@ -49,11 +51,22 @@ class BinaryIndex {
 
   bool remove(std::uint64_t label);
 
+  // Reuse one immutable slot selection for a batch. Deletions take effect
+  // immediately. Rows appended or replaced after compilation stay excluded.
+  class Filter {
+    friend class BinaryIndex;
+    std::shared_ptr<const char> owner;
+    std::vector<std::uint32_t> sparse;
+    std::vector<std::uint64_t> mask;
+    std::size_t eligible = 0;
+  };
+  Filter make_filter(const std::uint64_t* labels, std::size_t n) const;
+
   // Searches for k nearest neighbors by Hamming distance (distance = number of differing bits).
   std::vector<SearchResult> search_bits(const std::uint8_t* packed_bytes, std::size_t byte_len, std::size_t k,
-                                        std::size_t ef = 64) const;
+                                        std::size_t ef = 64, const Filter* filter = nullptr) const;
   std::vector<SearchResult> search_float(const float* query, std::size_t dim, std::size_t k,
-                                         std::size_t ef = 64) const;
+                                         std::size_t ef = 64, const Filter* filter = nullptr) const;
   std::vector<SearchResult> search_filtered_bits(const std::uint8_t* packed_bytes, std::size_t byte_len, std::size_t k,
                                                  const std::uint64_t* allowed_labels, std::size_t allowed_count,
                                                  std::size_t ef = 64) const;
@@ -80,11 +93,12 @@ class BinaryIndex {
   void pack_bytes(const std::uint8_t* packed_bytes, std::size_t byte_len, std::uint64_t* dst) const;
   void add_words_locked(std::uint64_t label, const std::uint64_t* words);
   void reserve_batch_locked(std::size_t count);
+  void insert_batch(const std::uint64_t* labels, const std::uint64_t* packed, std::size_t n);
   std::vector<std::pair<std::uint32_t, std::uint32_t>> search_layer_locked(const std::uint64_t* q, std::uint32_t entry,
                                                                            std::size_t ef, std::size_t level) const;
-  std::vector<SearchResult> search_words_locked(const std::uint64_t* q, std::size_t k, std::size_t ef,
-                                                const std::uint64_t* allowed_labels,
-                                                std::size_t allowed_count = 0) const;
+  Filter make_filter_locked(const std::uint64_t* labels, std::size_t n) const;
+  std::vector<SearchResult> search_words_locked(const std::uint64_t* q, std::size_t k,
+                                                std::size_t ef, const Filter* filter) const;
   std::uint32_t sample_level();
 
   BinaryParams params_;
@@ -92,6 +106,7 @@ class BinaryIndex {
   std::uint64_t tail_mask_ = ~std::uint64_t{0};
   double level_mult_ = 1.0;
   std::mt19937_64 rng_;
+  std::shared_ptr<const char> filter_identity_ = std::make_shared<char>();
 
   mutable std::shared_mutex lock_;
   std::vector<std::uint64_t> data_;  // slot * words_

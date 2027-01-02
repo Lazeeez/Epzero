@@ -22,6 +22,61 @@ def _http_json(url: str, *, method: str = "GET", body: dict | None = None, api_k
         return resp.status, json.loads(resp.read().decode("utf-8"))
 
 
+@pytest.mark.parametrize("method,dtype", [("add_bits", np.uint8), ("add_float", np.float32), ("add_int8", np.int8)])
+def test_binary_append_never_overwrites_a_live_label(tmp_path, method, dtype):
+    index = epzero.BinaryIndex(8)
+    index.add_bits(np.array([[0], [1], [2]], dtype=np.uint8))
+    assert index.remove(1)
+    shape = (1, 1 if method == "add_bits" else 8)
+    getattr(index, method)(np.ones(shape, dtype=dtype))
+    assert len(index) == 3 and 2 in index and 3 in index
+    path = tmp_path / "bits"
+    index.compact().save(path)
+    restored = epzero.BinaryIndex.load(path)
+    getattr(restored, method)(np.ones(shape, dtype=dtype))
+    assert len(restored) == 4 and 4 in restored
+    hits, distances = restored.search_bits(np.array([[2]], dtype=np.uint8), k=1)
+    assert hits[0, 0] == 2 and distances[0, 0] == 0
+
+
+def test_binary_concurrent_appends_allocate_distinct_labels():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    index = epzero.BinaryIndex(8)
+    rows = np.arange(128, dtype=np.uint8).reshape(-1, 1)
+    ready = Barrier(4)
+
+    def append(batch):
+        ready.wait(timeout=10)
+        index.add_bits(batch, threads=1)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(append, np.split(rows, 4)))
+    assert len(index) == len(rows)
+    ids, distances = index.search_bits(rows, k=1)
+    np.testing.assert_array_equal(np.sort(ids[:, 0]), np.arange(len(rows)))
+    assert (distances == 0).all()
+
+
+def test_binary_batch_filter_matches_individual_queries():
+    rng = np.random.default_rng(951)
+    x = rng.normal(size=(5000, 64)).astype(np.float32)
+    packed = np.packbits(x > 0, axis=1, bitorder="little")
+    index = epzero.BinaryIndex(64, M=4, ef_construction=16)
+    index.add_bits(packed)
+    assert index.remove(11)
+    for allowed in (np.array([], dtype=np.int64), np.array([2, 2, 7, 11, 99999]), np.arange(4700)):
+        ids, distances = index.search_bits(packed[:64], k=6, filter=allowed, threads=4)
+        actual = index.search_float(x[:64], k=6, filter=allowed, threads=3)
+        np.testing.assert_array_equal(actual[0], ids)
+        np.testing.assert_array_equal(actual[1], distances)
+        assert np.isin(ids, np.append(allowed, -1)).all() and not (ids == 11).any()
+        for row in range(6):
+            single = index.search_bits(packed[row], k=6, filter=allowed)
+            np.testing.assert_array_equal(single[0][0], ids[row])
+
+
 def test_sparse_multivector_binary_roundtrip(tmp_path):
     # SparseIndex (Block-Max WAND)
     sp = epzero.SparseIndex()

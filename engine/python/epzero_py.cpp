@@ -1726,18 +1726,18 @@ class PyBinaryIndex {
     } else {
       throw std::invalid_argument("expected uint8 array of shape (n, " + std::to_string(bs) + ")");
     }
-    const auto ids = labels_of(labels, n, index_.size());
+    const auto ids = labels.is_none() ? std::vector<std::uint64_t>{} : labels_of(labels, n, 0);
     const std::uint8_t* ptr = data.data();
     py::gil_scoped_release release;
-    index_.add_batch_bits(ids.data(), ptr, n, threads);
+    index_.add_batch_bits(ids.empty() ? nullptr : ids.data(), ptr, n, threads);
   }
 
   void add_float(const FloatArray& data, const py::object& labels, std::size_t threads) {
     std::size_t n = 0;
     const float* rows = rows_of(data, index_.dim_bits(), n);
-    const auto ids = labels_of(labels, n, index_.size());
+    const auto ids = labels.is_none() ? std::vector<std::uint64_t>{} : labels_of(labels, n, 0);
     py::gil_scoped_release release;
-    index_.add_batch_float(ids.data(), rows, n, threads);
+    index_.add_batch_float(ids.empty() ? nullptr : ids.data(), rows, n, threads);
   }
 
   void add_int8(const Int8Array& data, const py::object& labels, std::size_t threads) {
@@ -1750,10 +1750,10 @@ class PyBinaryIndex {
     } else {
       throw std::invalid_argument("expected int8 array of shape (n, " + std::to_string(d) + ")");
     }
-    const auto ids = labels_of(labels, n, index_.size());
+    const auto ids = labels.is_none() ? std::vector<std::uint64_t>{} : labels_of(labels, n, 0);
     const std::int8_t* ptr = data.data();
     py::gil_scoped_release release;
-    index_.add_batch_int8(ids.data(), ptr, n, threads);
+    index_.add_batch_int8(ids.empty() ? nullptr : ids.data(), ptr, n, threads);
   }
 
   bool remove(std::uint64_t label) { return index_.remove(label); }
@@ -1774,17 +1774,7 @@ class PyBinaryIndex {
     } else {
       throw std::invalid_argument("expected uint8 query array of shape (n, " + std::to_string(bs) + ")");
     }
-    std::vector<std::uint64_t> allowed;
-    const bool has_filter = !filter.is_none();
-    if (has_filter) {
-      const auto arr = filter.cast<LabelArray>();
-      if (arr.ndim() != 1) throw std::invalid_argument("filter labels must be a 1-D sequence");
-      allowed.resize(static_cast<std::size_t>(arr.shape(0)));
-      for (std::size_t i = 0; i < allowed.size(); ++i) {
-        if (arr.data()[i] < 0) throw std::invalid_argument("labels must be non-negative");
-        allowed[i] = static_cast<std::uint64_t>(arr.data()[i]);
-      }
-    }
+    const auto selection = compile_filter(filter);
     LabelArray labels({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
     FloatArray distances({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(k)});
     std::int64_t* ol = labels.mutable_data();
@@ -1793,9 +1783,7 @@ class PyBinaryIndex {
     {
       py::gil_scoped_release release;
       epzero::parallel_for(0, n, threads, [&](std::size_t q) {
-        const auto res = has_filter
-                             ? index_.search_filtered_bits(qptr + q * bs, bs, k, allowed.data(), allowed.size(), ef)
-                             : index_.search_bits(qptr + q * bs, bs, k, ef);
+        const auto res = index_.search_bits(qptr + q * bs, bs, k, ef, selection.get());
         for (std::size_t i = 0; i < k; ++i) {
           ol[q * k + i] = i < res.size() ? static_cast<std::int64_t>(res[i].label) : -1;
           od[q * k + i] = i < res.size() ? res[i].distance : std::numeric_limits<float>::infinity();
@@ -1807,20 +1795,9 @@ class PyBinaryIndex {
 
   py::tuple search_float(const FloatArray& queries, std::size_t k, std::size_t ef, const py::object& filter,
                          std::size_t threads) const {
-    std::vector<std::uint64_t> allowed;
-    const bool has_filter = !filter.is_none();
-    if (has_filter) {
-      const auto arr = filter.cast<LabelArray>();
-      if (arr.ndim() != 1) throw std::invalid_argument("filter labels must be a 1-D sequence");
-      allowed.resize(static_cast<std::size_t>(arr.shape(0)));
-      for (std::size_t i = 0; i < allowed.size(); ++i) {
-        if (arr.data()[i] < 0) throw std::invalid_argument("labels must be non-negative");
-        allowed[i] = static_cast<std::uint64_t>(arr.data()[i]);
-      }
-    }
+    const auto selection = compile_filter(filter);
     return batch_search(queries, index_.dim_bits(), k, threads, [&](const float* q, std::size_t kk) {
-      return has_filter ? index_.search_filtered_float(q, index_.dim_bits(), kk, allowed.data(), allowed.size(), ef)
-                        : index_.search_float(q, index_.dim_bits(), kk, ef);
+      return index_.search_float(q, index_.dim_bits(), kk, ef, selection.get());
     });
   }
 
@@ -1835,6 +1812,15 @@ class PyBinaryIndex {
   const epzero::BinaryIndex& raw() const noexcept { return index_; }
 
  private:
+  std::unique_ptr<epzero::BinaryIndex::Filter> compile_filter(const py::object& filter) const {
+    if (filter.is_none()) return nullptr;
+    const auto arr = filter.cast<LabelArray>();
+    if (arr.ndim() != 1) throw std::invalid_argument("filter labels must be a 1-D sequence");
+    const auto allowed = labels_of(arr, static_cast<std::size_t>(arr.shape(0)), 0);
+    py::gil_scoped_release release;
+    return std::make_unique<epzero::BinaryIndex::Filter>(index_.make_filter(allowed.data(), allowed.size()));
+  }
+
   epzero::BinaryIndex index_;
 };
 

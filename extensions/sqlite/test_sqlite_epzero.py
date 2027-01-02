@@ -221,7 +221,7 @@ def main() -> None:
             raise AssertionError("extension loading was left enabled")
 
         ver = conn.execute("SELECT epzero_version()").fetchone()[0]
-        assert ver == "1.5.0", f"unexpected version: {ver}"
+        assert ver == "1.5.1", f"unexpected version: {ver}"
 
         conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT)")
         conn.execute("INSERT INTO docs VALUES (1, 'Checkout Error E-1042'), (2, 'Refund Policy'), (3, 'Tokyo Deployment')")

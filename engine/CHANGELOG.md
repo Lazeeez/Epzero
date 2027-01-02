@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.1, 2 January 2027
+
+- Binary inserts without explicit labels now allocate unused IDs under the writer lock. Earlier versions could replace a live vector after deletion. Check affected indexes against the original data and restore any missing rows from a trusted copy.
+- Packed and float binary searches resolve an allowed-label list once per batch. Deleted and subsequently replaced slots stay excluded from the selection.
+
 ## 1.5.0, 2 January 2027
 
 - Short access lists avoid a full-index bitmap. Recompile filters from labels after a rebuild or reload. Using a filter from another graph now raises an error.

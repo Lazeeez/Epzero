@@ -247,6 +247,23 @@ TEST(BinaryIndex, BroadFilterExcludingEveryInitialNeighborStillFillsPage) {
   for (const auto& hit : filtered) EXPECT_TRUE(std::binary_search(allowed.begin(), allowed.end(), hit.label));
 }
 
+TEST(BinaryIndex, CompiledFilterExcludesNewSlotsAndRejectsAnotherGraph) {
+  BinaryIndex index({.dim_bits = 8, .M = 4, .ef_construction = 16});
+  const std::uint8_t values[]{0, 1, 2, 4};
+  index.add_batch_bits(nullptr, values, 4);
+  const std::uint64_t ids[]{2, 2, 3};
+  auto selected = index.make_filter(ids, 3);
+  ASSERT_TRUE(index.remove(1));
+  index.add_batch_bits(nullptr, values, 1);
+  ASSERT_TRUE(index.contains(4));
+  index.add_bits(2, values, 1);
+  auto hits = index.search_bits(values, 1, 10, 64, &selected);
+  ASSERT_EQ(hits.size(), 1u);
+  EXPECT_EQ(hits.front().label, 3u);
+  auto rebuilt = index.compacted();
+  EXPECT_THROW(rebuilt.search_bits(values, 1, 10, 64, &selected), std::invalid_argument);
+}
+
 TEST(BinaryIndex, HammingHnswAndSaveLoad) {
   std::mt19937_64 rng(99);
   std::normal_distribution<float> normal(0.0f, 1.0f);
