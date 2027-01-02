@@ -3,8 +3,16 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <io.h>
+#include <windows.h>
 #else
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -17,6 +25,7 @@
 #include <fstream>
 #include <functional>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "epzero/parallel.h"
@@ -65,6 +74,12 @@ inline int sync(int fd) { return ::_commit(fd); }
 inline int truncate(int fd, offset_t size) { return ::_chsize_s(fd, size) == 0 ? 0 : -1; }
 inline offset_t seek(int fd, offset_t at) { return ::_lseeki64(fd, at, SEEK_SET); }
 inline int close(int fd) { return ::_close(fd); }
+inline bool try_lock_exclusive(int fd) {
+  const intptr_t h = ::_get_osfhandle(fd);
+  if (h == -1) return false;
+  OVERLAPPED ov{};
+  return ::LockFileEx(reinterpret_cast<HANDLE>(h), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov) != 0;
+}
 #else
 using offset_t = off_t;
 inline int open(const fs::path& path, int flags) { return ::open(path.c_str(), flags, 0644); }
@@ -81,7 +96,85 @@ inline int sync(int fd) {
 inline int truncate(int fd, offset_t size) { return ::ftruncate(fd, size); }
 inline offset_t seek(int fd, offset_t at) { return ::lseek(fd, at, SEEK_SET); }
 inline int close(int fd) { return ::close(fd); }
+inline bool try_lock_exclusive(int fd) { return ::flock(fd, LOCK_EX | LOCK_NB) == 0; }
 #endif
+
+// Process-local refcounted OS advisory lock table.
+// Prevents cross-process WAL corruption via kernel-enforced flock/LockFileEx (auto-released
+// on crash), while keeping same-process reopen patterns (e.g. `db = Database.open(dir)`) safe
+// without dropping the kernel lock during reassignment.
+struct LockEntry {
+  int fd = -1;
+  std::size_t refs = 0;
+#if !defined(_WIN32)
+  pid_t pid = 0;
+#endif
+};
+
+struct ProcessFileLockTable {
+  std::mutex mu;
+  std::unordered_map<std::string, LockEntry> entries;
+
+  static ProcessFileLockTable& instance() {
+    static auto* table = new ProcessFileLockTable();
+    return *table;
+  }
+
+  std::string acquire(const fs::path& lock_path, const std::string& display_dir) {
+    std::error_code ec;
+    fs::path canon = fs::weakly_canonical(lock_path, ec);
+    const std::string key = ec ? lock_path.string() : canon.string();
+    std::lock_guard guard(mu);
+    auto it = entries.find(key);
+    if (it != entries.end()) {
+#if !defined(_WIN32)
+      if (it->second.pid == ::getpid()) {
+        ++it->second.refs;
+        return key;
+      }
+      // Inherited across fork(): discard parent's entry and open a fresh lock fd so
+      // the kernel enforces cross-process exclusion against the parent.
+      entries.erase(it);
+#else
+      ++it->second.refs;
+      return key;
+#endif
+    }
+#if defined(_WIN32)
+    const int fd = open(lock_path, O_RDWR | O_CREAT);
+#else
+    const int fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC);
+#endif
+    if (fd < 0) fail("open " + lock_path.string());
+    if (!try_lock_exclusive(fd)) {
+      close(fd);
+      throw std::runtime_error(display_dir + ": database is already open by another process (.epzero.lock)");
+    }
+#if !defined(_WIN32)
+    entries.emplace(key, LockEntry{fd, 1, ::getpid()});
+#else
+    entries.emplace(key, LockEntry{fd, 1});
+#endif
+    return key;
+  }
+
+  void release(const std::string& key) noexcept {
+    if (key.empty()) return;
+    std::lock_guard guard(mu);
+    auto it = entries.find(key);
+    if (it == entries.end()) return;
+#if !defined(_WIN32)
+    if (it->second.pid != ::getpid()) {
+      entries.erase(it);
+      return;
+    }
+#endif
+    if (--it->second.refs == 0) {
+      close(it->second.fd);
+      entries.erase(it);
+    }
+  }
+};
 }  // namespace sys
 
 void write_all(int fd, const void* data, std::size_t size) {
@@ -212,12 +305,14 @@ Database::Database(std::string dir, const HnswParams& params, const DatabaseOpti
 
 Database::~Database() {
   if (wal_fd_ >= 0) sys::close(wal_fd_);
+  sys::ProcessFileLockTable::instance().release(lock_key_);
 }
 
 std::unique_ptr<Database> Database::open(const std::string& dir, const HnswParams& params,
                                          const DatabaseOptions& options) {
   fs::create_directories(dir);
   std::unique_ptr<Database> db(new Database(dir, params, options));
+  db->lock_key_ = sys::ProcessFileLockTable::instance().acquire(fs::path(dir) / ".epzero.lock", dir);
   db->recover();
   return db;
 }

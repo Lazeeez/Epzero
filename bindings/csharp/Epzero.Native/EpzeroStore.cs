@@ -265,6 +265,9 @@ public sealed class EpzeroStore : IDisposable
     public EpzeroHit[] SearchDense(float[] query, int k, uint ef = 0)
     {
         ThrowIfDisposed();
+        if (query is null) throw new ArgumentNullException(nameof(query));
+        if (query.Length != _dim) throw new ArgumentException($"Expected query dim {_dim}, got {query.Length}.");
+        if (k <= 0) return Array.Empty<EpzeroHit>();
         var labels = new ulong[k];
         var scores = new float[k];
         var rc = NativeMethods.epzero_store_search_dense(_handle, query, (uint)query.Length, (nuint)k, ef, labels, scores, out var count);
@@ -284,6 +287,9 @@ public sealed class EpzeroStore : IDisposable
         double rrfK = 60.0)
     {
         ThrowIfDisposed();
+        if (query is not null && query.Length != _dim)
+            throw new ArgumentException($"Expected query dim {_dim}, got {query.Length}.");
+        if (k <= 0) return Array.Empty<EpzeroHit>();
         var labels = new ulong[k];
         var scores = new float[k];
         var rc = NativeMethods.epzero_store_search_hybrid(
@@ -325,12 +331,23 @@ public sealed class EpzeroStore : IDisposable
         ObjectDisposedException.ThrowIf(_handle == IntPtr.Zero, this);
     }
 
+    ~EpzeroStore()
+    {
+        Dispose(false);
+    }
+
     public void Dispose()
     {
-        if (_handle != IntPtr.Zero)
+        Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    private void Dispose(bool _)
+    {
+        var h = System.Threading.Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (h != IntPtr.Zero)
         {
-            NativeMethods.epzero_store_close(_handle);
-            _handle = IntPtr.Zero;
+            NativeMethods.epzero_store_close(h);
         }
     }
 }

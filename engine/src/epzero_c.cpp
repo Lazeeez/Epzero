@@ -948,12 +948,12 @@ EPZERO_API int epzero_store_upsert(epzero_store_t* store,
     {
       std::unique_lock dlock(store->doc_mu);
       store->docs[label] = DocEntry{std::string(text_sv), std::string(meta_sv)};
-    }
-    if (store->enable_text && store->text) {
-      if (text_sv.empty()) {
-        store->text->remove(label);
-      } else {
-        store->text->add(label, text_sv);
+      if (store->enable_text && store->text) {
+        if (text_sv.empty()) {
+          store->text->remove(label);
+        } else {
+          store->text->add(label, text_sv);
+        }
       }
     }
     store->maybe_checkpoint_docs_locked();
@@ -1014,9 +1014,25 @@ EPZERO_API int epzero_store_upsert_batch(epzero_store_t*    store,
 
     std::unique_lock batch_lock(store->batch_mu);
     store->stage_batch(batch_frames, vectors, count);
-    for (std::size_t i = 0; i < count; ++i) {
-      const float* vec = vectors + i * static_cast<std::size_t>(dim);
-      store->db->upsert(labels[i], vec);
+    // Deduplicate labels (last-write-wins) so Database::upsert_batch logs and fsyncs the entire
+    // batch in a single WAL write instead of N sequential fsyncs.
+    std::unordered_map<uint64_t, std::size_t> last_index;
+    last_index.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) last_index[labels[i]] = i;
+    if (last_index.size() == count) {
+      (void)store->db->upsert_batch(labels, vectors, count);
+    } else {
+      std::vector<uint64_t> dedup_labels;
+      std::vector<float> dedup_vectors;
+      dedup_labels.reserve(last_index.size());
+      dedup_vectors.reserve(last_index.size() * static_cast<std::size_t>(dim));
+      for (std::size_t i = 0; i < count; ++i) {
+        if (last_index[labels[i]] != i) continue;
+        dedup_labels.push_back(labels[i]);
+        const float* vec = vectors + i * static_cast<std::size_t>(dim);
+        dedup_vectors.insert(dedup_vectors.end(), vec, vec + dim);
+      }
+      (void)store->db->upsert_batch(dedup_labels.data(), dedup_vectors.data(), dedup_labels.size());
     }
     store->append_docs_wal_locked(batch_frames);
     {
@@ -1026,15 +1042,12 @@ EPZERO_API int epzero_store_upsert_batch(epzero_store_t*    store,
         const std::string_view meta_sv =
             (metadatas_json_utf8 && metadatas_json_utf8[i]) ? std::string_view(metadatas_json_utf8[i]) : std::string_view();
         store->docs[labels[i]] = DocEntry{std::string(text_sv), std::string(meta_sv)};
-      }
-    }
-    if (store->enable_text && store->text) {
-      for (std::size_t i = 0; i < count; ++i) {
-        const std::string_view text_sv = (texts_utf8 && texts_utf8[i]) ? std::string_view(texts_utf8[i]) : std::string_view();
-        if (text_sv.empty()) {
-          store->text->remove(labels[i]);
-        } else {
-          store->text->add(labels[i], text_sv);
+        if (store->enable_text && store->text) {
+          if (text_sv.empty()) {
+            store->text->remove(labels[i]);
+          } else {
+            store->text->add(labels[i], text_sv);
+          }
         }
       }
     }
@@ -1064,9 +1077,9 @@ EPZERO_API int epzero_store_remove(epzero_store_t* store, uint64_t label) {
     {
       std::unique_lock dlock(store->doc_mu);
       removed_doc = store->docs.erase(label) > 0;
-    }
-    if (store->enable_text && store->text) {
-      (void)store->text->remove(label);
+      if (store->enable_text && store->text) {
+        (void)store->text->remove(label);
+      }
     }
     if (removed_vec.has_value() || removed_doc) {
       std::vector<std::uint8_t> frame_bytes;
@@ -1187,6 +1200,7 @@ EPZERO_API int epzero_store_search_hybrid(epzero_store_t* store,
       weights.push_back(eff_vec_w);
     }
     if (has_text && eff_txt_w > 0.0) {
+      std::shared_lock dlock(store->doc_mu);
       lists.push_back(store->text->search(qtext, cand_k));
       weights.push_back(eff_txt_w);
     }
@@ -1350,7 +1364,9 @@ EPZERO_API int epzero_store_compact(epzero_store_t* store) {
     store->db->checkpoint();
     store->checkpoint_docs_locked();
     if (store->enable_text && store->text) {
-      *store->text = store->text->compacted();
+      auto compacted = store->text->compacted();
+      std::unique_lock dlock(store->doc_mu);
+      *store->text = std::move(compacted);
     }
     return EPZERO_OK;
   } catch (const std::exception& e) {
@@ -1372,7 +1388,11 @@ EPZERO_API char* epzero_store_health_json(epzero_store_t* store) {
     store->check_ready();
     const auto h = store->db->health();
     const auto indeg = store->db->in_degree_stats();
-    const std::size_t text_docs = (store->enable_text && store->text) ? store->text->size() : 0;
+    std::size_t text_docs = 0;
+    if (store->enable_text && store->text) {
+      std::shared_lock dlock(store->doc_mu);
+      text_docs = store->text->size();
+    }
 
     std::ostringstream os;
     os.imbue(std::locale::classic());

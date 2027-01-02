@@ -545,11 +545,21 @@ class Shard {
       assignment_ = a;
     }
     const fs::path temp = dir_ / "ASSIGNMENT.tmp";
-    {
-      std::ofstream out(temp, std::ios::trunc);
-      out << static_cast<int>(a.role) << ' ' << a.epoch << ' ' << (a.peer.empty() ? "-" : a.peer) << '\n';
+    const std::string line =
+        std::to_string(static_cast<int>(a.role)) + ' ' + std::to_string(a.epoch) + ' ' +
+        (a.peer.empty() ? std::string("-") : a.peer) + '\n';
+    const int fd = wal_sys::open(temp, O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd < 0) wal_sys::fail("open " + temp.string());
+    try {
+      wal_sys::write_all(fd, line.data(), line.size());
+      wal_sys::sync_fd(fd);
+    } catch (...) {
+      wal_sys::close(fd);
+      throw;
     }
+    wal_sys::close(fd);
     fs::rename(temp, dir_ / "ASSIGNMENT");
+    wal_sys::sync_dir(dir_);
   }
 
  private:

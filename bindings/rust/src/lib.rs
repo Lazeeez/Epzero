@@ -181,6 +181,10 @@ pub struct Index {
     ptr: *mut EpzeroIndex,
 }
 
+// HnswIndex supports concurrent reads (shared_lock) and synchronized writes.
+unsafe impl Send for Index {}
+unsafe impl Sync for Index {}
+
 impl Index {
     pub fn create(
         dim: u32,
@@ -282,6 +286,10 @@ impl Drop for Index {
 pub struct Store {
     ptr: *mut EpzeroStore,
 }
+
+// epzero_store_t synchronizes all writers (write_mu/batch_mu) and text/doc access (doc_mu).
+unsafe impl Send for Store {}
+unsafe impl Sync for Store {}
 
 impl Store {
     pub fn open(
@@ -596,9 +604,24 @@ mod tests {
             store.flush().unwrap();
         }
         {
-            let store = Store::open(dir_str, 4, Metric::Cosine, 64, 16, 100, SyncMode::Always, true).unwrap();
+            let store = std::sync::Arc::new(
+                Store::open(dir_str, 4, Metric::Cosine, 64, 16, 100, SyncMode::Always, true).unwrap(),
+            );
             assert_eq!(store.len(), 5);
             assert_eq!(store.metadata_json(1 << 40).unwrap(), r#"{"city":"京都"}"#);
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let s = std::sync::Arc::clone(&store);
+                handles.push(std::thread::spawn(move || {
+                    let hits = s
+                        .search_hybrid(Some(&[1.0, 0.0, 0.0, 0.0]), Some("ERR_RUST_42"), 2, 32, 1.0, 2.0, 60.0)
+                        .unwrap();
+                    assert_eq!(hits[0].label, 1);
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
         }
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -2791,7 +2791,9 @@ std::size_t HnswIndex::search_core(const float* query, std::size_t k, const Sear
   // (RaBitQ's beam and full-vector exact scans already hold exact distances.)
   const bool beam_exact = scorer.bounded_mode() || scanned_exact || stats.shift_fallback;
   if (quantized() && (full_ || half_) && !candidates.empty() && !beam_exact) {
-    std::size_t rerank = options.rerank == 0 ? 2 * k : std::max(options.rerank, k);
+    const std::size_t default_rerank =
+        (four_bit() || params_.nav_dim > 0) ? std::max<std::size_t>(4 * k, 64) : 2 * k;
+    std::size_t rerank = options.rerank == 0 ? default_rerank : std::max(options.rerank, k);
     if (options.rerank_z > 0.0f) rerank = std::max(rerank, options.ef);   // the early stop ends it sooner
     rerank = std::min(rerank, candidates.size());
     const std::size_t full_bytes = params_.dim * (half_ ? sizeof(std::uint16_t) : sizeof(float));

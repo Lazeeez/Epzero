@@ -266,26 +266,40 @@ func (s *Store) UpsertBatch(labels []uint64, vectors []float32, dim uint32, text
 	for i, l := range labels {
 		cLabels[i] = C.uint64_t(l)
 	}
+	var cTexts []*C.char
 	var cTextsPtr **C.char
 	if len(texts) == n {
-		cTexts := make([]*C.char, n)
+		cTexts = make([]*C.char, n)
 		for i, txt := range texts {
 			if txt != "" {
 				cTexts[i] = C.CString(txt)
-				defer C.free(unsafe.Pointer(cTexts[i]))
 			}
 		}
+		defer func() {
+			for _, p := range cTexts {
+				if p != nil {
+					C.free(unsafe.Pointer(p))
+				}
+			}
+		}()
 		cTextsPtr = &cTexts[0]
 	}
+	var cMetas []*C.char
 	var cMetasPtr **C.char
 	if len(metadatas) == n {
-		cMetas := make([]*C.char, n)
+		cMetas = make([]*C.char, n)
 		for i, m := range metadatas {
 			if m != "" {
 				cMetas[i] = C.CString(m)
-				defer C.free(unsafe.Pointer(cMetas[i]))
 			}
 		}
+		defer func() {
+			for _, p := range cMetas {
+				if p != nil {
+					C.free(unsafe.Pointer(p))
+				}
+			}
+		}()
 		cMetasPtr = &cMetas[0]
 	}
 	rc := C.epzero_store_upsert_batch(

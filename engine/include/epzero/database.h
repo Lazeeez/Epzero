@@ -191,6 +191,7 @@ class Database {
   HnswParams params_;
   DatabaseOptions options_;
   std::unique_ptr<HnswIndex> index_;
+  std::string lock_key_;
   int wal_fd_ = -1;
   std::size_t wal_bytes_ = 0;
   std::uint64_t lsn_ = 0;

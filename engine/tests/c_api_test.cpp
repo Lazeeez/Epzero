@@ -3,11 +3,14 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #if defined(__linux__)
 #include <csignal>
 #include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 #include <cstdint>
 #include <cstring>
@@ -16,6 +19,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -409,5 +413,119 @@ TEST(CApiTest, DurableStoreHybridSearchMetadataWalRecoveryAndCompact) {
 
   epzero_store_close(store);
 }
+
+TEST(CApiTest, ConcurrentHybridSearchUpsertBatchAndCompact) {
+  TempDir tmp("concurrent_hybrid");
+  const std::string dir = tmp.path.string();
+  constexpr uint32_t dim = 8;
+
+  epzero_store_t* store = epzero_store_open(dir.c_str(), dim, EPZERO_METRIC_COSINE, 256, 16, 100, EPZERO_SYNC_BATCH, 1);
+  ASSERT_NE(store, nullptr) << epzero_last_error();
+
+  // Seed initial batch including a duplicate label (last-write-wins).
+  std::mt19937 rng(42);
+  std::vector<uint64_t> labels = {1, 2, 3, 2};
+  std::vector<float> vecs(4 * dim);
+  for (size_t i = 0; i < 4; ++i) {
+    auto v = make_unit_vec(rng, dim);
+    std::memcpy(vecs.data() + i * dim, v.data(), dim * sizeof(float));
+  }
+  const char* texts[4] = {"alpha error", "beta old", "gamma info", "beta updated"};
+  const char* metas[4] = {"{\"v\":1}", "{\"v\":1}", "{\"v\":1}", "{\"v\":2}"};
+  ASSERT_EQ(epzero_store_upsert_batch(store, 4, labels.data(), vecs.data(), dim, texts, metas), EPZERO_OK)
+      << epzero_last_error();
+  EXPECT_EQ(epzero_store_count(store), 3u);
+  char* meta2 = epzero_store_get_metadata_json(store, 2);
+  ASSERT_NE(meta2, nullptr);
+  EXPECT_STREQ(meta2, "{\"v\":2}");
+  epzero_string_free(meta2);
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> failures{0};
+  std::vector<std::thread> readers;
+  for (int t = 0; t < 3; ++t) {
+    readers.emplace_back([&, t] {
+      std::mt19937 lrng(100 + t);
+      uint64_t out_l[5] = {};
+      float out_s[5] = {};
+      size_t out_n = 0;
+      while (!stop.load(std::memory_order_relaxed)) {
+        auto q = make_unit_vec(lrng, dim);
+        if (epzero_store_search_hybrid(store, q.data(), dim, "beta updated alpha", 5, 32, 1.0, 1.5, 60.0,
+                                       out_l, out_s, &out_n) != EPZERO_OK) {
+          failures.fetch_add(1);
+        }
+        char* hj = epzero_store_health_json(store);
+        if (!hj) {
+          failures.fetch_add(1);
+        } else {
+          epzero_string_free(hj);
+        }
+      }
+    });
+  }
+
+  for (int round = 0; round < 12; ++round) {
+    std::vector<uint64_t> bl(16);
+    std::vector<float> bv(16 * dim);
+    std::vector<std::string> bt(16);
+    std::vector<const char*> btp(16);
+    for (size_t i = 0; i < 16; ++i) {
+      bl[i] = static_cast<uint64_t>(10 + (round % 4) * 16 + i);
+      auto v = make_unit_vec(rng, dim);
+      std::memcpy(bv.data() + i * dim, v.data(), dim * sizeof(float));
+      bt[i] = "round " + std::to_string(round) + " beta token " + std::to_string(i);
+      btp[i] = bt[i].c_str();
+    }
+    ASSERT_EQ(epzero_store_upsert_batch(store, 16, bl.data(), bv.data(), dim, btp.data(), nullptr), EPZERO_OK)
+        << epzero_last_error();
+    if (round % 3 == 2) {
+      ASSERT_EQ(epzero_store_compact(store), EPZERO_OK) << epzero_last_error();
+    }
+  }
+
+  stop.store(true, std::memory_order_relaxed);
+  for (auto& th : readers) th.join();
+  EXPECT_EQ(failures.load(), 0);
+  epzero_store_close(store);
+}
+
+#if defined(__linux__)
+TEST(CApiTest, CrossProcessStoreLockRejectsSecondWriter) {
+  TempDir tmp("cross_proc_lock");
+  const std::string dir = tmp.path.string();
+  epzero_store_t* store = epzero_store_open(dir.c_str(), 4, EPZERO_METRIC_COSINE, 32, 16, 100, EPZERO_SYNC_BATCH, 0);
+  ASSERT_NE(store, nullptr) << epzero_last_error();
+
+  pid_t pid = ::fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    epzero_store_t* second = epzero_store_open(dir.c_str(), 4, EPZERO_METRIC_COSINE, 32, 16, 100, EPZERO_SYNC_BATCH, 0);
+    if (second != nullptr) {
+      epzero_store_close(second);
+      ::_exit(1);
+    }
+    ::_exit(0);
+  }
+  int status = 0;
+  ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  epzero_store_close(store);
+
+  // After closing, a second process must be able to open cleanly.
+  pid = ::fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    epzero_store_t* second = epzero_store_open(dir.c_str(), 4, EPZERO_METRIC_COSINE, 32, 16, 100, EPZERO_SYNC_BATCH, 0);
+    if (!second) ::_exit(1);
+    epzero_store_close(second);
+    ::_exit(0);
+  }
+  status = 0;
+  ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
 
 }  // namespace
