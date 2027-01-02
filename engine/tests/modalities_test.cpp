@@ -203,6 +203,50 @@ TEST(MultiVectorIndex, ColBertMaxSimFp32AndSq8AndSaveLoad) {
   EXPECT_FALSE(compacted.contains(135));
 }
 
+TEST(BinaryIndex, FilterWithReplacementsDuplicatesAndUnknownLabels) {
+  EXPECT_THROW(BinaryIndex(BinaryParams{.dim_bits = 8, .ef_construction = 0}), std::invalid_argument);
+  BinaryIndex index({.dim_bits = 8, .M = 4, .ef_construction = 16});
+  const std::uint8_t rows[]{255, 0, 1, 2};
+  const std::uint64_t ids[]{9, 17, 3, 2};
+  index.add_batch_bits(ids, rows, 4, 1);
+  index.add_bits(9, rows + 1, 1);
+  ASSERT_TRUE(index.remove(17));
+  const std::uint64_t allowed[]{2, 17, 9, 3, 9, 777, 3};
+  const float zero[8]{};
+  for (const auto& hits : {index.search_filtered_bits(rows + 1, 1, 20, allowed, 7),
+                           index.search_filtered_float(zero, 8, 20, allowed, 7)}) {
+    ASSERT_EQ(hits.size(), 3u);
+    EXPECT_EQ(hits[0].label, 9u);
+    EXPECT_EQ(hits[1].label, 2u);
+    EXPECT_EQ(hits[2].label, 3u);
+    EXPECT_FLOAT_EQ(hits[0].distance, 0);
+  }
+  EXPECT_THROW(index.add_batch_bits(ids, rows, 100000001, 1), std::length_error);
+  EXPECT_EQ(index.size(), 3u);
+#if defined(__linux__)
+  if (std::filesystem::exists("/dev/full")) EXPECT_THROW(index.save("/dev/full"), std::runtime_error);
+#endif
+}
+
+TEST(BinaryIndex, BroadFilterExcludingEveryInitialNeighborStillFillsPage) {
+  BinaryIndex index({.dim_bits = 64, .M = 4, .ef_construction = 12});
+  std::mt19937_64 rng(91);
+  for (std::uint64_t i = 0; i < 5000; ++i) {
+    const auto word = rng();
+    index.add_bits(i, reinterpret_cast<const std::uint8_t*>(&word), 8);
+  }
+  const std::uint8_t query[8]{};
+  auto nearest = index.search_bits(query, 8, 40, 40);
+  std::vector<std::uint64_t> allowed;
+  for (std::uint64_t i = 0; i < 5000; ++i) {
+    if (std::none_of(nearest.begin(), nearest.end(), [&](auto hit) { return hit.label == i; }))
+      allowed.push_back(i);
+  }
+  auto filtered = index.search_filtered_bits(query, 8, 10, allowed.data(), allowed.size(), 40);
+  ASSERT_EQ(filtered.size(), 10u);
+  for (const auto& hit : filtered) EXPECT_TRUE(std::binary_search(allowed.begin(), allowed.end(), hit.label));
+}
+
 TEST(BinaryIndex, HammingHnswAndSaveLoad) {
   std::mt19937_64 rng(99);
   std::normal_distribution<float> normal(0.0f, 1.0f);

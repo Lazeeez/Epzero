@@ -2206,6 +2206,7 @@ std::vector<HnswIndex::Candidate> HnswIndex::scan_allowed(const Scorer& scorer, 
 }
 
 std::vector<SearchResult> HnswIndex::exact_search(const float* query, std::size_t k, const SearchFilter* filter) const {
+  validate_filter(filter);
   if (k == 0) return {};
   if (query == nullptr) throw std::invalid_argument("query vector must be non-null");
   for (std::size_t i = 0; i < params_.dim; ++i) {
@@ -2264,6 +2265,7 @@ std::string_view to_string(MissExplanation::Cause cause) noexcept {
 
 MissExplanation HnswIndex::explain(const float* query, std::size_t k, std::uint64_t label,
                                    const SearchOptions& options) const {
+  validate_filter(options.filter);
   if (query == nullptr) throw std::invalid_argument("query vector must be non-null");
   for (std::size_t i = 0; i < params_.dim; ++i) {
     if (!std::isfinite(query[i])) throw std::invalid_argument("query vector contains non-finite value");
@@ -2354,16 +2356,17 @@ FilterStrategy HnswIndex::choose_strategy(const SearchFilter& filter, std::size_
 
 SearchFilter HnswIndex::filter_from_ids(std::vector<id_t> ids) const {
   SearchFilter filter;
-  filter.bits_.assign((size() + 63) / 64, 0);
+  filter.owner_ = filter_identity_;
   std::sort(ids.begin(), ids.end());  // sequential order for exact scans
-  filter.ids_.reserve(ids.size());
-  for (const id_t id : ids) {
-    std::uint64_t& word = filter.bits_[id >> 6];
-    const std::uint64_t bit = std::uint64_t{1} << (id & 63);
-    if ((word & bit) != 0) continue;  // listed twice
-    word |= bit;
-    filter.ids_.push_back(id);
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  // A short ACL on a large catalog typically takes the exact scan path.
+  // Avoid allocating and clearing a full bitmap (12.5 MB at 100M slots).
+  const auto slots = size();
+  if (!ids.empty() && (ids.size() > 512 || ids.size() > slots / 128)) {
+    filter.bits_.assign((slots + 63) / 64, 0);
+    for (const id_t id : ids) filter.bits_[id >> 6] |= std::uint64_t{1} << (id & 63);
   }
+  filter.ids_ = std::move(ids);
   filter.universe_ = live_count();
   return filter;
 }
@@ -2378,6 +2381,7 @@ SearchFilter HnswIndex::make_filter(const std::function<bool(std::uint64_t label
 }
 
 SearchFilter HnswIndex::make_filter(const std::uint64_t* labels, std::size_t count) const {
+  if (count && !labels) throw std::invalid_argument("missing filter labels");
   std::vector<id_t> ids;
   ids.reserve(count);
   {
@@ -2699,6 +2703,7 @@ bool HnswIndex::remove(std::uint64_t label) {
 std::size_t HnswIndex::search_core(const float* query, std::size_t k, const SearchOptions& options,
                                    std::vector<Candidate>& candidates) const {
   candidates.clear();
+  validate_filter(options.filter);
   if (k == 0) return 0;
   if (query == nullptr) throw std::invalid_argument("query vector must be non-null");
   for (std::size_t i = 0; i < params_.dim; ++i) {

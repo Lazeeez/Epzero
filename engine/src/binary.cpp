@@ -1,5 +1,6 @@
 #include "epzero/binary.h"
 #include "epzero/parallel.h"
+#include "visited_pool.h"
 
 #include <algorithm>
 #include <bit>
@@ -18,6 +19,11 @@ constexpr char kMagic[8] = {'E', 'P', 'Z', 'R', 'B', 'I', 'N', 'X'};
 constexpr std::uint32_t kVersion = 1;
 constexpr std::uint64_t kMaxElements = 100'000'000ull;
 constexpr std::uint64_t kMaxBits = 1'048'576ull;
+
+void check_batch_size(std::size_t n, std::size_t width) {
+  if (n > kMaxElements || n > std::numeric_limits<std::size_t>::max() / width)
+    throw std::length_error("binary batch exceeds element limit");
+}
 
 template <typename T>
 void write_pod(std::ofstream& out, const T& value) {
@@ -57,6 +63,7 @@ BinaryIndex::BinaryIndex(BinaryParams params) : params_(params), rng_(params.see
   if (params_.M < 2 || params_.M > 256) {
     throw std::invalid_argument("BinaryIndex M must be in [2, 256]");
   }
+  if (!params_.ef_construction) throw std::invalid_argument("BinaryIndex ef_construction must be positive");
   words_ = (params_.dim_bits + 63) / 64;
   const std::size_t rem = params_.dim_bits % 64;
   tail_mask_ = rem == 0 ? ~std::uint64_t{0} : ((std::uint64_t{1} << rem) - 1);
@@ -128,8 +135,18 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> BinaryIndex::search_layer_l
                                                                                       std::size_t level) const {
   // Returns (distance, slot) sorted ascending by distance, at most ef entries.
   using Pair = std::pair<std::uint32_t, std::uint32_t>;
-  std::vector<std::uint8_t> visited(labels_.size(), 0);
-  visited[entry] = 1;
+  // A full byte array per graph layer made repeated insertion quadratic.
+  // This search is synchronous and never nested. Reuse one set per worker,
+  // growing geometrically and clearing only marks from the last traversal.
+  thread_local std::unique_ptr<detail::VisitedList> visited;
+  thread_local std::size_t capacity = 0;
+  if (labels_.size() > capacity) {
+    const auto next = std::max<std::size_t>(1024, std::max(labels_.size(), capacity * 2));
+    visited = std::make_unique<detail::VisitedList>(next);
+    capacity = next;
+  }
+  visited->reset();
+  visited->test_and_set(entry);
 
   const std::uint32_t d0 = hamming_words(q, data_.data() + static_cast<std::size_t>(entry) * words_, words_);
   std::priority_queue<Pair, std::vector<Pair>, std::greater<Pair>> candidates;
@@ -143,8 +160,7 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> BinaryIndex::search_layer_l
     if (best.size() >= ef && cd > best.top().first) break;
     if (level >= links_[u].size()) continue;
     for (std::uint32_t v : links_[u][level]) {
-      if (visited[v]) continue;
-      visited[v] = 1;
+      if (visited->test_and_set(v)) continue;
       const std::uint32_t dv = hamming_words(q, data_.data() + static_cast<std::size_t>(v) * words_, words_);
       if (best.size() < ef || dv < best.top().first) {
         candidates.emplace(dv, v);
@@ -167,6 +183,10 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> BinaryIndex::search_layer_l
 }
 
 void BinaryIndex::add_words_locked(std::uint64_t label, const std::uint64_t* words) {
+  // The snapshot reader enforces this limit on physical slots, including
+  // tombstones. Reject before retiring an existing value.
+  if (labels_.size() >= kMaxElements)
+    throw std::length_error("binary index slot limit reached; compact or shard before adding");
   if (const auto it = slot_of_.find(label); it != slot_of_.end()) {
     deleted_[it->second] = 1;
     slot_of_.erase(it);
@@ -302,6 +322,21 @@ void BinaryIndex::add_int8(std::uint64_t label, const std::int8_t* vec, std::siz
   add_words_locked(label, buf.data());
 }
 
+void BinaryIndex::reserve_batch_locked(std::size_t count) {
+  if (count > kMaxElements - labels_.size())
+    throw std::length_error("binary index slot limit reached; compact or shard before adding");
+  const auto need = labels_.size() + count;
+  if (need <= labels_.capacity()) return;
+  // Reserving exactly one more batch recopied the entire corpus every time.
+  const auto capacity = std::min<std::size_t>(kMaxElements, std::max(need, labels_.size() + labels_.size() / 4));
+  if (capacity > data_.max_size() / words_) throw std::length_error("binary batch exceeds storage limit");
+  data_.reserve(capacity * words_);
+  deleted_.reserve(capacity);
+  links_.reserve(capacity);
+  slot_of_.reserve(capacity);
+  labels_.reserve(capacity);
+}
+
 void BinaryIndex::add_batch_bits(const std::uint64_t* labels, const std::uint8_t* packed_bytes, std::size_t n,
                                  std::size_t threads) {
   if (n == 0) return;
@@ -309,17 +344,13 @@ void BinaryIndex::add_batch_bits(const std::uint64_t* labels, const std::uint8_t
     throw std::invalid_argument("BinaryIndex::add_batch_bits requires non-null inputs");
   }
   const std::size_t bs = byte_size();
+  check_batch_size(n, bs);
   std::vector<std::uint64_t> all_words(n * words_, 0);
   parallel_for(0, n, threads, [&](std::size_t i) {
     pack_bytes(packed_bytes + i * bs, bs, all_words.data() + i * words_);
   });
   std::unique_lock lock(lock_);
-  const std::size_t need = labels_.size() + n;
-  data_.reserve(need * words_);
-  labels_.reserve(need);
-  deleted_.reserve(need);
-  links_.reserve(need);
-  slot_of_.reserve(need);
+  reserve_batch_locked(n);
   for (std::size_t i = 0; i < n; ++i) {
     add_words_locked(labels[i], all_words.data() + i * words_);
   }
@@ -331,6 +362,7 @@ void BinaryIndex::add_batch_float(const std::uint64_t* labels, const float* vecs
     throw std::invalid_argument("BinaryIndex::add_batch_float requires non-null inputs");
   }
   const std::size_t d = params_.dim_bits;
+  check_batch_size(n, d);
   for (std::size_t i = 0; i < n * d; ++i) {
     if (!std::isfinite(vecs[i])) throw std::invalid_argument("float vector values must be finite");
   }
@@ -343,12 +375,7 @@ void BinaryIndex::add_batch_float(const std::uint64_t* labels, const float* vecs
     }
   });
   std::unique_lock lock(lock_);
-  const std::size_t need = labels_.size() + n;
-  data_.reserve(need * words_);
-  labels_.reserve(need);
-  deleted_.reserve(need);
-  links_.reserve(need);
-  slot_of_.reserve(need);
+  reserve_batch_locked(n);
   for (std::size_t i = 0; i < n; ++i) {
     add_words_locked(labels[i], all_words.data() + i * words_);
   }
@@ -361,6 +388,7 @@ void BinaryIndex::add_batch_int8(const std::uint64_t* labels, const std::int8_t*
     throw std::invalid_argument("BinaryIndex::add_batch_int8 requires non-null inputs");
   }
   const std::size_t d = params_.dim_bits;
+  check_batch_size(n, d);
   std::vector<std::uint64_t> all_words(n * words_, 0);
   parallel_for(0, n, threads, [&](std::size_t row) {
     const std::int8_t* v = vecs + row * d;
@@ -370,12 +398,7 @@ void BinaryIndex::add_batch_int8(const std::uint64_t* labels, const std::int8_t*
     }
   });
   std::unique_lock lock(lock_);
-  const std::size_t need = labels_.size() + n;
-  data_.reserve(need * words_);
-  labels_.reserve(need);
-  deleted_.reserve(need);
-  links_.reserve(need);
-  slot_of_.reserve(need);
+  reserve_batch_locked(n);
   for (std::size_t i = 0; i < n; ++i) {
     add_words_locked(labels[i], all_words.data() + i * words_);
   }
@@ -392,36 +415,69 @@ bool BinaryIndex::remove(std::uint64_t label) {
 }
 
 std::vector<SearchResult> BinaryIndex::search_words_locked(const std::uint64_t* q, std::size_t k, std::size_t ef,
-                                                           const std::vector<std::uint8_t>* allowed_slots) const {
+                                                           const std::uint64_t* allowed_labels,
+                                                           std::size_t allowed_count) const {
   if (k == 0 || live_ == 0 || !has_entry_) return {};
 
-  // Exact scan when small or when filtered selectivity is tight (binary popcount is blazingly fast).
-  bool use_exact = (live_ <= 1024);
-  if (allowed_slots != nullptr) {
-    std::size_t allowed_cnt = 0;
-    for (std::uint8_t a : *allowed_slots) allowed_cnt += a;
-    if (allowed_cnt == 0) return {};
-    if (allowed_cnt * 10 <= labels_.size() || allowed_cnt <= 4096) use_exact = true;
-  }
-
-  if (use_exact) {
-    std::vector<SearchResult> all;
-    all.reserve(live_);
-    for (std::uint32_t s = 0; s < labels_.size(); ++s) {
-      if (deleted_[s]) continue;
-      if (allowed_slots && !(*allowed_slots)[s]) continue;
-      const std::uint32_t d = hamming_words(q, data_.data() + static_cast<std::size_t>(s) * words_, words_);
-      all.push_back(SearchResult{labels_[s], static_cast<float>(d)});
+  // Resolve small tenant lists directly. For broad filters, use one bit per
+  // slot, counting unique live labels while building the membership set.
+  std::vector<std::uint32_t> sparse;
+  std::vector<std::uint64_t> mask;
+  std::size_t eligible = live_;
+  if (allowed_labels) {
+    const bool small = allowed_count <= 4096 || allowed_count <= labels_.size() / 128;
+    if (small) sparse.reserve(allowed_count);
+    else mask.resize((labels_.size() + 63) / 64);
+    eligible = 0;
+    for (std::size_t i = 0; i < allowed_count; ++i) {
+      const auto it = slot_of_.find(allowed_labels[i]);
+      if (it == slot_of_.end()) continue;
+      const auto slot = it->second;
+      if (small) {
+        sparse.push_back(slot);
+      } else {
+        auto& word = mask[slot >> 6];
+        const auto bit = std::uint64_t{1} << (slot & 63);
+        if (!(word & bit)) ++eligible;
+        word |= bit;
+      }
     }
-    const std::size_t take = std::min(k, all.size());
-    std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(take), all.end(),
-                      [](const SearchResult& a, const SearchResult& b) {
-                        if (a.distance != b.distance) return a.distance < b.distance;
-                        return a.label < b.label;
-                      });
-    all.resize(take);
-    return all;
+    if (small) {
+      std::sort(sparse.begin(), sparse.end());
+      sparse.erase(std::unique(sparse.begin(), sparse.end()), sparse.end());
+      eligible = sparse.size();
+    }
+    if (!eligible) return {};
   }
+  k = std::min(k, eligible);
+  auto exact = [&] {
+    // Bound scratch by k, including on an underfilled graph search. Hamming
+    // distance ties are frequent, so use the external label as tie breaker.
+    std::priority_queue<std::pair<std::uint32_t, std::uint64_t>> best;
+    auto score = [&](std::size_t slot) {
+      const auto d = hamming_words(q, data_.data() + slot * words_, words_);
+      const auto hit = std::make_pair(d, labels_[slot]);
+      if (best.size() == k && hit >= best.top()) return;
+      if (best.size() == k) best.pop();
+      best.push(hit);
+    };
+    if (!sparse.empty()) {
+      for (auto slot : sparse) score(slot);
+    } else if (!mask.empty()) {
+      for (std::size_t w = 0; w < mask.size(); ++w)
+        for (auto bits = mask[w]; bits; bits &= bits - 1) score(w * 64 + std::countr_zero(bits));
+    } else {
+      for (const auto& item : slot_of_) score(item.second);
+    }
+    std::vector<SearchResult> result(best.size());
+    for (auto i = best.size(); i-- > 0;) {
+      result[i] = {best.top().second, static_cast<float>(best.top().first)};
+      best.pop();
+    }
+    return result;
+  };
+  if (live_ <= 1024 || (allowed_labels && (eligible <= 4096 || eligible <= labels_.size() / 10)))
+    return exact();
 
   std::uint32_t cur = entry_point_;
   std::uint32_t cur_dist = hamming_words(q, data_.data() + static_cast<std::size_t>(cur) * words_, words_);
@@ -441,16 +497,18 @@ std::vector<SearchResult> BinaryIndex::search_words_locked(const std::uint64_t* 
     }
   }
 
-  const std::size_t beam = std::max(ef, allowed_slots ? k * 4 : k);
+  const std::size_t beam = std::max(ef, allowed_labels ? k * 4 : k);
   auto cands = search_layer_locked(q, cur, beam, 0);
   std::vector<SearchResult> results;
   results.reserve(k);
   for (const auto& [dist, slot] : cands) {
     if (deleted_[slot]) continue;
-    if (allowed_slots && !(*allowed_slots)[slot]) continue;
+    if (!mask.empty() && !(mask[slot >> 6] & (std::uint64_t{1} << (slot & 63)))) continue;
     results.push_back(SearchResult{labels_[slot], static_cast<float>(dist)});
     if (results.size() >= k) break;
   }
+  // A broad filter can still exclude every neighbor near the query.
+  if (allowed_labels && results.size() < k) return exact();
   return results;
 }
 
@@ -484,13 +542,7 @@ std::vector<SearchResult> BinaryIndex::search_filtered_bits(const std::uint8_t* 
   std::vector<std::uint64_t> buf(words_, 0);
   pack_bytes(packed_bytes, byte_len, buf.data());
   std::shared_lock lock(lock_);
-  std::vector<std::uint8_t> allowed(labels_.size(), 0);
-  for (std::size_t i = 0; i < allowed_count; ++i) {
-    if (const auto it = slot_of_.find(allowed_labels[i]); it != slot_of_.end()) {
-      allowed[it->second] = 1;
-    }
-  }
-  return search_words_locked(buf.data(), k, ef, &allowed);
+  return search_words_locked(buf.data(), k, ef, allowed_labels, allowed_count);
 }
 
 std::vector<SearchResult> BinaryIndex::search_filtered_float(const float* query, std::size_t dim, std::size_t k,
@@ -507,13 +559,7 @@ std::vector<SearchResult> BinaryIndex::search_filtered_float(const float* query,
     if (query[i] > 0.0f) buf[i >> 6] |= (std::uint64_t{1} << (i & 63));
   }
   std::shared_lock lock(lock_);
-  std::vector<std::uint8_t> allowed(labels_.size(), 0);
-  for (std::size_t i = 0; i < allowed_count; ++i) {
-    if (const auto it = slot_of_.find(allowed_labels[i]); it != slot_of_.end()) {
-      allowed[it->second] = 1;
-    }
-  }
-  return search_words_locked(buf.data(), k, ef, &allowed);
+  return search_words_locked(buf.data(), k, ef, allowed_labels, allowed_count);
 }
 
 BinaryIndex BinaryIndex::compacted() const {
@@ -575,6 +621,7 @@ void BinaryIndex::save(const std::string& path) const {
       }
     }
   }
+  out.close();  // Report errors flushing the final buffered block, including ENOSPC.
   if (!out) throw std::runtime_error("failed writing binary index: " + path);
 }
 

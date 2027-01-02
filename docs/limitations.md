@@ -4,6 +4,8 @@
 
 These notes cover OSS 1.4.1 and identify measurements from the 1.5.0 development branch. See the [Xeon Gold 6226 comparison](server-cpu-20261213.md) and the [CPU pilot](fashion-cpu-20261212.md) for measured operating points.
 
+For the current development branch, see [testing sharded retrieval up to 100M rows](scaling.md).
+
 ## Document writes and upgrades
 
 | Consumer operation | 1.2.1 caveat | 1.4.0 behavior |

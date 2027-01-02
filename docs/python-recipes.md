@@ -29,6 +29,18 @@ print(articles[int(labels[0])])
 
 In this example both searches have valid matches. In an application, check for a negative label before using it as a Python list index.
 
+Cache the allowed **labels** when routing queries across shards. Compile a separate
+`index.filter(labels)` for each index. A compiled filter refers to the original
+slots. It excludes rows inserted or replaced later. Recompile it after an edit
+to include new values and always after compaction or reload. The current source
+raises `ValueError` if you pass the compiled filter to another index.
+
+For binary indexes, a replacement consumes a new slot. Check `deleted_count`
+and schedule compaction or split the catalog before the 100 million physical
+slot limit. A binary search with a restrictive list scores the matching rows
+directly. If an approximate search returns too few allowed rows, the engine
+can scan the allowed set to fill the page. Budget extra time for large lists.
+
 The filtered search prints `Find an invoice` because the account article is excluded. The unfiltered hybrid search prints `Reset a password`. The first result uses a batch of queries, while this hybrid call takes one vector and returns one list of labels.
 
 ## Tune and maintain an index

@@ -79,10 +79,12 @@ class BinaryIndex {
  private:
   void pack_bytes(const std::uint8_t* packed_bytes, std::size_t byte_len, std::uint64_t* dst) const;
   void add_words_locked(std::uint64_t label, const std::uint64_t* words);
+  void reserve_batch_locked(std::size_t count);
   std::vector<std::pair<std::uint32_t, std::uint32_t>> search_layer_locked(const std::uint64_t* q, std::uint32_t entry,
                                                                            std::size_t ef, std::size_t level) const;
   std::vector<SearchResult> search_words_locked(const std::uint64_t* q, std::size_t k, std::size_t ef,
-                                                const std::vector<std::uint8_t>* allowed_slots) const;
+                                                const std::uint64_t* allowed_labels,
+                                                std::size_t allowed_count = 0) const;
   std::uint32_t sample_level();
 
   BinaryParams params_;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -99,8 +101,8 @@ struct SearchStats {
 };
 
 // Which labels a search may return. Compiled against one index by HnswIndex::make_filter(), so
-// any number of queries can reuse it: a bitset over the index's node slots, plus the list of
-// allowed slots for exact scans. Nodes added after it was made are not allowed.
+// any number of queries can reuse it. Always store sorted slots for exact scans.
+// Larger filters also use a bitset. Nodes added after compilation are excluded.
 class SearchFilter {
  public:
   std::size_t allowed() const noexcept { return ids_.size(); }
@@ -111,7 +113,11 @@ class SearchFilter {
 
  private:
   friend class HnswIndex;
+  // Slot numbers belong to exactly one graph. The token outlives its index
+  // if a caller caches a filter across a rebuild or reload.
+  std::shared_ptr<const char> owner_;
   bool allows(std::uint32_t id) const noexcept {
+    if (bits_.empty()) return std::binary_search(ids_.begin(), ids_.end(), id);
     return (id >> 6) < bits_.size() && ((bits_[id >> 6] >> (id & 63)) & 1u) != 0;
   }
   std::vector<std::uint64_t> bits_;
@@ -560,6 +566,10 @@ class HnswIndex {
   // Loaders: every link names one of the first `count` nodes, on a layer that node is on.
   bool links_are_valid(std::size_t count) const noexcept;
   SearchFilter filter_from_ids(std::vector<id_t> ids) const;
+  void validate_filter(const SearchFilter* filter) const {
+    if (filter && filter->owner_ && filter->owner_ != filter_identity_)
+      throw std::invalid_argument("filter belongs to a different index; rebuild it from the allowed labels");
+  }
   // The neighbor-selection heuristic (Algorithm 4 in the paper): keep a candidate only if it is
   // closer to the base point than to every neighbor already kept. This keeps links pointing in
   // diverse directions, which is what makes the graph navigable across clusters.
@@ -571,6 +581,7 @@ class HnswIndex {
                           std::vector<Candidate>& candidates) const;
 
   HnswParams params_;
+  const std::shared_ptr<const char> filter_identity_ = std::make_shared<char>();
   SimdLevel simd_level_;
   DistanceFn dist_;
   DistanceX4Fn dist_x4_ = nullptr;

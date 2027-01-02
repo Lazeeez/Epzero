@@ -30,6 +30,25 @@ def test_search_matches_exact_neighbors(data):
     assert np.all(np.diff(distances, axis=1) >= 0)
 
 
+def test_compiled_filter_cannot_cross_shards_or_reload(data, tmp_path):
+    base, queries = data
+    index = epzero.Index(dim=24, max_elements=512)
+    index.add(base[:512])
+    allowed = np.array([2, 17, 17, 99])
+    compiled = index.filter(allowed)
+    path = tmp_path / "shard.epz"
+    index.save(path)
+    other = epzero.Index(dim=24, max_elements=512)
+    other.add(base[512:1024], labels=np.arange(512, 1024))
+    del index
+    for target in (other, epzero.Index.load(path)):
+        for search in (target.search, target.exact_search):
+            with pytest.raises(ValueError, match="different index"):
+                search(queries, k=2, filter=compiled, threads=2)
+    labels, _ = other.search(queries, k=2, filter=other.filter(allowed))
+    assert (labels == -1).all()
+
+
 def test_filtered_search_returns_only_allowed_labels(data):
     base, queries = data
     index = epzero.Index(dim=24, max_elements=len(base))

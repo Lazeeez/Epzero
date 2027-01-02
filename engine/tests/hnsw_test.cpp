@@ -968,6 +968,28 @@ std::vector<std::uint64_t> labels_where(const std::function<bool(std::uint64_t)>
   return out;
 }
 
+TEST_F(HnswTest, SparseFiltersAreBoundToTheirOriginalGraph) {
+  HnswIndex index(params_for(Metric::L2, kBase + 1));
+  for (std::size_t i = 0; i < kBase; ++i) index.add(i, data_.base.row(i));
+  const std::uint64_t ids[]{15, 23, 23, 2, kBase + 1};
+  const auto filter = index.make_filter(ids, 5);
+  ASSERT_EQ(filter.allowed(), 3u);
+  const float* q = data_.base.row(23);
+  for (auto strategy : {FilterStrategy::Exact, FilterStrategy::Inline, FilterStrategy::TwoHop}) {
+    const auto hits = index.search(q, 3, {.ef = 100, .filter = &filter, .strategy = strategy});
+    for (auto hit : hits) EXPECT_TRUE(hit.label == 15 || hit.label == 23 || hit.label == 2);
+  }
+  ASSERT_TRUE(index.remove(23));
+  index.add(23, q);
+  EXPECT_EQ(index.exact_search(q, 3, &filter).size(), 2u);
+  auto new_index = index.compacted(2);
+  EXPECT_THROW(new_index->search(q, 3, {.filter = &filter}), std::invalid_argument);
+  EXPECT_THROW(new_index->exact_search(q, 3, &filter), std::invalid_argument);
+  EXPECT_THROW(new_index->explain(q, 3, 23, {.filter = &filter}), std::invalid_argument);
+  auto rebuilt = new_index->make_filter(ids, 5);
+  EXPECT_EQ(new_index->search(q, 3, {.filter = &rebuilt}).size(), 3u);
+}
+
 TEST_F(HnswTest, FilteredSearchHonorsTheFilterUnderEveryStrategy) {
   HnswIndex index(params_for(Metric::L2));
   for (std::size_t i = 0; i < kBase; ++i) index.add(i, data_.base.row(i));
